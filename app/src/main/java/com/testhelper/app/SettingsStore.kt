@@ -1,0 +1,317 @@
+package com.testhelper.app
+
+import android.content.Context
+import android.content.SharedPreferences
+import org.json.JSONArray
+import org.json.JSONObject
+
+object SettingsStore {
+    private const val PREFS = "assistant_settings"
+
+    private fun prefs(context: Context): SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    var mode: AssistMode
+        get() = AssistMode.values().getOrElse(prefsCache.getInt("mode", AssistMode.AUTO.ordinal)) { AssistMode.AUTO }
+        set(value) = prefsCache.edit().putInt("mode", value.ordinal).apply()
+
+    // prefsCache is swapped in init(); kept simple for service/activity access.
+    private lateinit var prefsCache: SharedPreferences
+
+    fun init(context: Context) {
+        prefsCache = prefs(context)
+        // One-time defaults for updated installs.
+        if (!prefsCache.contains("bubble_size_v2")) {
+            prefsCache.edit()
+                .putInt("bubble_dp", 50)
+                .putBoolean("bubble_size_v2", true)
+                .apply()
+        }
+        if (!prefsCache.contains("explanation_v2")) {
+            prefsCache.edit()
+                .putBoolean("show_explanation", false)
+                .putBoolean("explanation_v2", true)
+                .apply()
+        }
+        if (!prefsCache.contains("mode_v2")) {
+            prefsCache.edit()
+                .putInt("mode", AssistMode.AUTO.ordinal)
+                .putBoolean("mode_v2", true)
+                .apply()
+        }
+        if (!prefsCache.contains("card_autopos_v3")) {
+            prefsCache.edit()
+                .putInt("answer_card_x", -1)
+                .putInt("answer_card_y", -1)
+                .putBoolean("card_autopos_v3", true)
+                .apply()
+        }
+        if (!prefsCache.contains("use_search_v2")) {
+            prefsCache.edit()
+                .putBoolean("use_search", true)
+                .putBoolean("use_search_v2", true)
+                .apply()
+        }
+        if (!prefsCache.contains("card_autopos_v2")) {
+            // Card position is now chosen automatically (avoiding answers);
+            // drop any previously dragged manual position once.
+            prefsCache.edit()
+                .putInt("answer_card_x", -1)
+                .putInt("answer_card_y", -1)
+                .putBoolean("card_autopos_v2", true)
+                .apply()
+        }
+    }
+
+    var showExplanation: Boolean
+        get() = prefsCache.getBoolean("show_explanation", false)
+        set(value) = prefsCache.edit().putBoolean("show_explanation", value).apply()
+
+    var vibration: Boolean
+        get() = prefsCache.getBoolean("vibration", true)
+        set(value) = prefsCache.edit().putBoolean("vibration", value).apply()
+
+    var useSearch: Boolean
+        get() = prefsCache.getBoolean("use_search", true)
+        set(value) = prefsCache.edit().putBoolean("use_search", value).apply()
+
+    var bubbleSizeDp: Int
+        get() = prefsCache.getInt("bubble_dp", 50).coerceIn(40, 76)
+        set(value) = prefsCache.edit().putInt("bubble_dp", value.coerceIn(40, 76)).apply()
+
+    /** "uk" or "en" */
+    var answerLanguage: String
+        get() = prefsCache.getString("answer_lang", "uk") ?: "uk"
+        set(value) = prefsCache.edit().putString("answer_lang", value).apply()
+
+    var serviceRunning: Boolean
+        get() = prefsCache.getBoolean("service_running", false)
+        set(value) = prefsCache.edit().putBoolean("service_running", value).apply()
+
+    var userKeysRaw: String
+        get() = prefsCache.getString("user_keys", "") ?: ""
+        set(value) = prefsCache.edit().putString("user_keys", value).apply()
+
+    var userSearchKey: String
+        get() = prefsCache.getString("user_search_key", "") ?: ""
+        set(value) = prefsCache.edit().putString("user_search_key", value).apply()
+
+    var keyIndex: Int
+        get() = prefsCache.getInt("key_index", 0)
+        set(value) = prefsCache.edit().putInt("key_index", value).apply()
+
+    var themeDark: Boolean
+        get() = prefsCache.getBoolean("theme_dark", false)
+        set(value) = prefsCache.edit().putBoolean("theme_dark", value).apply()
+
+    var bubbleAlpha: Float
+        get() = prefsCache.getFloat("bubble_alpha", 1f).coerceIn(0.25f, 1f)
+        set(value) = prefsCache.edit().putFloat("bubble_alpha", value.coerceIn(0.25f, 1f)).apply()
+
+    /** "letter" (default), "text" or "both" — what the answer card/pill shows. */
+    var answerDisplay: String
+        get() = prefsCache.getString("answer_display", "letter") ?: "letter"
+        set(value) = prefsCache.edit().putString("answer_display", value).apply()
+
+    /** Seconds to keep an answer visible; 0 = never auto-hide. */
+    var answerHoldSec: Int
+        get() = prefsCache.getInt("answer_hold_sec", 10)
+        set(value) = prefsCache.edit().putInt("answer_hold_sec", value).apply()
+
+    /** "light", "dark" or "system" (migrates from the old boolean toggle). */
+    var themeMode: String
+        get() = prefsCache.getString("theme_mode", null)
+            ?: if (prefsCache.getBoolean("theme_dark", false)) "dark" else "light"
+        set(value) {
+            prefsCache.edit()
+                .putString("theme_mode", value)
+                .putBoolean("theme_dark", value == "dark")
+                .apply()
+        }
+
+    // --- Question cache: same question later answers instantly + stably ---
+
+    fun cacheGet(normalizedQuestion: String): org.json.JSONArray? {
+        val raw = prefsCache.getString("question_cache", null) ?: return null
+        return try {
+            val arr = org.json.JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val entry = arr.optJSONObject(i) ?: continue
+                if (entry.optString("q") == normalizedQuestion) {
+                    return entry.optJSONArray("items")
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun cachePut(normalizedQuestion: String, items: List<CorrectAnswer>) {
+        if (normalizedQuestion.isBlank() || items.isEmpty()) return
+        try {
+            val existingRaw = prefsCache.getString("question_cache", "[]") ?: "[]"
+            val arr = org.json.JSONArray(existingRaw)
+            val kept = org.json.JSONArray()
+            for (i in 0 until arr.length()) {
+                val entry = arr.optJSONObject(i) ?: continue
+                if (entry.optString("q") != normalizedQuestion) kept.put(entry)
+            }
+            val itemsArr = org.json.JSONArray()
+            items.forEach { a ->
+                itemsArr.put(
+                    org.json.JSONObject()
+                        .put("t", a.text)
+                        .put("l", a.letter)
+                        .put("i", a.isInput)
+                )
+            }
+            kept.put(
+                org.json.JSONObject()
+                    .put("q", normalizedQuestion)
+                    .put("items", itemsArr)
+            )
+            // Cap at the newest 200 entries.
+            var toWrite = kept
+            while (toWrite.length() > 200) {
+                val trimmed = org.json.JSONArray()
+                for (i in 1 until toWrite.length()) trimmed.put(toWrite.optJSONObject(i))
+                toWrite = trimmed
+            }
+            prefsCache.edit().putString("question_cache", toWrite.toString()).apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Filming mode: one fast streaming request, letter in the bubble. */
+    var videoMode: Boolean
+        get() = prefsCache.getBoolean("video_mode", false)
+        set(value) = prefsCache.edit().putBoolean("video_mode", value).apply()
+
+    /** "card" (default) or "button" — where a single short answer is shown. */
+    var answerOutput: String
+        get() = prefsCache.getString("answer_output", "card") ?: "card"
+        set(value) = prefsCache.edit().putString("answer_output", value).apply()
+
+    /** "bottom" (default), "top" or "center" — preset position of the answer card. */
+    var answerCardPosition: String
+        get() = prefsCache.getString("answer_card_pos", "bottom") ?: "bottom"
+        set(value) = prefsCache.edit().putString("answer_card_pos", value).apply()
+
+    /** Free-dragged card position on screen, -1 = use preset position. */
+    var answerCardX: Int
+        get() = prefsCache.getInt("answer_card_x", -1)
+        set(value) = prefsCache.edit().putInt("answer_card_x", value).apply()
+
+    var answerCardY: Int
+        get() = prefsCache.getInt("answer_card_y", -1)
+        set(value) = prefsCache.edit().putInt("answer_card_y", value).apply()
+
+    fun resetAnswerCardPosition(preset: String) {
+        answerCardPosition = preset
+        answerCardX = -1
+        answerCardY = -1
+    }
+
+    fun parseKeys(raw: String): List<String> =
+        raw.split('\n', ',', ';').map { it.trim() }.filter { it.isNotBlank() }
+
+    fun mainKeys(): List<String> {
+        val user = parseKeys(userKeysRaw)
+        if (user.isNotEmpty()) return user
+        return parseKeys(BuildConfig.KEYS_FROM_BUILD)
+    }
+
+    fun searchKey(): String {
+        val user = userSearchKey.trim()
+        return if (user.isNotBlank()) user else BuildConfig.SEARCH_KEY_FROM_BUILD.trim()
+    }
+
+    // --- Anonymous usage statistics (per-install counters) ---
+
+    fun hasInstallId(): Boolean = prefsCache.contains("install_id")
+
+    var installId: String
+        get() {
+            val existing = prefsCache.getString("install_id", null)
+            if (existing != null) return existing
+            val generated = java.util.UUID.randomUUID().toString()
+            prefsCache.edit().putString("install_id", generated).apply()
+            return generated
+        }
+        set(value) = prefsCache.edit().putString("install_id", value).apply()
+
+    var launchCount: Int
+        get() = prefsCache.getInt("launch_count", 0)
+        set(value) = prefsCache.edit().putInt("launch_count", value).apply()
+
+    var answerCount: Int
+        get() = prefsCache.getInt("answer_count", 0)
+        set(value) = prefsCache.edit().putInt("answer_count", value).apply()
+
+    var lastLaunchSentDate: String
+        get() = prefsCache.getString("last_launch_sent", "") ?: ""
+        set(value) = prefsCache.edit().putString("last_launch_sent", value).apply()
+
+    fun recordLaunch(): Int {
+        val next = launchCount + 1
+        launchCount = next
+        return next
+    }
+
+    fun recordAnswer(keyIndex: Int): Int {
+        val total = answerCount + 1
+        answerCount = total
+        if (keyIndex in 0..7) {
+            val k = "key_usage_$keyIndex"
+            prefsCache.edit().putInt(k, prefsCache.getInt(k, 0) + 1).apply()
+        }
+        return total
+    }
+
+    fun nextKeyIndex(size: Int): Int {
+        if (size <= 0) return 0
+        val next = (keyIndex + 1) % size
+        keyIndex = next
+        return next
+    }
+
+    fun saveHistory(item: HistoryItem) {
+        val list = loadHistory().toMutableList()
+        list.add(0, item)
+        val trimmed = list.take(20)
+        val arr = JSONArray()
+        trimmed.forEach { h ->
+            arr.put(
+                JSONObject()
+                    .put("t", h.timeMs)
+                    .put("q", h.question)
+                    .put("a", h.answer)
+                    .put("e", h.explanation)
+            )
+        }
+        prefsCache.edit().putString("history", arr.toString()).apply()
+    }
+
+    fun loadHistory(): List<HistoryItem> {
+        val raw = prefsCache.getString("history", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            List(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                HistoryItem(
+                    timeMs = o.optLong("t", 0L),
+                    question = o.optString("q", ""),
+                    answer = o.optString("a", ""),
+                    explanation = o.optString("e", "")
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun clearHistory() {
+        prefsCache.edit().remove("history").apply()
+    }
+}

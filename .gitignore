@@ -1,0 +1,11 @@
+.env
+For models.txt
+local.properties
+*.mp4
+*.apk
+*.log
+.gradle/
+build/
+app/build/
+*.iml
+.idea/

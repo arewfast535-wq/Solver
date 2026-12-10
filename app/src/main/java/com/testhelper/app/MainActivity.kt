@@ -1,0 +1,1752 @@
+package com.testhelper.app
+
+import android.Manifest
+import android.app.Activity
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import android.widget.Toast
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.graphics.BitmapFactory
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private val Coral = Color(0xFFFF4D2E)
+private val ReadyGreen = Color(0xFF22B57F)
+private val PauseAmber = Color(0xFFFFB224)
+private val HeroDark1 = Color(0xFF1E1E24)
+private val HeroDark2 = Color(0xFF17141A)
+private val LogoBox = Color(0xFF17171B)
+
+private data class AppPalette(
+    val bg: Color,
+    val card: Color,
+    val soft: Color,
+    val stroke: Color,
+    val ink: Color,
+    val body: Color,
+    val muted: Color,
+    val faint: Color,
+    val coralSoft: Color,
+    val coralDeep: Color
+)
+
+private val LightPalette = AppPalette(
+    bg = Color(0xFFF6F5F1),
+    card = Color(0xFFFFFFFF),
+    soft = Color(0xFFF1EEE7),
+    stroke = Color(0xFFE8E3D8),
+    ink = Color(0xFF1B1A17),
+    body = Color(0xFF45423C),
+    muted = Color(0xFF7D7970),
+    faint = Color(0xFFAAA59B),
+    coralSoft = Color(0xFFFFEDE7),
+    coralDeep = Color(0xFFB93A24)
+)
+
+private val DarkPalette = AppPalette(
+    bg = Color(0xFF0E0E11),
+    card = Color(0xFF17171C),
+    soft = Color(0xFF212127),
+    stroke = Color(0xFF26262E),
+    ink = Color(0xFFFAFAF7),
+    body = Color(0xFFD9D9DF),
+    muted = Color(0xFF9B9BA4),
+    faint = Color(0xFF6E6E76),
+    coralSoft = Color(0xFF3A211B),
+    coralDeep = Color(0xFFFF8A70)
+)
+
+private val LocalPalette = compositionLocalOf { LightPalette }
+
+private val Inter = FontFamily(
+    Font(R.font.inter_regular, FontWeight.Normal),
+    Font(R.font.inter_medium, FontWeight.Medium),
+    Font(R.font.inter_semibold, FontWeight.SemiBold),
+    Font(R.font.inter_bold, FontWeight.Bold),
+    Font(R.font.inter_extrabold, FontWeight.ExtraBold)
+)
+
+private fun interTypography() = Typography(
+    bodyLarge = TextStyle(fontFamily = Inter, fontSize = 15.sp),
+    bodyMedium = TextStyle(fontFamily = Inter, fontSize = 14.sp),
+    bodySmall = TextStyle(fontFamily = Inter, fontSize = 13.sp),
+    titleLarge = TextStyle(fontFamily = Inter, fontSize = 20.sp, fontWeight = FontWeight.Bold),
+    titleMedium = TextStyle(fontFamily = Inter, fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
+    titleSmall = TextStyle(fontFamily = Inter, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+    labelLarge = TextStyle(fontFamily = Inter, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+    labelMedium = TextStyle(fontFamily = Inter, fontSize = 12.sp, fontWeight = FontWeight.Medium),
+    labelSmall = TextStyle(fontFamily = Inter, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+)
+
+private enum class AppScreen(val title: String) {
+    HOME("Головна"),
+    VIDEO("Відео"),
+    PREP("Підготовка"),
+    SETTINGS("Налаштування"),
+    HISTORY("Історія")
+}
+
+private fun decodeScaledBitmap(context: Context, uri: Uri): android.graphics.Bitmap? {
+    return try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, bounds)
+        }
+        var sample = 1
+        while (bounds.outWidth / sample > 1600 || bounds.outHeight / sample > 1600) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, opts)
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        SettingsStore.init(this)
+        val controller =
+            androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+        val night = resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        val darkInit = when (SettingsStore.themeMode) {
+            "dark" -> true
+            "system" -> night
+            else -> false
+        }
+        controller.isAppearanceLightStatusBars = !darkInit
+        controller.isAppearanceLightNavigationBars = !darkInit
+        setContent {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = Coral,
+                    background = LightPalette.bg,
+                    surface = LightPalette.card,
+                    onPrimary = Color.White,
+                    onBackground = LightPalette.ink,
+                    onSurface = LightPalette.ink
+                ),
+                typography = interTypography()
+            ) {
+                Surface(modifier = Modifier.fillMaxSize(), color = LightPalette.bg) {
+                    HelperScreen()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HelperScreen() {
+    val context = LocalContext.current
+    val activity = context as? Activity
+
+    var screen by remember { mutableStateOf(AppScreen.HOME) }
+    var themeMode by remember { mutableStateOf(SettingsStore.themeMode) }
+    val systemDark = isSystemInDarkTheme()
+    val dark = when (themeMode) {
+        "dark" -> true
+        "system" -> systemDark
+        else -> false
+    }
+    var answerDisplay by remember { mutableStateOf(SettingsStore.answerDisplay) }
+    var answerHoldSec by remember { mutableStateOf(SettingsStore.answerHoldSec) }
+    var prepInput by remember { mutableStateOf("") }
+    var prepLoading by remember { mutableStateOf(false) }
+    var prepResults by remember { mutableStateOf<List<PrepItem>>(emptyList()) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
+    var updateLatestVersion by remember { mutableStateOf(0) }
+    val prepScope = rememberCoroutineScope()
+
+    var mode by remember { mutableStateOf(SettingsStore.mode) }
+    var bubbleDp by remember { mutableStateOf(SettingsStore.bubbleSizeDp.toFloat()) }
+    var showExplanation by remember { mutableStateOf(SettingsStore.showExplanation) }
+    var vibration by remember { mutableStateOf(SettingsStore.vibration) }
+    var useSearch by remember { mutableStateOf(SettingsStore.useSearch) }
+    var bubbleAlpha by remember { mutableStateOf(SettingsStore.bubbleAlpha) }
+    var answerOutput by remember { mutableStateOf(SettingsStore.answerOutput) }
+
+    var hasOverlay by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var ignoringBattery by remember { mutableStateOf(isIgnoringBattery(context)) }
+    var serviceOn by remember { mutableStateOf(AssistantService.isRunning) }
+    var history by remember { mutableStateOf(SettingsStore.loadHistory()) }
+    var statsLaunches by remember { mutableStateOf(SettingsStore.launchCount) }
+    var statsAnswers by remember { mutableStateOf(SettingsStore.answerCount) }
+    var showAccessHint by remember { mutableStateOf(false) }
+    var showOemHint by remember { mutableStateOf(false) }
+    var videoMode by remember { mutableStateOf(SettingsStore.videoMode) }
+
+    val brand = Build.MANUFACTURER.lowercase()
+    val isXiaomi = brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco")
+    val isSamsung = brand.contains("samsung")
+
+    LaunchedEffect(dark) {
+        activity?.let { act ->
+            val controller =
+                androidx.core.view.WindowCompat.getInsetsController(act.window, act.window.decorView)
+            controller.isAppearanceLightStatusBars = !dark
+            controller.isAppearanceLightNavigationBars = !dark
+        }
+    }
+
+    fun refreshStatuses() {
+        hasOverlay = Settings.canDrawOverlays(context)
+        ignoringBattery = isIgnoringBattery(context)
+        serviceOn = AssistantService.isRunning
+        history = SettingsStore.loadHistory()
+        statsLaunches = SettingsStore.launchCount
+        statsAnswers = SettingsStore.answerCount
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refreshStatuses()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1800)
+            refreshStatuses()
+        }
+    }
+
+    fun startServiceWith(resultCode: Int, data: Intent?) {
+        if (data == null) return
+        val intent = Intent(context, AssistantService::class.java).apply {
+            putExtra(AssistantService.EXTRA_RESULT_CODE, resultCode)
+            putExtra(AssistantService.EXTRA_RESULT_DATA, data)
+        }
+        ContextCompat.startForegroundService(context, intent)
+        Toast.makeText(context, "Запущено. Торкніться зірки на тесті", Toast.LENGTH_LONG).show()
+        serviceOn = true
+    }
+
+    val projectionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            startServiceWith(result.resultCode, result.data)
+        } else {
+            Toast.makeText(context, "Доступ до екрана не надано", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val notificationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE)
+            as android.media.projection.MediaProjectionManager
+        projectionLauncher.launch(manager.createScreenCaptureIntent())
+    }
+
+    fun proceedLaunchInternal() {
+        if (SettingsStore.videoMode && BuildConfig.VIDEO_SECTION) {
+            // Filming mode needs no screen capture (it would clash with the
+            // screen recorder's session): answers are scripted by tap order.
+            val intent = Intent(context, AssistantService::class.java)
+            ContextCompat.startForegroundService(context, intent)
+            serviceOn = true
+            Toast.makeText(
+                context,
+                "Режим зйомки: натискайте зірку на кожному питанні",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE)
+            as android.media.projection.MediaProjectionManager
+        projectionLauncher.launch(manager.createScreenCaptureIntent())
+    }
+
+    fun proceedLaunch() {
+        proceedLaunchInternal()
+    }
+
+    fun launchAssistant() {
+        if (!Settings.canDrawOverlays(context)) {
+            openOverlaySettings(context)
+            return
+        }
+        if (SettingsStore.videoMode) {
+            // No capture consent needed in filming mode.
+            proceedLaunch()
+            return
+        }
+        // Explain the range choice first — most people would just tap "Next".
+        showAccessHint = true
+    }
+
+    fun stopAssistant() {
+        val intent = Intent(context, AssistantService::class.java).setAction(AssistantService.ACTION_STOP)
+        try {
+            context.startService(intent)
+        } catch (_: Exception) {
+            context.stopService(Intent(context, AssistantService::class.java))
+        }
+        SettingsStore.serviceRunning = false
+        serviceOn = false
+        Toast.makeText(context, "Вимкнено", Toast.LENGTH_SHORT).show()
+    }
+
+    fun setThemeMode(value: String) {
+        themeMode = value
+        SettingsStore.themeMode = value
+    }
+
+    fun runPrepText() {
+        val lines = prepInput.lines().map { it.trim() }.filter { it.isNotBlank() }
+        if (lines.isEmpty()) {
+            Toast.makeText(context, "Вставте хоча б одне питання", Toast.LENGTH_SHORT).show()
+            return
+        }
+        prepLoading = true
+        prepResults = emptyList()
+        prepScope.launch {
+            val out = mutableListOf<PrepItem>()
+            for (qText in lines) {
+                val r = try {
+                    withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        AiClient.analyzeTextQuestion(qText, SettingsStore.answerLanguage)
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+                out.add(
+                    PrepItem(
+                        qText,
+                        r?.letter?.ifBlank { "?" } ?: "?",
+                        r?.text?.ifBlank { "Помилка" } ?: "Помилка"
+                    )
+                )
+                prepResults = out.toList()
+            }
+            prepLoading = false
+        }
+    }
+
+    fun runPrepPhotos(uris: List<Uri>) {
+        prepLoading = true
+        prepResults = emptyList()
+        prepScope.launch {
+            val out = mutableListOf<PrepItem>()
+            for (uri in uris) {
+                val bmp = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    decodeScaledBitmap(context, uri)
+                }
+                if (bmp == null) {
+                    out.add(PrepItem("Фото питання", "?", "Не вдалося прочитати фото"))
+                    prepResults = out.toList()
+                    continue
+                }
+                val r = try {
+                    withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        AiClient.analyzeScreenshot(
+                            bmp, AssistMode.FAST, SettingsStore.answerLanguage
+                        )
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+                bmp.recycle()
+                val first = r?.answers?.firstOrNull()
+                out.add(
+                    PrepItem(
+                        r?.question?.ifBlank { "Фото питання" } ?: "Фото питання",
+                        first?.letter?.ifBlank { "?" } ?: "?",
+                        first?.text ?: "Помилка розпізнавання"
+                    )
+                )
+                prepResults = out.toList()
+            }
+            prepLoading = false
+        }
+    }
+
+    val galleryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetMultipleContents()
+    ) { uris ->
+        if (uris.isNotEmpty()) runPrepPhotos(uris)
+    }
+
+    fun checkForUpdate() {
+        if (BuildConfig.UPDATE_URL.isBlank()) {
+            Toast.makeText(context, "Перевірка оновлень недоступна", Toast.LENGTH_SHORT).show()
+            return
+        }
+        prepScope.launch {
+            val latest = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    AiClient.fetchLatestVersionCode()
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            when {
+                latest == null -> Toast.makeText(
+                    context, "Не вдалося перевірити оновлення", Toast.LENGTH_SHORT
+                ).show()
+                latest > BuildConfig.VERSION_CODE -> {
+                    updateLatestVersion = latest
+                    showUpdateDialog = true
+                }
+                else -> Toast.makeText(
+                    context, "Встановлено останню версію", Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    fun sendBubbleUpdate() {
+        if (!AssistantService.isRunning) return
+        val intent = Intent(context, AssistantService::class.java)
+            .setAction(AssistantService.ACTION_UPDATE_BUBBLE)
+            .putExtra(AssistantService.EXTRA_BUBBLE_SIZE, SettingsStore.bubbleSizeDp)
+            .putExtra(AssistantService.EXTRA_BUBBLE_ALPHA, SettingsStore.bubbleAlpha)
+        try {
+            ContextCompat.startForegroundService(context, intent)
+        } catch (_: Exception) {
+        }
+    }
+
+    AnimatedContent(
+        targetState = dark,
+        transitionSpec = {
+            (fadeIn(tween(320)) + scaleIn(tween(320), initialScale = 0.985f)) togetherWith
+                fadeOut(tween(220)) using SizeTransform(clip = false)
+        },
+        label = "theme"
+    ) { isDark ->
+        val p = if (isDark) DarkPalette else LightPalette
+        CompositionLocalProvider(LocalPalette provides p) {
+        Scaffold(
+            containerColor = p.bg,
+            bottomBar = {
+                Column {
+                    HorizontalDivider(color = p.stroke, thickness = 1.dp)
+                    NavigationBar(
+                        containerColor = p.card,
+                        tonalElevation = 0.dp,
+                        modifier = Modifier.navigationBarsPadding()
+                    ) {
+                        NavItem(AppScreen.HOME, Icons.Filled.Home, screen) { screen = it }
+                        if (BuildConfig.VIDEO_SECTION) {
+                            NavItem(AppScreen.VIDEO, Icons.Filled.PlayArrow, screen) { screen = it }
+                        }
+                        NavItem(AppScreen.PREP, Icons.Filled.Edit, screen) { screen = it }
+                        NavItem(AppScreen.SETTINGS, Icons.Filled.Settings, screen) { screen = it }
+                        NavItem(AppScreen.HISTORY, Icons.AutoMirrored.Filled.List, screen) { screen = it }
+                    }
+                }
+            }
+        ) { padding ->
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .background(p.bg)
+            ) {
+                when (screen) {
+                    AppScreen.HOME -> HomeScreen(
+                        serviceOn = serviceOn,
+                        hasOverlay = hasOverlay,
+                        ignoringBattery = ignoringBattery,
+                        dark = dark,
+                        onToggleTheme = { setThemeMode(if (dark) "light" else "dark") },
+                        mode = mode,
+                        onModeChange = {
+                            mode = it
+                            SettingsStore.mode = it
+                        },
+                        onStart = { launchAssistant() },
+                        onStop = { stopAssistant() },
+                        batteryTitle = if (isXiaomi) "Автозапуск і фон" else "Робота у фоні",
+                        onOverlayClick = { openOverlaySettings(context) },
+                        onBatteryClick = { showOemHint = true }
+                    )
+                    AppScreen.VIDEO -> VideoScreen(
+                        videoMode = videoMode,
+                        onVideoModeChange = {
+                            videoMode = it
+                            SettingsStore.videoMode = it
+                        },
+                        serviceOn = serviceOn,
+                        hasOverlay = hasOverlay,
+                        onStart = { launchAssistant() },
+                        onStop = { stopAssistant() }
+                    )
+                    AppScreen.PREP -> PrepScreen(
+                        input = prepInput,
+                        onInputChange = { prepInput = it },
+                        loading = prepLoading,
+                        results = prepResults,
+                        onAnalyze = { runPrepText() },
+                        onPickPhotos = { galleryLauncher.launch("image/*") }
+                    )
+                    AppScreen.SETTINGS -> SettingsScreen(
+                        themeMode = themeMode,
+                        onThemeMode = { setThemeMode(it) },
+                        bubbleDp = bubbleDp,
+                        onBubbleChange = {
+                            bubbleDp = it
+                            SettingsStore.bubbleSizeDp = it.toInt()
+                            sendBubbleUpdate()
+                        },
+                        bubbleAlpha = bubbleAlpha,
+                        onBubbleAlphaChange = {
+                            bubbleAlpha = it
+                            SettingsStore.bubbleAlpha = it
+                            sendBubbleUpdate()
+                        },
+                        answerOutput = answerOutput,
+                        onAnswerOutput = {
+                            answerOutput = it
+                            SettingsStore.answerOutput = it
+                        },
+                        showExplanation = showExplanation,
+                        onShowExplanation = {
+                            showExplanation = it
+                            SettingsStore.showExplanation = it
+                        },
+                        vibration = vibration,
+                        onVibration = {
+                            vibration = it
+                            SettingsStore.vibration = it
+                        },
+                        useSearch = useSearch,
+                        onUseSearch = {
+                            useSearch = it
+                            SettingsStore.useSearch = it
+                        },
+                        answerDisplay = answerDisplay,
+                        onAnswerDisplay = {
+                            answerDisplay = it
+                            SettingsStore.answerDisplay = it
+                        },
+                        answerHoldSec = answerHoldSec,
+                        onAnswerHoldSec = {
+                            answerHoldSec = it
+                            SettingsStore.answerHoldSec = it
+                        },
+                        onCheckUpdate = { checkForUpdate() },
+                        statsLaunches = statsLaunches,
+                        statsAnswers = statsAnswers
+                    )
+                    AppScreen.HISTORY -> HistoryScreen(
+                        history = history,
+                        onClear = {
+                            SettingsStore.clearHistory()
+                            history = emptyList()
+                        },
+                        onGoHome = { screen = AppScreen.HOME }
+                    )
+                }
+            }
+        }
+
+        if (showAccessHint) {
+            val dp = LocalPalette.current
+            AlertDialog(
+                onDismissRequest = { showAccessHint = false },
+                containerColor = dp.card,
+                title = {
+                    Text(
+                        "Доступ до екрана",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = dp.ink
+                    )
+                },
+                text = {
+                    Text(
+                        if (Build.VERSION.SDK_INT >= 34) {
+                            "У системному вікні НЕ натискайте одразу «Далі».\n\n" +
+                                "Спочатку в полі «Діапазон» перемкніть з «Показати один додаток» на «Показати весь екран» — і тільки після цього натискайте «Далі»."
+                        } else {
+                            "У системному вікні натисніть «Почати» (або «Дозволити»), щоб дати доступ до екрана."
+                        },
+                        fontSize = 13.5.sp,
+                        lineHeight = 19.sp,
+                        color = dp.body
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showAccessHint = false
+                        proceedLaunch()
+                    }) {
+                        Text("Зрозуміло, продовжити", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Coral)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showAccessHint = false }) {
+                        Text("Скасувати", fontSize = 14.sp, color = dp.muted)
+                    }
+                }
+            )
+        }
+
+        if (showUpdateDialog) {
+            val dp = LocalPalette.current
+            AlertDialog(
+                onDismissRequest = { showUpdateDialog = false },
+                containerColor = dp.card,
+                title = {
+                    Text(
+                        "Доступне оновлення",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = dp.ink
+                    )
+                },
+                text = {
+                    Text(
+                        "Вже доступна версія $updateLatestVersion. Завантажити новий APK?",
+                        fontSize = 13.5.sp,
+                        lineHeight = 19.sp,
+                        color = dp.body
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showUpdateDialog = false
+                        val url = BuildConfig.UPDATE_APK_URL.ifBlank { BuildConfig.UPDATE_URL }
+                        if (url.isNotBlank()) {
+                            try {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }) {
+                        Text("Завантажити", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Coral)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showUpdateDialog = false }) {
+                        Text("Пізніше", fontSize = 14.sp, color = dp.muted)
+                    }
+                }
+            )
+        }
+
+        if (showOemHint) {
+            val dp = LocalPalette.current
+            val hintText = when {
+                isXiaomi -> "Для Xiaomi (HyperOS) потрібно:\n\n1) Автозапуск для Solver — увімкнути.\n2) Батарея застосунку — «Без обмежень».\n\nІнакше система зупинятиме зірку у фоні."
+                isSamsung -> "Для Samsung (One UI) потрібно:\n\n1) Батарея застосунку — «Необмежено».\n2) Прибрати Solver зі списку «сплячих» застосунків\n\nІнакше система зупинятиме зірку у фоні."
+                else -> "Дозвольте роботу у фоні без обмежень, щоб система не зупиняла помічника."
+            }
+            AlertDialog(
+                onDismissRequest = { showOemHint = false },
+                containerColor = dp.card,
+                title = {
+                    Text(
+                        if (isXiaomi) "Автозапуск і фон" else "Робота у фоні",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = dp.ink
+                    )
+                },
+                text = {
+                    Text(hintText, fontSize = 13.5.sp, lineHeight = 19.sp, color = dp.body)
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showOemHint = false
+                        openBatterySettings(context, isXiaomi)
+                    }) {
+                        Text("Відкрити налаштування", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Coral)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showOemHint = false }) {
+                        Text("Скасувати", fontSize = 14.sp, color = dp.muted)
+                    }
+                }
+            )
+        }
+        }
+    }
+}
+
+private fun isIgnoringBattery(context: Context): Boolean {
+    val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+    return pm.isIgnoringBatteryOptimizations(context.packageName)
+}
+
+private fun openOverlaySettings(context: Context) {
+    try {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${context.packageName}")
+        )
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        try {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${context.packageName}")
+                )
+            )
+        } catch (_: Exception) {
+        }
+    }
+    Toast.makeText(context, "Дозвольте поверх інших програм", Toast.LENGTH_LONG).show()
+}
+
+private fun openBatterySettings(context: Context, isXiaomi: Boolean) {
+    if (isXiaomi) {
+        try {
+            val autostart = Intent().setComponent(
+                ComponentName(
+                    "com.miui.securitycenter",
+                    "com.miui.permcenter.autostart.AutoStartManagementActivity"
+                )
+            )
+            if (autostart.resolveActivity(context.packageManager) != null) {
+                context.startActivity(autostart)
+                return
+            }
+        } catch (_: Exception) {
+        }
+    }
+    try {
+        val intent = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:${context.packageName}")
+        )
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        try {
+            // Literal action string: the constant only exists on API 30+.
+            context.startActivity(Intent("android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS"))
+        } catch (_: Exception) {
+            try {
+                context.startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:${context.packageName}")
+                    )
+                )
+            } catch (_: Exception) {
+            }
+        }
+    }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.NavItem(
+    target: AppScreen,
+    icon: ImageVector,
+    current: AppScreen,
+    onSelect: (AppScreen) -> Unit
+) {
+    val p = LocalPalette.current
+    NavigationBarItem(
+        selected = current == target,
+        onClick = { onSelect(target) },
+        icon = { Icon(icon, contentDescription = target.title, modifier = Modifier.size(22.dp)) },
+        label = { Text(target.title, fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
+        colors = NavigationBarItemDefaults.colors(
+            selectedIconColor = Coral,
+            selectedTextColor = Coral,
+            indicatorColor = p.coralSoft,
+            unselectedIconColor = p.faint,
+            unselectedTextColor = p.faint
+        )
+    )
+}
+
+@Composable
+private fun ScreenColumn(content: @Composable () -> Unit) {
+    val p = LocalPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(p.bg)
+            .verticalScroll(rememberScrollState())
+            .statusBarsPadding()
+            .padding(horizontal = 18.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun LogoBox(size: Int) {
+    Box(
+        Modifier
+            .size(size.dp)
+            .clip(RoundedCornerShape((size * 0.28f).dp))
+            .background(LogoBox),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_star_white),
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.size((size * 0.52f).dp)
+        )
+    }
+}
+
+@Composable
+private fun HomeScreen(
+    serviceOn: Boolean,
+    hasOverlay: Boolean,
+    ignoringBattery: Boolean,
+    dark: Boolean,
+    onToggleTheme: () -> Unit,
+    mode: AssistMode,
+    onModeChange: (AssistMode) -> Unit,
+    onStart: () -> Unit,
+    onStop: () -> Unit,
+    batteryTitle: String,
+    onOverlayClick: () -> Unit,
+    onBatteryClick: () -> Unit
+) {
+    val p = LocalPalette.current
+    ScreenColumn {
+        // Header: dark logo box + Solver wordmark + theme toggle + status
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            LogoBox(38)
+            Spacer(Modifier.width(11.dp))
+            Text(
+                buildAnnotatedString {
+                    append("Solver")
+                    withStyle(SpanStyle(color = Coral)) { append(".") }
+                },
+                fontSize = 19.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = p.ink,
+                modifier = Modifier.weight(1f)
+            )
+            Box(
+                Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(p.card)
+                    .border(1.dp, p.stroke, CircleShape)
+                    .clickable(onClick = onToggleTheme),
+                contentAlignment = Alignment.Center
+            ) {
+                if (dark) {
+                    Text("☀", fontSize = 17.sp, color = p.ink, textAlign = TextAlign.Center)
+                } else {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_moon),
+                        contentDescription = "Темна тема",
+                        tint = p.ink,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            StatusPill(active = serviceOn)
+        }
+
+        // Hero card: dark in dark theme, soft light card in light theme
+        val heroHeading = if (dark) Color.White else p.ink
+        val heroSub = if (dark) Color.White.copy(alpha = 0.62f) else p.muted
+        val heroPillBg = if (dark) Color.White.copy(alpha = 0.08f) else p.coralSoft
+        val heroPillBorder = if (dark) Color.White.copy(alpha = 0.12f) else p.stroke
+        val heroPillText = if (dark) Color.White.copy(alpha = 0.75f) else p.coralDeep
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp))
+                .background(
+                    if (dark) {
+                        Brush.linearGradient(listOf(HeroDark1, HeroDark2))
+                    } else {
+                        Brush.linearGradient(listOf(Color.White, Color(0xFFFFF1EA)))
+                    }
+                )
+                .then(if (dark) Modifier else Modifier.border(1.dp, p.stroke, RoundedCornerShape(22.dp)))
+        ) {
+            Box(
+                Modifier
+                    .size(180.dp)
+                    .align(Alignment.TopEnd)
+                    .clip(CircleShape)
+                    .background(Coral.copy(alpha = if (dark) 0.16f else 0.10f))
+            )
+            Column(
+                Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(11.dp)
+            ) {
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(heroPillBg)
+                        .border(1.dp, heroPillBorder, RoundedCornerShape(50))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(if (serviceOn) ReadyGreen else PauseAmber)
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        if (serviceOn) "АКТИВНО" else "ПАУЗА",
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.4.sp,
+                        color = heroPillText
+                    )
+                }
+                Text(
+                    if (serviceOn) "Працює" else "На паузі",
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = heroHeading
+                )
+                Text(
+                    if (serviceOn) "Торкнися зірки на екрані тесту." else "Натисни «Запустити», щоб почати.",
+                    fontSize = 12.5.sp,
+                    color = heroSub
+                )
+                Spacer(Modifier.height(2.dp))
+                if (!serviceOn) {
+                    Button(
+                        onClick = onStart,
+                        modifier = Modifier.fillMaxWidth().height(50.dp),
+                        shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
+                    ) {
+                        Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(19.dp))
+                        Spacer(Modifier.width(7.dp))
+                        Text(
+                            if (hasOverlay) "Запустити" else "Дозволити поверх вікон",
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onStop,
+                        modifier = Modifier.fillMaxWidth().height(50.dp),
+                        shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = if (dark) Color.White else p.ink
+                        )
+                    ) {
+                        Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(7.dp))
+                        Text("Вимкнути", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
+        // Access list
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "ДОСТУП",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.6.sp,
+                    color = p.faint
+                )
+                Spacer(Modifier.width(12.dp))
+                Box(Modifier.weight(1f).height(1.dp).background(p.stroke))
+            }
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(p.card)
+                    .border(1.dp, p.stroke, RoundedCornerShape(20.dp))
+                    .padding(vertical = 5.dp)
+            ) {
+                AccessRow(
+                    num = "01",
+                    title = "Доступ до екрана",
+                    ready = serviceOn,
+                    actionText = "Запустити",
+                    onClick = { if (!serviceOn) onStart() }
+                )
+                RowDivider()
+                AccessRow(
+                    num = "02",
+                    title = "Поверх вікон",
+                    ready = hasOverlay,
+                    actionText = "Дозволити",
+                    onClick = { if (!hasOverlay) onOverlayClick() }
+                )
+                RowDivider()
+                AccessRow(
+                    num = "03",
+                    title = batteryTitle,
+                    ready = ignoringBattery,
+                    actionText = "Дозволити",
+                    onClick = { if (!ignoringBattery) onBatteryClick() }
+                )
+            }
+            Text(
+                if (Build.VERSION.SDK_INT >= 34) {
+                    "В діалозі: «Діапазон» → «Показати весь екран», потім «Далі»."
+                } else {
+                    "У діалозі натисніть «Почати», щоб дати доступ до екрана."
+                },
+                fontSize = 11.5.sp,
+                color = p.faint,
+                modifier = Modifier.padding(start = 4.dp)
+            )
+        }
+
+        // Modes — 2x2 grid
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Режим роботи", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.ink)
+            AssistMode.values().toList().chunked(2).forEach { rowItems ->
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    rowItems.forEach { item ->
+                        ModeCard(
+                            item = item,
+                            selected = mode == item,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onModeChange(item) }
+                        )
+                    }
+                    if (rowItems.size == 1) Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+
+        Spacer(Modifier.height(2.dp))
+    }
+}
+
+@Composable
+private fun VideoScreen(
+    videoMode: Boolean,
+    onVideoModeChange: (Boolean) -> Unit,
+    serviceOn: Boolean,
+    hasOverlay: Boolean,
+    onStart: () -> Unit,
+    onStop: () -> Unit
+) {
+    val p = LocalPalette.current
+    ScreenColumn {
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text("Відео", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
+            Text("Окремий розділ для зйомки ролика", fontSize = 12.5.sp, color = p.muted)
+        }
+
+        InfoCard {
+            SettingToggle("Режим зйомки", videoMode, onVideoModeChange)
+            Text(
+                "Без захоплення екрана (запис не перебивається): натискайте зірку на кожному питанні по порядку — кнопка покаже готову відповідь літерою.",
+                fontSize = 12.5.sp,
+                lineHeight = 17.sp,
+                color = p.muted
+            )
+        }
+
+        if (!serviceOn) {
+            Button(
+                onClick = onStart,
+                modifier = Modifier.fillMaxWidth().height(50.dp),
+                shape = RoundedCornerShape(15.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
+            ) {
+                Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    if (hasOverlay) "Запустити помічника" else "Дозволити поверх вікон",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        } else {
+            OutlinedButton(
+                onClick = onStop,
+                modifier = Modifier.fillMaxWidth().height(50.dp),
+                shape = RoundedCornerShape(15.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = p.ink)
+            ) {
+                Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(19.dp))
+                Spacer(Modifier.width(7.dp))
+                Text("Вимкнути помічника", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        Text(
+            if (videoMode) {
+                "Активно: відкривайте тест і натискайте зірку на кожному запитанні."
+            } else {
+                "Увімкніть режим зйомки вище — і запускайте помічника."
+            },
+            fontSize = 12.5.sp,
+            lineHeight = 17.sp,
+            color = p.muted
+        )
+        Spacer(Modifier.height(4.dp))
+    }
+}
+
+@Composable
+private fun PrepScreen(
+    input: String,
+    onInputChange: (String) -> Unit,
+    loading: Boolean,
+    results: List<PrepItem>,
+    onAnalyze: () -> Unit,
+    onPickPhotos: () -> Unit
+) {
+    val p = LocalPalette.current
+    val context = LocalContext.current
+    ScreenColumn {
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text("Підготовка", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
+            Text(
+                "Встав питання — отримаєш відповіді списком",
+                fontSize = 12.5.sp,
+                color = p.muted
+            )
+        }
+
+        InfoCard {
+            OutlinedTextField(
+                value = input,
+                onValueChange = onInputChange,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Питання", fontSize = 13.sp) },
+                placeholder = { Text("кожне питання з нового рядка", fontSize = 13.sp) },
+                minLines = 5,
+                maxLines = 10,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Coral.copy(alpha = 0.65f),
+                    unfocusedBorderColor = p.stroke,
+                    focusedContainerColor = p.soft,
+                    unfocusedContainerColor = p.soft,
+                    focusedTextColor = p.ink,
+                    unfocusedTextColor = p.ink,
+                    focusedLabelColor = p.coralDeep,
+                    unfocusedLabelColor = p.muted,
+                    cursorColor = Coral
+                ),
+                shape = RoundedCornerShape(13.dp)
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onAnalyze,
+                    enabled = !loading,
+                    modifier = Modifier.weight(1f).height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
+                ) {
+                    Text(
+                        if (loading) "Думає…" else "Отримати відповіді",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                OutlinedButton(
+                    onClick = onPickPhotos,
+                    enabled = !loading,
+                    modifier = Modifier.height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Coral)
+                ) {
+                    Text("З фото", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        if (results.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Відповіді (${results.size})",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = p.ink,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = {
+                    val text = results.mapIndexed { i, it ->
+                        "${i + 1}) ${it.question}\n${it.letter} — ${it.text}"
+                    }.joinToString("\n\n")
+                    val clipboard =
+                        context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("answers", text))
+                    Toast.makeText(context, "Скопійовано ${results.size} відповідей", Toast.LENGTH_SHORT).show()
+                }) {
+                    Text("Копіювати все", fontSize = 13.sp, color = Coral)
+                }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                results.forEach { item ->
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(p.card)
+                            .border(1.dp, p.stroke, RoundedCornerShape(18.dp))
+                            .padding(15.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(item.question, fontSize = 12.5.sp, color = p.muted, lineHeight = 17.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(p.coralSoft)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    item.letter.ifBlank { "?" },
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = p.coralDeep
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                item.text,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = p.ink,
+                                lineHeight = 19.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+        } else if (!loading) {
+            Text(
+                "Можна вставити кілька питань — по одному на рядок, або надіслати фото питань із галереї.",
+                fontSize = 12.5.sp,
+                lineHeight = 17.sp,
+                color = p.muted
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+    }
+}
+
+@Composable
+private fun AccessRow(
+    num: String,
+    title: String,
+    ready: Boolean,
+    actionText: String,
+    onClick: () -> Unit
+) {
+    val p = LocalPalette.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(num, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = p.faint)
+        Spacer(Modifier.width(14.dp))
+        Text(title, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = p.ink, modifier = Modifier.weight(1f))
+        Text(
+            if (ready) "Готово" else actionText,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (ready) ReadyGreen else Coral
+        )
+        Spacer(Modifier.width(5.dp))
+        Text("›", fontSize = 16.sp, color = p.faint)
+    }
+}
+
+@Composable
+private fun RowDivider() {
+    val p = LocalPalette.current
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 52.dp, end = 16.dp)
+            .height(1.dp)
+            .background(p.stroke)
+    )
+}
+
+@Composable
+private fun ModeCard(item: AssistMode, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val p = LocalPalette.current
+    Column(
+        modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(if (selected) p.coralSoft.copy(alpha = 0.55f) else p.card)
+            .border(
+                if (selected) 1.8.dp else 1.dp,
+                if (selected) Coral else p.stroke,
+                RoundedCornerShape(18.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Box(
+            Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(if (selected) Coral else p.coralSoft),
+            contentAlignment = Alignment.Center
+        ) {
+            val tint = if (selected) Color.White else Coral
+            when (item) {
+                AssistMode.FAST -> Icon(
+                    painter = painterResource(R.drawable.ic_star),
+                    contentDescription = null,
+                    tint = if (selected) Color.White else Color(0xFF141414),
+                    modifier = Modifier.size(18.dp)
+                )
+                AssistMode.BALANCED -> Icon(Icons.Filled.CheckCircle, null, tint = tint, modifier = Modifier.size(19.dp))
+                AssistMode.AUTO -> Icon(Icons.Filled.Refresh, null, tint = tint, modifier = Modifier.size(19.dp))
+                AssistMode.MAX -> Icon(Icons.Filled.Star, null, tint = tint, modifier = Modifier.size(19.dp))
+            }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(item.title, fontSize = 14.sp, lineHeight = 17.sp, fontWeight = FontWeight.Bold, color = p.ink)
+            Text(
+                item.description,
+                fontSize = 11.5.sp,
+                lineHeight = 15.sp,
+                color = p.muted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsScreen(
+    themeMode: String,
+    onThemeMode: (String) -> Unit,
+    bubbleDp: Float,
+    onBubbleChange: (Float) -> Unit,
+    bubbleAlpha: Float,
+    onBubbleAlphaChange: (Float) -> Unit,
+    answerOutput: String,
+    onAnswerOutput: (String) -> Unit,
+    showExplanation: Boolean,
+    onShowExplanation: (Boolean) -> Unit,
+    vibration: Boolean,
+    onVibration: (Boolean) -> Unit,
+    useSearch: Boolean,
+    onUseSearch: (Boolean) -> Unit,
+    answerDisplay: String,
+    onAnswerDisplay: (String) -> Unit,
+    answerHoldSec: Int,
+    onAnswerHoldSec: (Int) -> Unit,
+    onCheckUpdate: () -> Unit,
+    statsLaunches: Int,
+    statsAnswers: Int
+) {
+    val p = LocalPalette.current
+    ScreenColumn {
+        Text("Налаштування", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
+
+        InfoCard {
+            SliderRow(title = "Розмір зірки", value = "${bubbleDp.toInt()} dp")
+            Slider(
+                value = bubbleDp,
+                onValueChange = onBubbleChange,
+                valueRange = 40f..76f,
+                steps = 8,
+                colors = sliderColors()
+            )
+            HorizontalDivider(color = p.stroke)
+            SliderRow(title = "Прозорість зірки", value = "${(bubbleAlpha * 100).toInt()}%")
+            Slider(
+                value = bubbleAlpha,
+                onValueChange = onBubbleAlphaChange,
+                valueRange = 0.25f..1f,
+                steps = 14,
+                colors = sliderColors()
+            )
+        }
+
+        InfoCard {
+            Text("Відповідь на екрані", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
+            Text("Вивід відповіді", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.body)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PositionChip("Картка", answerOutput == "card") { onAnswerOutput("card") }
+                PositionChip("У кнопці", answerOutput == "button") { onAnswerOutput("button") }
+            }
+            Text("Що показувати", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.body)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PositionChip("Літера", answerDisplay == "letter") { onAnswerDisplay("letter") }
+                PositionChip("Текст", answerDisplay == "text") { onAnswerDisplay("text") }
+                PositionChip("Разом", answerDisplay == "both") { onAnswerDisplay("both") }
+            }
+            Text("Тримати відповідь", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.body)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PositionChip("5 с", answerHoldSec == 5) { onAnswerHoldSec(5) }
+                PositionChip("10 с", answerHoldSec == 10) { onAnswerHoldSec(10) }
+                PositionChip("20 с", answerHoldSec == 20) { onAnswerHoldSec(20) }
+                PositionChip("Завжди", answerHoldSec == 0) { onAnswerHoldSec(0) }
+            }
+        }
+
+        InfoCard {
+            Text("Поведінка", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
+            Text("Тема", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = p.ink)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PositionChip("Світла", themeMode == "light") { onThemeMode("light") }
+                PositionChip("Темна", themeMode == "dark") { onThemeMode("dark") }
+                PositionChip("Системна", themeMode == "system") { onThemeMode("system") }
+            }
+            HorizontalDivider(color = p.stroke)
+            SettingToggle("Коротке пояснення", showExplanation, onShowExplanation)
+            HorizontalDivider(color = p.stroke)
+            SettingToggle("Вібрація", vibration, onVibration)
+            HorizontalDivider(color = p.stroke)
+            SettingToggle("Пошук, коли є сумніви", useSearch, onUseSearch)
+        }
+
+        InfoCard {
+            Text("Статистика цього пристрою", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
+            SliderRow(title = "Запусків", value = "$statsLaunches")
+            SliderRow(title = "Відповідей отримано", value = "$statsAnswers")
+            HorizontalDivider(color = p.stroke)
+            SliderRow(title = "Версія застосунку", value = BuildConfig.VERSION_NAME)
+            Row {
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = onCheckUpdate) {
+                    Text("Перевірити оновлення", fontSize = 13.sp, color = Coral)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(4.dp))
+    }
+}
+
+@Composable
+private fun HistoryScreen(history: List<HistoryItem>, onClear: () -> Unit, onGoHome: () -> Unit) {
+    val p = LocalPalette.current
+    ScreenColumn {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Історія", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = p.ink, modifier = Modifier.weight(1f))
+            if (history.isNotEmpty()) {
+                TextButton(onClick = onClear) {
+                    Text("Очистити", fontSize = 13.sp, color = Coral)
+                }
+            }
+        }
+
+        if (history.isEmpty()) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(p.card)
+                    .border(1.dp, p.stroke, RoundedCornerShape(22.dp))
+                    .padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                LogoBox(52)
+                Text("Поки порожньо", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.ink)
+                Text(
+                    "Відповіді зʼявляться після першого запуску.",
+                    fontSize = 12.5.sp,
+                    color = p.muted,
+                    textAlign = TextAlign.Center
+                )
+                Button(
+                    onClick = onGoHome,
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
+                ) {
+                    Text("На головну", fontWeight = FontWeight.Bold, fontSize = 13.5.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp))
+                }
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                history.take(20).forEach { item ->
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(p.card)
+                            .border(1.dp, p.stroke, RoundedCornerShape(18.dp))
+                            .padding(15.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (item.question.isNotBlank()) {
+                            Text(item.question, fontSize = 12.5.sp, color = p.muted, lineHeight = 17.sp)
+                        }
+                        if (item.timeMs > 0) {
+                            Text(
+                                SimpleDateFormat("dd.MM.yyyy • HH:mm", Locale("uk")).format(Date(item.timeMs)),
+                                fontSize = 11.sp,
+                                color = p.faint
+                            )
+                        }
+                        Text(item.answer, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.ink, lineHeight = 19.sp)
+                        if (item.explanation.isNotBlank()) {
+                            Text(item.explanation, fontSize = 12.5.sp, color = p.body, lineHeight = 17.sp)
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+    }
+}
+
+@Composable
+private fun InfoCard(content: @Composable () -> Unit) {
+    val p = LocalPalette.current
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(p.card)
+            .border(1.dp, p.stroke, RoundedCornerShape(20.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun sliderColors() = SliderDefaults.colors(
+    thumbColor = Coral,
+    activeTrackColor = Coral,
+    inactiveTrackColor = LocalPalette.current.soft
+)
+
+@Composable
+private fun SliderRow(title: String, value: String) {
+    val p = LocalPalette.current
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
+        Box(
+            Modifier
+                .clip(RoundedCornerShape(50))
+                .background(p.coralSoft)
+                .padding(horizontal = 9.dp, vertical = 4.dp)
+        ) {
+            Text(value, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.coralDeep)
+        }
+    }
+}
+
+@Composable
+private fun StatusPill(active: Boolean) {
+    val p = LocalPalette.current
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(50))
+            .background(p.card)
+            .border(1.dp, p.stroke, RoundedCornerShape(50))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(if (active) ReadyGreen else p.faint)
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            if (active) "Активний" else "Вимкнений",
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (active) p.ink else p.muted
+        )
+    }
+}
+
+@Composable
+private fun StepRow(number: Int, text: String) {
+    val p = LocalPalette.current
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            Modifier
+                .size(26.dp)
+                .clip(CircleShape)
+                .background(p.coralSoft),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("$number", fontWeight = FontWeight.ExtraBold, color = p.coralDeep, fontSize = 12.sp)
+        }
+        Spacer(Modifier.width(11.dp))
+        Text(text, fontSize = 13.sp, lineHeight = 17.sp, color = p.body)
+    }
+}
+
+@Composable
+private fun SettingToggle(title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    val p = LocalPalette.current
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(title, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = p.ink, modifier = Modifier.weight(1f))
+        Switch(
+            checked = checked,
+            onCheckedChange = onChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = Coral,
+                checkedBorderColor = Coral,
+                uncheckedThumbColor = Color.White,
+                uncheckedTrackColor = p.soft,
+                uncheckedBorderColor = p.stroke
+            )
+        )
+    }
+}
+
+@Composable
+private fun PositionChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    val p = LocalPalette.current
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(50))
+            .background(if (selected) Coral else p.soft)
+            .border(1.dp, if (selected) Coral else p.stroke, RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp)
+    ) {
+        Text(
+            label,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (selected) Color.White else p.body
+        )
+    }
+}
