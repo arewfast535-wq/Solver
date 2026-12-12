@@ -637,13 +637,19 @@ class AssistantService : Service() {
                         .joinToString(" ")
                         .trim()
                 }
-                val willSearch = exaKeyEarly.isNotBlank() &&
+                // The setting is a master switch for web search: when it is
+                // off, no mode searches (deep checks still run, just without
+                // the web). When it is on, the *mode* decides when search
+                // helps: Max always verifies with search, Auto merges it
+                // into the deep-check pass, Fast/Balanced search only when
+                // the first answer looks unsure.
+                val willSearch = SettingsStore.useSearch &&
+                    exaKeyEarly.isNotBlank() &&
                     fallbackQueryEarly.isNotBlank() && !fromCache &&
                     (mode == AssistMode.MAX ||
                         (needsDeepCheck && mode == AssistMode.AUTO) ||
-                        (SettingsStore.useSearch &&
-                            ((result.needsSearch && result.confidence < 0.92) ||
-                                result.confidence < 0.7)))
+                        ((result.needsSearch && result.confidence < 0.92) ||
+                            result.confidence < 0.7))
                 var escalated = false
                 if (needsDeepCheck && !willSearch) {
                     escalated = true

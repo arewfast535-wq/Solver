@@ -1594,11 +1594,17 @@ private fun SettingsScreen(
             HorizontalDivider(color = p.stroke)
             SettingToggle("Вібрація", vibration, onVibration)
             HorizontalDivider(color = p.stroke)
-            SettingToggle("Пошук, коли є сумніви", useSearch, onUseSearch)
+            SettingToggle("Веб-пошук", useSearch, onUseSearch)
+            Text(
+                "Додатковий крок перевірки, коли режим роботи сам вирішує, що відповідь сумнівна. Вимкнено — програма відповідає без пошуку в інтернеті.",
+                fontSize = 11.5.sp,
+                lineHeight = 15.sp,
+                color = p.muted
+            )
             HorizontalDivider(color = p.stroke)
             SettingToggle("Стелс-режим", stealth, onStealth)
             Text(
-                "Маленька напівпрозора зірка, приглушена картка відповіді і без вібрації — непомітно сидіти на уроці.",
+                "Маленька напівпрозора зірка, приглушена картка відповіді і без вібрації.",
                 fontSize = 11.5.sp,
                 lineHeight = 15.sp,
                 color = p.muted
@@ -1627,14 +1633,6 @@ private fun SettingsScreen(
             Text("Статистика цього пристрою", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
             SliderRow(title = "Запусків", value = "$statsLaunches")
             SliderRow(title = "Відповідей отримано", value = "$statsAnswers")
-            val installDays = ((System.currentTimeMillis() - SettingsStore.installDateMs) / 86_400_000L)
-                .coerceAtLeast(0)
-            SliderRow(title = "Днів з нами", value = "$installDays")
-            SliderRow(
-                title = "Відповідей за ключами 1/2/3/4",
-                value = SettingsStore.keyUsageCounts().joinToString(" · ")
-            )
-            SliderRow(title = "Перевірок у тесті знань", value = "${SettingsStore.prepCount}")
             HorizontalDivider(color = p.stroke)
             SliderRow(title = "Версія застосунку", value = BuildConfig.VERSION_NAME)
             if (BuildConfig.TG_CHANNEL_URL.isNotBlank()) {
