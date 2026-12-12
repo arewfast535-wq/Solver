@@ -43,8 +43,8 @@ android {
         applicationId = "com.testhelper.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
 
         buildConfigField("String", "KEYS_FROM_BUILD", deepSeekKeysFromBuild.asBuildConfigString())
         buildConfigField("String", "SEARCH_KEY_FROM_BUILD", exaKeyFromBuild.asBuildConfigString())
