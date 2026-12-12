@@ -186,7 +186,8 @@ export default {
         confidence: typeof answer.confidence === 'number' ? answer.confidence : 0
       });
     } catch (e) {
-      return json({ error: 'Server error, try again' }, 502);
+      console.error('solve failed:', e && e.message);
+      return json({ error: 'Server error: ' + (e && e.message ? e.message : 'unknown') }, 502);
     }
   }
 };

@@ -15,7 +15,7 @@
   'use strict';
 
   // Адреса твого сервера (Cloudflare Worker). Заміни після деплою.
-  var WORKER_URL = 'https://YOUR-WORKER.workers.dev/solve';
+  var WORKER_URL = 'https://solver-ios.arewfast535.workers.dev/solve';
   // Токен доступу до сервера (якщо задано на сервері). Порожньо — без токена.
   var SOLVER_TOKEN = '';
 
