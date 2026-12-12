@@ -26,6 +26,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.border
@@ -97,6 +98,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
@@ -294,6 +296,7 @@ private fun HelperScreen() {
     var stealth by remember { mutableStateOf(SettingsStore.stealthMode) }
     var bubbleColor by remember { mutableStateOf(SettingsStore.bubbleColor) }
     var prepMode by remember { mutableStateOf(SettingsStore.mode) }
+    var appIcon by remember { mutableStateOf(SettingsStore.appIcon) }
 
     val brand = Build.MANUFACTURER.lowercase()
     val isXiaomi = brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco")
@@ -509,6 +512,26 @@ private fun HelperScreen() {
         if (uris.isNotEmpty()) runPrepPhotos(uris)
     }
 
+    fun applyAppIcon(index: Int) {
+        val names = listOf("IconDark", "IconCoral", "IconBlue", "IconGreen", "IconViolet", "IconWhite")
+        val pm = context.packageManager
+        names.forEachIndexed { i, alias ->
+            try {
+                pm.setComponentEnabledSetting(
+                    ComponentName(context.packageName, "com.testhelper.app.$alias"),
+                    if (i == index) PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                    else PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    PackageManager.DONT_KILL_APP
+                )
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        applyAppIcon(SettingsStore.appIcon)
+    }
+
     fun openTelegramChannel() {
         val url = BuildConfig.TG_CHANNEL_URL
         if (url.isBlank()) return
@@ -664,6 +687,13 @@ private fun HelperScreen() {
                             bubbleColor = it
                             SettingsStore.bubbleColor = it
                             sendBubbleUpdate()
+                        },
+                        appIcon = appIcon,
+                        onAppIcon = {
+                            appIcon = it
+                            SettingsStore.appIcon = it
+                            applyAppIcon(it)
+                            Toast.makeText(context, "Іконку змінено", Toast.LENGTH_SHORT).show()
                         },
                         onOpenPrepTest = { screen = AppScreen.PREP },
                         onOpenTelegram = { openTelegramChannel() },
@@ -871,18 +901,26 @@ private fun ScreenColumn(content: @Composable () -> Unit) {
 
 @Composable
 private fun LogoBox(size: Int) {
+    // In-app logo follows the launcher icon variant chosen in settings.
+    val logoRes = when (SettingsStore.appIcon) {
+        1 -> R.drawable.app_logo_coral
+        2 -> R.drawable.app_logo_blue
+        3 -> R.drawable.app_logo_green
+        4 -> R.drawable.app_logo_violet
+        5 -> R.drawable.app_logo_white
+        else -> R.drawable.app_logo_dark
+    }
     Box(
         Modifier
             .size(size.dp)
             .clip(RoundedCornerShape((size * 0.28f).dp))
-            .background(LogoBox),
-        contentAlignment = Alignment.Center
+            .background(LogoBox)
     ) {
-        Icon(
-            painter = painterResource(R.drawable.ic_star_white),
+        Image(
+            painter = painterResource(logoRes),
             contentDescription = null,
-            tint = Color.White,
-            modifier = Modifier.size((size * 0.52f).dp)
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
         )
     }
 }
@@ -1496,6 +1534,8 @@ private fun SettingsScreen(
     onStealth: (Boolean) -> Unit,
     bubbleColor: Int,
     onBubbleColor: (Int) -> Unit,
+    appIcon: Int,
+    onAppIcon: (Int) -> Unit,
     onOpenPrepTest: () -> Unit,
     onOpenTelegram: () -> Unit,
     statsLaunches: Int,
@@ -1554,6 +1594,59 @@ private fun SettingsScreen(
                         }
                         Spacer(Modifier.height(3.dp))
                         Text(entry.second, fontSize = 10.sp, color = p.muted)
+                    }
+                }
+            }
+        }
+
+        InfoCard {
+            Text("Іконка застосунку", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
+            Text(
+                "Обери вигляд іконки на робочому столі та логотипа в застосунку.",
+                fontSize = 12.5.sp,
+                lineHeight = 17.sp,
+                color = p.muted
+            )
+            val iconVariants = listOf(
+                R.drawable.app_logo_dark to "Темна",
+                R.drawable.app_logo_coral to "Корал",
+                R.drawable.app_logo_blue to "Синя",
+                R.drawable.app_logo_green to "Зелена",
+                R.drawable.app_logo_violet to "Фіолет",
+                R.drawable.app_logo_white to "Біла"
+            )
+            iconVariants.chunked(3).forEachIndexed { rowIdx, rowItems ->
+                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    rowItems.forEachIndexed { colIdx, entry ->
+                        val idx = rowIdx * 3 + colIdx
+                        val selected = appIcon == idx
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Box(
+                                Modifier
+                                    .size(54.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .border(
+                                        if (selected) 2.5.dp else 1.dp,
+                                        if (selected) Coral else p.stroke,
+                                        RoundedCornerShape(14.dp)
+                                    )
+                                    .clickable { onAppIcon(idx) }
+                            ) {
+                                Image(
+                                    painter = painterResource(entry.first),
+                                    contentDescription = entry.second,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                entry.second,
+                                fontSize = 10.5.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                color = if (selected) p.coralDeep else p.muted
+                            )
+                        }
                     }
                 }
             }

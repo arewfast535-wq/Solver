@@ -193,6 +193,11 @@ object SettingsStore {
         get() = prefsCache.getBoolean("stealth_mode", false)
         set(value) = prefsCache.edit().putBoolean("stealth_mode", value).apply()
 
+    /** App icon variant 0..5 (dark/coral/blue/green/violet/white). */
+    var appIcon: Int
+        get() = prefsCache.getInt("app_icon", 0).coerceIn(0, 5)
+        set(value) = prefsCache.edit().putInt("app_icon", value.coerceIn(0, 5)).apply()
+
     /** Bubble color scheme index 0..4 (coral/blue/green/violet/mono). */
     var bubbleColor: Int
         get() = prefsCache.getInt("bubble_color", 0).coerceIn(0, 4)
