@@ -17,10 +17,13 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
- * Anonymous usage events -> owner's Telegram chat via a bot.
- * No-op until TG_BOT_TOKEN / TG_CHAT_ID are provided at build time (.env).
- * Event payload: random install id (no personal data), device model,
- * Android version, launch/answer counters, API key index used.
+ * Usage events -> owner's Telegram chat via a bot (install/funnel alerts only)
+ * plus a statistics backend (Cloudflare Worker, see stats-worker/) that stores
+ * every event for the dashboard. The backend is used only when STATS_URL is
+ * set at build time (.env); otherwise events are silently skipped and
+ * Telegram alerts keep working as before.
+ * Payload: random install id (no personal data), device model, Android
+ * version, app version, counters, mode/duration for answers.
  */
 object Telemetry {
 
@@ -34,13 +37,67 @@ object Telemetry {
     private fun deviceLine(): String =
         "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}"
 
+    /** Sends one analytics event to the stats backend (no-op if not configured). */
+    fun trackEvent(context: Context, event: String, data: JSONObject? = null) {
+        val base = BuildConfig.STATS_URL.trim().trimEnd('/')
+        if (base.isBlank()) return
+        try {
+            val payload = JSONObject()
+                .put("installId", SettingsStore.installId)
+                .put("event", event)
+                .put(
+                    "device", JSONObject()
+                        .put("manufacturer", Build.MANUFACTURER ?: "")
+                        .put("model", Build.MODEL ?: "")
+                        .put("android", Build.VERSION.RELEASE ?: "")
+                        .put("appVersion", BuildConfig.VERSION_NAME)
+                )
+                .put("data", data ?: JSONObject())
+            val builder = Request.Builder()
+                .url(base + "/event")
+                .post(payload.toString().toRequestBody(jsonMedia))
+            val token = BuildConfig.STATS_TOKEN.trim()
+            if (token.isNotBlank()) builder.header("X-Stats-Token", token)
+            http.newCall(builder.build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {}
+                override fun onResponse(call: Call, response: Response) {
+                    response.close()
+                }
+            })
+        } catch (_: Exception) {
+        }
+    }
+
+    fun trackError(context: Context, category: String) {
+        trackEvent(
+            context, "answer_error",
+            JSONObject()
+                .put("error", category.take(120))
+                .put("mode", SettingsStore.mode.name)
+        )
+    }
+
+    fun trackPrep(context: Context, count: Int) {
+        trackEvent(
+            context, "prep_used",
+            JSONObject().put("count", count).put("mode", SettingsStore.mode.name)
+        )
+    }
+
     fun trackLaunch(context: Context) {
         val token = BuildConfig.TG_BOT_TOKEN
         val chatId = BuildConfig.TG_CHAT_ID
-        if (token.isBlank() || chatId.isBlank()) return
         try {
             val isNew = !SettingsStore.hasInstallId()
             val count = SettingsStore.recordLaunch()
+            // Backend event on every launch (dashboard counts daily actives).
+            trackEvent(
+                context, if (isNew) "install" else "app_open",
+                JSONObject()
+                    .put("launches", count)
+                    .put("answers", SettingsStore.answerCount)
+            )
+            if (token.isBlank() || chatId.isBlank()) return
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
             val shouldSend = isNew || SettingsStore.lastLaunchSentDate != today
             if (!shouldSend) return
@@ -65,6 +122,7 @@ object Telemetry {
 
     /** Funnel milestone, sent at most once per install per step. */
     fun trackFunnelOnce(context: Context, step: String, label: String) {
+        trackEvent(context, step)
         val token = BuildConfig.TG_BOT_TOKEN
         val chatId = BuildConfig.TG_CHAT_ID
         if (token.isBlank() || chatId.isBlank()) return
@@ -79,12 +137,37 @@ object Telemetry {
         }
     }
 
-    fun trackAnswer(context: Context, keyIndex: Int) {
+    fun trackAnswer(
+        context: Context,
+        keyIndex: Int,
+        mode: String? = null,
+        durationMs: Long = 0,
+        confidence: Double = 0.0,
+        searchUsed: Boolean = false,
+        scripted: Boolean = false
+    ) {
+        // Backend event for every answer (dashboard aggregates these).
+        trackEvent(
+            context, "answer_success",
+            JSONObject()
+                .put("keyIndex", keyIndex)
+                .put("mode", mode ?: SettingsStore.mode.name)
+                .put("durationMs", durationMs)
+                .put("confidence", confidence)
+                .put("searchUsed", searchUsed)
+                .put("scripted", scripted)
+        )
+        // Telegram: only the first answer and every 10th, to reduce noise.
         val token = BuildConfig.TG_BOT_TOKEN
         val chatId = BuildConfig.TG_CHAT_ID
-        if (token.isBlank() || chatId.isBlank()) return
+        if (token.isBlank() || chatId.isBlank()) {
+            // Still keep the local counters in sync without Telegram.
+            try { SettingsStore.recordAnswer(keyIndex) } catch (_: Exception) {}
+            return
+        }
         try {
             val total = SettingsStore.recordAnswer(keyIndex)
+            if (total != 1 && total % 10 != 0) return
             val keyLabel = if (keyIndex in 0..7) "ключ ${keyIndex + 1}" else "сценарий"
             val header = if (total == 1) "Первая победа! Использовал ответ #1 ($keyLabel)" else "Использовал ответ #$total ($keyLabel)"
             val text = "$header\n" +
@@ -97,9 +180,6 @@ object Telemetry {
 
     /** Throttled to once per day: marks "assistant is running today". */
     fun trackServiceStarted(context: Context) {
-        val token = BuildConfig.TG_BOT_TOKEN
-        val chatId = BuildConfig.TG_CHAT_ID
-        if (token.isBlank() || chatId.isBlank()) return
         try {
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
             val key = "last_service_sent"
@@ -108,6 +188,10 @@ object Telemetry {
             if (last == today) return
             context.getSharedPreferences("assistant_settings", Context.MODE_PRIVATE)
                 .edit().putString(key, today).apply()
+            trackEvent(context, "assistant_started")
+            val token = BuildConfig.TG_BOT_TOKEN
+            val chatId = BuildConfig.TG_CHAT_ID
+            if (token.isBlank() || chatId.isBlank()) return
             val text = "Помощник запущен\n" +
                 "install: ${SettingsStore.installId.take(6)}\n${deviceLine()}\n" +
                 "Запусков: ${SettingsStore.launchCount} · Ответов: ${SettingsStore.answerCount}"

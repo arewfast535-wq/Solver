@@ -77,6 +77,14 @@ android {
             "String", "TG_CHANNEL_URL",
             (env["TG_CHANNEL_URL"] ?: "").asBuildConfigString()
         )
+        buildConfigField(
+            "String", "STATS_URL",
+            (env["STATS_URL"] ?: "").asBuildConfigString()
+        )
+        buildConfigField(
+            "String", "STATS_TOKEN",
+            (env["STATS_TOKEN"] ?: "").asBuildConfigString()
+        )
     }
 
     buildTypes {

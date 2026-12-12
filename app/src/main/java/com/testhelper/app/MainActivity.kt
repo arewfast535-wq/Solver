@@ -121,6 +121,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -461,7 +462,10 @@ private fun HelperScreen() {
             }
             val out = deferred.awaitAll()
             prepResults = out
-            if (out.isNotEmpty()) SettingsStore.recordPrep()
+            if (out.isNotEmpty()) {
+                SettingsStore.recordPrep()
+                Telemetry.trackPrep(context, out.size)
+            }
             prepLoading = false
         }
     }
@@ -501,7 +505,10 @@ private fun HelperScreen() {
                 )
                 prepResults = out.toList()
             }
-            if (out.isNotEmpty()) SettingsStore.recordPrep()
+            if (out.isNotEmpty()) {
+                SettingsStore.recordPrep()
+                Telemetry.trackPrep(context, out.size)
+            }
             prepLoading = false
         }
     }
@@ -681,18 +688,30 @@ private fun HelperScreen() {
                             stealth = it
                             SettingsStore.stealthMode = it
                             sendBubbleUpdate()
+                            Telemetry.trackEvent(
+                                context, "stealth_changed",
+                                JSONObject().put("enabled", it)
+                            )
                         },
                         bubbleColor = bubbleColor,
                         onBubbleColor = {
                             bubbleColor = it
                             SettingsStore.bubbleColor = it
                             sendBubbleUpdate()
+                            Telemetry.trackEvent(
+                                context, "bubble_color_changed",
+                                JSONObject().put("index", it)
+                            )
                         },
                         appIcon = appIcon,
                         onAppIcon = {
                             appIcon = it
                             SettingsStore.appIcon = it
                             applyAppIcon(it)
+                            Telemetry.trackEvent(
+                                context, "icon_changed",
+                                JSONObject().put("index", it)
+                            )
                             Toast.makeText(context, "Іконку змінено", Toast.LENGTH_SHORT).show()
                         },
                         onOpenPrepTest = { screen = AppScreen.PREP },

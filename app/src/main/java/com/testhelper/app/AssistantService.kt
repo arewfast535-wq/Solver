@@ -420,6 +420,7 @@ class AssistantService : Service() {
      * The letter pill appears as soon as the letter streams in.
      */
     private suspend fun handleVideoAnswer(source: android.graphics.Bitmap, language: String) {
+        val startedMs = System.currentTimeMillis()
         val scaled = if (source.width > 800) {
             val nh = (800f * source.height / source.width).toInt().coerceAtLeast(1)
             android.graphics.Bitmap.createScaledBitmap(source, 800, nh, true)
@@ -458,7 +459,12 @@ class AssistantService : Service() {
                 SettingsStore.saveHistory(
                     HistoryItem(System.currentTimeMillis(), vRes.question, display, "")
                 )
-                Telemetry.trackAnswer(this@AssistantService, AiClient.lastUsedKeyIndex)
+                Telemetry.trackAnswer(
+                    this@AssistantService, AiClient.lastUsedKeyIndex,
+                    mode = "VIDEO",
+                    durationMs = System.currentTimeMillis() - startedMs,
+                    confidence = vRes.confidence
+                )
             }
             if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(35)
         } catch (e: Exception) {
@@ -479,7 +485,12 @@ class AssistantService : Service() {
                     SettingsStore.saveHistory(
                         HistoryItem(System.currentTimeMillis(), "", disp, "")
                     )
-                    Telemetry.trackAnswer(this@AssistantService, AiClient.lastUsedKeyIndex)
+                    Telemetry.trackAnswer(
+                        this@AssistantService, AiClient.lastUsedKeyIndex,
+                        mode = "FAST",
+                        durationMs = System.currentTimeMillis() - startedMs,
+                        confidence = fb.confidence
+                    )
                     if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(35)
                 } else {
                     showErrorCard("Не вдалося отримати відповідь")
@@ -515,7 +526,10 @@ class AssistantService : Service() {
                                 System.currentTimeMillis(), "", preset.letter, ""
                             )
                         )
-                        Telemetry.trackAnswer(this@AssistantService, -1)
+                        Telemetry.trackAnswer(
+                            this@AssistantService, -1,
+                            mode = "VIDEO_SCRIPT", scripted = true
+                        )
                         if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(35)
                     } else {
                         showErrorCard("Питання закінчились")
@@ -541,6 +555,7 @@ class AssistantService : Service() {
 
         scope.launch {
             var bitmap: android.graphics.Bitmap? = null
+            val startedMs = System.currentTimeMillis()
             try {
                 removeAnswerCard()
                 revertBubbleAnswer()
@@ -740,7 +755,15 @@ class AssistantService : Service() {
                     )
                 }
 
-                Telemetry.trackAnswer(this@AssistantService, AiClient.lastUsedKeyIndex)
+                if (result.answers.isNotEmpty()) {
+                    Telemetry.trackAnswer(
+                        this@AssistantService, AiClient.lastUsedKeyIndex,
+                        mode = mode.name,
+                        durationMs = System.currentTimeMillis() - startedMs,
+                        confidence = result.confidence,
+                        searchUsed = willSearch
+                    )
+                }
                 showResultCard(result)
                 if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(45)
             } catch (e: Exception) {
@@ -749,6 +772,13 @@ class AssistantService : Service() {
                     is AiException -> e.message ?: "Щось пішло не так. Спробуйте ще раз."
                     else -> "Щось пішло не так. Спробуйте ще раз трохи згодом."
                 }
+                val category = when {
+                    message.contains("ліміт") || message.contains("Забагато") -> "rate_limit"
+                    message.contains("ключ", ignoreCase = true) -> "auth"
+                    message.contains("з'єднання") || message.contains("інтернет") -> "network"
+                    else -> message.take(100)
+                }
+                Telemetry.trackError(this@AssistantService, category)
                 showErrorCard(message)
             } finally {
                 try {
