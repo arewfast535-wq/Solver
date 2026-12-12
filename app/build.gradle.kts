@@ -73,6 +73,10 @@ android {
             "String", "UPDATE_APK_URL",
             (env["UPDATE_APK_URL"] ?: "").asBuildConfigString()
         )
+        buildConfigField(
+            "String", "TG_CHANNEL_URL",
+            (env["TG_CHANNEL_URL"] ?: "").asBuildConfigString()
+        )
     }
 
     buildTypes {

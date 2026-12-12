@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -113,6 +114,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -191,7 +194,7 @@ private fun interTypography() = Typography(
 private enum class AppScreen(val title: String) {
     HOME("Головна"),
     VIDEO("Відео"),
-    PREP("Підготовка"),
+    PREP("Тест знань"),
     SETTINGS("Налаштування"),
     HISTORY("Історія")
 }
@@ -269,8 +272,6 @@ private fun HelperScreen() {
     var prepInput by remember { mutableStateOf("") }
     var prepLoading by remember { mutableStateOf(false) }
     var prepResults by remember { mutableStateOf<List<PrepItem>>(emptyList()) }
-    var showUpdateDialog by remember { mutableStateOf(false) }
-    var updateLatestVersion by remember { mutableStateOf(0) }
     val prepScope = rememberCoroutineScope()
 
     var mode by remember { mutableStateOf(SettingsStore.mode) }
@@ -290,6 +291,9 @@ private fun HelperScreen() {
     var showAccessHint by remember { mutableStateOf(false) }
     var showOemHint by remember { mutableStateOf(false) }
     var videoMode by remember { mutableStateOf(SettingsStore.videoMode) }
+    var stealth by remember { mutableStateOf(SettingsStore.stealthMode) }
+    var bubbleColor by remember { mutableStateOf(SettingsStore.bubbleColor) }
+    var prepMode by remember { mutableStateOf(SettingsStore.mode) }
 
     val brand = Build.MANUFACTURER.lowercase()
     val isXiaomi = brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco")
@@ -326,6 +330,12 @@ private fun HelperScreen() {
         while (true) {
             delay(1800)
             refreshStatuses()
+        }
+    }
+
+    LaunchedEffect(hasOverlay) {
+        if (hasOverlay) {
+            Telemetry.trackFunnelOnce(context, "overlay_allowed", "Разрешил показ поверх окон")
         }
     }
 
@@ -427,25 +437,28 @@ private fun HelperScreen() {
         }
         prepLoading = true
         prepResults = emptyList()
+        val useMode = prepMode
         prepScope.launch {
-            val out = mutableListOf<PrepItem>()
-            for (qText in lines) {
-                val r = try {
-                    withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        AiClient.analyzeTextQuestion(qText, SettingsStore.answerLanguage)
+            // Questions run in parallel (requests are paced inside the
+            // client), so a list finishes much faster than sequentially.
+            val deferred = lines.map { qText ->
+                async(kotlinx.coroutines.Dispatchers.IO) {
+                    val r = try {
+                        AiClient.analyzeTextQuestion(qText, SettingsStore.answerLanguage, useMode)
+                    } catch (_: Exception) {
+                        null
                     }
-                } catch (_: Exception) {
-                    null
-                }
-                out.add(
                     PrepItem(
                         qText,
                         r?.letter?.ifBlank { "?" } ?: "?",
-                        r?.text?.ifBlank { "Помилка" } ?: "Помилка"
+                        r?.text?.ifBlank { "Помилка" } ?: "Помилка",
+                        r?.explanation ?: ""
                     )
-                )
-                prepResults = out.toList()
+                }
             }
+            val out = deferred.awaitAll()
+            prepResults = out
+            if (out.isNotEmpty()) SettingsStore.recordPrep()
             prepLoading = false
         }
     }
@@ -467,7 +480,7 @@ private fun HelperScreen() {
                 val r = try {
                     withContext(kotlinx.coroutines.Dispatchers.IO) {
                         AiClient.analyzeScreenshot(
-                            bmp, AssistMode.FAST, SettingsStore.answerLanguage
+                            bmp, prepMode, SettingsStore.answerLanguage
                         )
                     }
                 } catch (_: Exception) {
@@ -479,11 +492,13 @@ private fun HelperScreen() {
                     PrepItem(
                         r?.question?.ifBlank { "Фото питання" } ?: "Фото питання",
                         first?.letter?.ifBlank { "?" } ?: "?",
-                        first?.text ?: "Помилка розпізнавання"
+                        first?.text ?: "Помилка розпізнавання",
+                        r?.explanation ?: ""
                     )
                 )
                 prepResults = out.toList()
             }
+            if (out.isNotEmpty()) SettingsStore.recordPrep()
             prepLoading = false
         }
     }
@@ -494,31 +509,12 @@ private fun HelperScreen() {
         if (uris.isNotEmpty()) runPrepPhotos(uris)
     }
 
-    fun checkForUpdate() {
-        if (BuildConfig.UPDATE_URL.isBlank()) {
-            Toast.makeText(context, "Перевірка оновлень недоступна", Toast.LENGTH_SHORT).show()
-            return
-        }
-        prepScope.launch {
-            val latest = withContext(kotlinx.coroutines.Dispatchers.IO) {
-                try {
-                    AiClient.fetchLatestVersionCode()
-                } catch (_: Exception) {
-                    null
-                }
-            }
-            when {
-                latest == null -> Toast.makeText(
-                    context, "Не вдалося перевірити оновлення", Toast.LENGTH_SHORT
-                ).show()
-                latest > BuildConfig.VERSION_CODE -> {
-                    updateLatestVersion = latest
-                    showUpdateDialog = true
-                }
-                else -> Toast.makeText(
-                    context, "Встановлено останню версію", Toast.LENGTH_SHORT
-                ).show()
-            }
+    fun openTelegramChannel() {
+        val url = BuildConfig.TG_CHANNEL_URL
+        if (url.isBlank()) return
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Exception) {
         }
     }
 
@@ -528,6 +524,8 @@ private fun HelperScreen() {
             .setAction(AssistantService.ACTION_UPDATE_BUBBLE)
             .putExtra(AssistantService.EXTRA_BUBBLE_SIZE, SettingsStore.bubbleSizeDp)
             .putExtra(AssistantService.EXTRA_BUBBLE_ALPHA, SettingsStore.bubbleAlpha)
+            .putExtra(AssistantService.EXTRA_BUBBLE_COLOR, SettingsStore.bubbleColor)
+            .putExtra(AssistantService.EXTRA_STEALTH, SettingsStore.stealthMode)
         try {
             ContextCompat.startForegroundService(context, intent)
         } catch (_: Exception) {
@@ -558,7 +556,6 @@ private fun HelperScreen() {
                         if (BuildConfig.VIDEO_SECTION) {
                             NavItem(AppScreen.VIDEO, Icons.Filled.PlayArrow, screen) { screen = it }
                         }
-                        NavItem(AppScreen.PREP, Icons.Filled.Edit, screen) { screen = it }
                         NavItem(AppScreen.SETTINGS, Icons.Filled.Settings, screen) { screen = it }
                         NavItem(AppScreen.HISTORY, Icons.AutoMirrored.Filled.List, screen) { screen = it }
                     }
@@ -606,7 +603,10 @@ private fun HelperScreen() {
                         loading = prepLoading,
                         results = prepResults,
                         onAnalyze = { runPrepText() },
-                        onPickPhotos = { galleryLauncher.launch("image/*") }
+                        onPickPhotos = { galleryLauncher.launch("image/*") },
+                        onBack = { screen = AppScreen.SETTINGS },
+                        mode = prepMode,
+                        onModeChange = { prepMode = it }
                     )
                     AppScreen.SETTINGS -> SettingsScreen(
                         themeMode = themeMode,
@@ -653,7 +653,20 @@ private fun HelperScreen() {
                             answerHoldSec = it
                             SettingsStore.answerHoldSec = it
                         },
-                        onCheckUpdate = { checkForUpdate() },
+                        stealth = stealth,
+                        onStealth = {
+                            stealth = it
+                            SettingsStore.stealthMode = it
+                            sendBubbleUpdate()
+                        },
+                        bubbleColor = bubbleColor,
+                        onBubbleColor = {
+                            bubbleColor = it
+                            SettingsStore.bubbleColor = it
+                            sendBubbleUpdate()
+                        },
+                        onOpenPrepTest = { screen = AppScreen.PREP },
+                        onOpenTelegram = { openTelegramChannel() },
                         statsLaunches = statsLaunches,
                         statsAnswers = statsAnswers
                     )
@@ -706,49 +719,6 @@ private fun HelperScreen() {
                 dismissButton = {
                     TextButton(onClick = { showAccessHint = false }) {
                         Text("Скасувати", fontSize = 14.sp, color = dp.muted)
-                    }
-                }
-            )
-        }
-
-        if (showUpdateDialog) {
-            val dp = LocalPalette.current
-            AlertDialog(
-                onDismissRequest = { showUpdateDialog = false },
-                containerColor = dp.card,
-                title = {
-                    Text(
-                        "Доступне оновлення",
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = dp.ink
-                    )
-                },
-                text = {
-                    Text(
-                        "Вже доступна версія $updateLatestVersion. Завантажити новий APK?",
-                        fontSize = 13.5.sp,
-                        lineHeight = 19.sp,
-                        color = dp.body
-                    )
-                },
-                confirmButton = {
-                    TextButton(onClick = {
-                        showUpdateDialog = false
-                        val url = BuildConfig.UPDATE_APK_URL.ifBlank { BuildConfig.UPDATE_URL }
-                        if (url.isNotBlank()) {
-                            try {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                            } catch (_: Exception) {
-                            }
-                        }
-                    }) {
-                        Text("Завантажити", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Coral)
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showUpdateDialog = false }) {
-                        Text("Пізніше", fontSize = 14.sp, color = dp.muted)
                     }
                 }
             )
@@ -1223,21 +1193,66 @@ private fun PrepScreen(
     loading: Boolean,
     results: List<PrepItem>,
     onAnalyze: () -> Unit,
-    onPickPhotos: () -> Unit
+    onPickPhotos: () -> Unit,
+    onBack: () -> Unit,
+    mode: AssistMode,
+    onModeChange: (AssistMode) -> Unit
 ) {
     val p = LocalPalette.current
     val context = LocalContext.current
+    val shortTitles = mapOf(
+        AssistMode.FAST to "Швидкий",
+        AssistMode.BALANCED to "Баланс",
+        AssistMode.AUTO to "Авто",
+        AssistMode.MAX to "Макс"
+    )
     ScreenColumn {
-        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text("Підготовка", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
-            Text(
-                "Встав питання — отримаєш відповіді списком",
-                fontSize = 12.5.sp,
-                color = p.muted
-            )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(p.card)
+                    .border(1.dp, p.stroke, CircleShape)
+                    .clickable(onClick = onBack),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.ArrowBack,
+                    contentDescription = "Назад",
+                    tint = p.ink,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+            Spacer(Modifier.width(11.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Тест знань", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
+                Text(
+                    "Перевір, як помічник відповідає — без запуску на самому тесті",
+                    fontSize = 12.sp,
+                    color = p.muted
+                )
+            }
         }
 
         InfoCard {
+            Text("Режим перевірки", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.body)
+            AssistMode.values().toList().chunked(2).forEach { rowItems ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    rowItems.forEach { item ->
+                        PositionChip(shortTitles[item] ?: item.title, mode == item) { onModeChange(item) }
+                    }
+                }
+            }
+            TextButton(onClick = {
+                onInputChange(
+                    "Скільки буде 7 × 8?\n" +
+                        "Який хімічний символ кисню?\n" +
+                        "Хто написав «Кобзаря»?"
+                )
+            }) {
+                Text("Спробувати приклад", fontSize = 13.sp, color = Coral)
+            }
             OutlinedTextField(
                 value = input,
                 onValueChange = onInputChange,
@@ -1340,6 +1355,14 @@ private fun PrepScreen(
                                 color = p.ink,
                                 lineHeight = 19.sp,
                                 modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (item.explanation.isNotBlank()) {
+                            Text(
+                                item.explanation,
+                                fontSize = 12.5.sp,
+                                color = p.muted,
+                                lineHeight = 17.sp
                             )
                         }
                     }
@@ -1469,7 +1492,12 @@ private fun SettingsScreen(
     onAnswerDisplay: (String) -> Unit,
     answerHoldSec: Int,
     onAnswerHoldSec: (Int) -> Unit,
-    onCheckUpdate: () -> Unit,
+    stealth: Boolean,
+    onStealth: (Boolean) -> Unit,
+    bubbleColor: Int,
+    onBubbleColor: (Int) -> Unit,
+    onOpenPrepTest: () -> Unit,
+    onOpenTelegram: () -> Unit,
     statsLaunches: Int,
     statsAnswers: Int
 ) {
@@ -1495,6 +1523,40 @@ private fun SettingsScreen(
                 steps = 14,
                 colors = sliderColors()
             )
+            HorizontalDivider(color = p.stroke)
+            Text("Колір зірки", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.body)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                val schemeColors = listOf(
+                    Color(0xFF34343F) to "Корал",
+                    Color(0xFF3B82F6) to "Синя",
+                    Color(0xFF10B981) to "Зелена",
+                    Color(0xFF8B5CF6) to "Фіолет",
+                    Color(0xFFFFFFFF) to "Біла"
+                )
+                schemeColors.forEachIndexed { idx, entry ->
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box(
+                            Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(entry.first)
+                                .border(
+                                    if (bubbleColor == idx) 2.dp else 1.dp,
+                                    if (bubbleColor == idx) Coral else p.stroke,
+                                    CircleShape
+                                )
+                                .clickable { onBubbleColor(idx) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (bubbleColor == idx) {
+                                Text("✓", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                            }
+                        }
+                        Spacer(Modifier.height(3.dp))
+                        Text(entry.second, fontSize = 10.sp, color = p.muted)
+                    }
+                }
+            }
         }
 
         InfoCard {
@@ -1533,18 +1595,54 @@ private fun SettingsScreen(
             SettingToggle("Вібрація", vibration, onVibration)
             HorizontalDivider(color = p.stroke)
             SettingToggle("Пошук, коли є сумніви", useSearch, onUseSearch)
+            HorizontalDivider(color = p.stroke)
+            SettingToggle("Стелс-режим", stealth, onStealth)
+            Text(
+                "Маленька напівпрозора зірка, приглушена картка відповіді і без вібрації — непомітно сидіти на уроці.",
+                fontSize = 11.5.sp,
+                lineHeight = 15.sp,
+                color = p.muted
+            )
+        }
+
+        InfoCard {
+            Text("Тест знань", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
+            Text(
+                "Встав питання або прикріпи фото — і побачиш, як помічник відповідає, прямо тут.",
+                fontSize = 12.5.sp,
+                lineHeight = 17.sp,
+                color = p.muted
+            )
+            Button(
+                onClick = onOpenPrepTest,
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
+            ) {
+                Text("Відкрити тест знань", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            }
         }
 
         InfoCard {
             Text("Статистика цього пристрою", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
             SliderRow(title = "Запусків", value = "$statsLaunches")
             SliderRow(title = "Відповідей отримано", value = "$statsAnswers")
+            val installDays = ((System.currentTimeMillis() - SettingsStore.installDateMs) / 86_400_000L)
+                .coerceAtLeast(0)
+            SliderRow(title = "Днів з нами", value = "$installDays")
+            SliderRow(
+                title = "Відповідей за ключами 1/2/3/4",
+                value = SettingsStore.keyUsageCounts().joinToString(" · ")
+            )
+            SliderRow(title = "Перевірок у тесті знань", value = "${SettingsStore.prepCount}")
             HorizontalDivider(color = p.stroke)
             SliderRow(title = "Версія застосунку", value = BuildConfig.VERSION_NAME)
-            Row {
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = onCheckUpdate) {
-                    Text("Перевірити оновлення", fontSize = 13.sp, color = Coral)
+            if (BuildConfig.TG_CHANNEL_URL.isNotBlank()) {
+                Row {
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = onOpenTelegram) {
+                        Text("Наш Telegram-канал", fontSize = 13.sp, color = Coral)
+                    }
                 }
             }
         }

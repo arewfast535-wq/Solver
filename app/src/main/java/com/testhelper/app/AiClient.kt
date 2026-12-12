@@ -48,7 +48,7 @@ object AiClient {
         private set
 
     /** Paces model requests (min. gap between POSTs) to avoid 429 bursts. */
-    private fun paceRequests(minGapMs: Long = 1500L) {
+    private fun paceRequests(minGapMs: Long = 1000L) {
         synchronized(this) {
             val now = System.currentTimeMillis()
             if (lastPostAtMs > 0) {
@@ -80,9 +80,21 @@ object AiClient {
 
         val withImage = includeImage ?: (previousJson == null)
         val b64 = if (withImage) {
-            val out = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
-            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            // Downscale wide screenshots before upload: the server resizes
+            // to ~1MP anyway, so this only saves transfer time.
+            val scaled = if (bitmap.width > 900) {
+                val nh = (900f * bitmap.height / bitmap.width).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(bitmap, 900, nh, true)
+            } else {
+                null
+            }
+            try {
+                val out = ByteArrayOutputStream()
+                (scaled ?: bitmap).compress(Bitmap.CompressFormat.JPEG, 80, out)
+                Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            } finally {
+                scaled?.recycle()
+            }
         } else ""
 
         val system = buildString {
@@ -464,14 +476,18 @@ object AiClient {
         throw AiException(lastError ?: "Не вдалося отримати відповідь")
     }
 
-    /** Text-only question (preparation mode): one fast non-streaming call. */
-    fun analyzeTextQuestion(question: String, languageCode: String): VideoResult {
+    /** Text-only question (knowledge-test mode): one non-streaming call. */
+    fun analyzeTextQuestion(
+        question: String,
+        languageCode: String,
+        mode: AssistMode = AssistMode.FAST
+    ): VideoResult {
         val keys = SettingsStore.mainKeys()
         if (keys.isEmpty()) throw AiException("Немає ключа доступу.")
         val langName = if (languageCode == "en") "English" else "Ukrainian"
         val system = "You are a fast quiz solver. The user gives you a quiz question as text. " +
             "Output ONLY compact JSON, no markdown: " +
-            "{\"letter\":\"Б\",\"text\":\"...\",\"confidence\":0.95}. " +
+            "{\"letter\":\"Б\",\"text\":\"...\",\"explanation\":\"one short sentence in $langName\",\"confidence\":0.95}. " +
             "letter is the correct option label (А/Б/В/Г or A/B/C/D by order), " +
             "text is the exact correct answer. If the question lists options, letter matches them. " +
             "The question is in $langName."
@@ -484,11 +500,29 @@ object AiClient {
             .put("model", MODEL)
             .put("messages", messages)
             .put("stream", false)
-            .put("thinking", JSONObject().put("type", "disabled"))
             .put("temperature", 0.2)
-            .put("max_tokens", 300)
-            .toString()
-        val raw = postWithRotation(keys, body)
+        when (mode) {
+            AssistMode.FAST -> {
+                body.put("thinking", JSONObject().put("type", "disabled"))
+                body.put("max_tokens", 300)
+            }
+            AssistMode.BALANCED -> {
+                body.put("thinking", JSONObject().put("type", "enabled"))
+                body.put("reasoning_effort", "low")
+                body.put("max_tokens", 800)
+            }
+            AssistMode.AUTO -> {
+                body.put("thinking", JSONObject().put("type", "enabled"))
+                body.put("reasoning_effort", "high")
+                body.put("max_tokens", 1500)
+            }
+            AssistMode.MAX -> {
+                body.put("thinking", JSONObject().put("type", "enabled"))
+                body.put("reasoning_effort", "max")
+                body.put("max_tokens", 2200)
+            }
+        }
+        val raw = postWithRotation(keys, body.toString())
         val jsonText = extractJsonObject(raw)
             ?: throw AiException("Не вдалося розібрати відповідь.")
         val o = JSONObject(jsonText)
@@ -496,20 +530,9 @@ object AiClient {
             letter = o.optString("letter", "").trim().take(3),
             text = o.optString("text", "").trim(),
             confidence = o.optDouble("confidence", 0.0),
-            question = question
+            question = question,
+            explanation = o.optString("explanation", "").trim()
         )
-    }
-
-    /** Fetches the latest versionCode from UPDATE_URL (plain text). Null = unavailable. */
-    fun fetchLatestVersionCode(): Int? {
-        val url = BuildConfig.UPDATE_URL.trim()
-        if (url.isBlank()) return null
-        val request = Request.Builder().url(url).get().build()
-        http.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return null
-            val text = response.body?.string().orEmpty()
-            return text.trim().take(20).toIntOrNull()
-        }
     }
 
     fun parseResult(raw: String): AnalysisResult {

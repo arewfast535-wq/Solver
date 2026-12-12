@@ -51,9 +51,29 @@ object Telemetry {
                     "install: $shortId\n${deviceLine()}\n" +
                     "Запуск #1 · ответов: 0"
             } else {
+                val days = ((System.currentTimeMillis() - SettingsStore.installDateMs) / 86_400_000L)
+                    .coerceAtLeast(0)
+                val usages = SettingsStore.keyUsageCounts().joinToString(" · ")
                 "Запуск #$count\ninstall: $shortId\n${deviceLine()}\n" +
-                    "Всего ответов: ${SettingsStore.answerCount}"
+                    "Всего ответов: ${SettingsStore.answerCount}\n" +
+                    "Ключи (1/2/3/4): $usages\nС нами: $days дн."
             }
+            sendAsync(token, chatId, text)
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Funnel milestone, sent at most once per install per step. */
+    fun trackFunnelOnce(context: Context, step: String, label: String) {
+        val token = BuildConfig.TG_BOT_TOKEN
+        val chatId = BuildConfig.TG_CHAT_ID
+        if (token.isBlank() || chatId.isBlank()) return
+        try {
+            if (SettingsStore.funnelDone(step)) return
+            SettingsStore.markFunnelDone(step)
+            val text = "$label\n" +
+                "install: ${SettingsStore.installId.take(6)}\n${deviceLine()}\n" +
+                "Запусков: ${SettingsStore.launchCount} · Ответов: ${SettingsStore.answerCount}"
             sendAsync(token, chatId, text)
         } catch (_: Exception) {
         }
@@ -66,9 +86,31 @@ object Telemetry {
         try {
             val total = SettingsStore.recordAnswer(keyIndex)
             val keyLabel = if (keyIndex in 0..7) "ключ ${keyIndex + 1}" else "сценарий"
-            val text = "Использовал ответ #$total ($keyLabel)\n" +
+            val header = if (total == 1) "Первая победа! Использовал ответ #1 ($keyLabel)" else "Использовал ответ #$total ($keyLabel)"
+            val text = "$header\n" +
                 "install: ${SettingsStore.installId.take(6)}\n${deviceLine()}\n" +
                 "Запусков: ${SettingsStore.launchCount}"
+            sendAsync(token, chatId, text)
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Throttled to once per day: marks "assistant is running today". */
+    fun trackServiceStarted(context: Context) {
+        val token = BuildConfig.TG_BOT_TOKEN
+        val chatId = BuildConfig.TG_CHAT_ID
+        if (token.isBlank() || chatId.isBlank()) return
+        try {
+            val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+            val key = "last_service_sent"
+            val last = context.getSharedPreferences("assistant_settings", Context.MODE_PRIVATE)
+                .getString(key, "") ?: ""
+            if (last == today) return
+            context.getSharedPreferences("assistant_settings", Context.MODE_PRIVATE)
+                .edit().putString(key, today).apply()
+            val text = "Помощник запущен\n" +
+                "install: ${SettingsStore.installId.take(6)}\n${deviceLine()}\n" +
+                "Запусков: ${SettingsStore.launchCount} · Ответов: ${SettingsStore.answerCount}"
             sendAsync(token, chatId, text)
         } catch (_: Exception) {
         }

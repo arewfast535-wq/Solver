@@ -44,13 +44,15 @@ data class VideoResult(
     val letter: String = "",
     val text: String = "",
     val confidence: Double = 0.0,
-    val question: String = ""
+    val question: String = "",
+    val explanation: String = ""
 )
 
 data class PrepItem(
     val question: String,
     val letter: String,
-    val text: String
+    val text: String,
+    val explanation: String = ""
 )
 
 data class HistoryItem(

@@ -188,6 +188,45 @@ object SettingsStore {
         get() = prefsCache.getBoolean("video_mode", false)
         set(value) = prefsCache.edit().putBoolean("video_mode", value).apply()
 
+    /** Stealth: tiny faint bubble, no pill, dimmed card, no vibration. */
+    var stealthMode: Boolean
+        get() = prefsCache.getBoolean("stealth_mode", false)
+        set(value) = prefsCache.edit().putBoolean("stealth_mode", value).apply()
+
+    /** Bubble color scheme index 0..4 (coral/blue/green/violet/mono). */
+    var bubbleColor: Int
+        get() = prefsCache.getInt("bubble_color", 0).coerceIn(0, 4)
+        set(value) = prefsCache.edit().putInt("bubble_color", value.coerceIn(0, 4)).apply()
+
+    var installDateMs: Long
+        get() {
+            val existing = prefsCache.getLong("install_date", 0L)
+            if (existing > 0) return existing
+            val now = System.currentTimeMillis()
+            prefsCache.edit().putLong("install_date", now).apply()
+            return now
+        }
+        set(value) = prefsCache.edit().putLong("install_date", value).apply()
+
+    fun keyUsageCounts(): List<Int> =
+        (0..3).map { prefsCache.getInt("key_usage_$it", 0) }
+
+    var lastAnswerMs: Long
+        get() = prefsCache.getLong("last_answer_ms", 0L)
+        set(value) = prefsCache.edit().putLong("last_answer_ms", value).apply()
+
+    var prepCount: Int
+        get() = prefsCache.getInt("prep_count", 0)
+        set(value) = prefsCache.edit().putInt("prep_count", value).apply()
+
+    /** One-time funnel milestones (overlay allowed, assistant started...). */
+    fun funnelDone(step: String): Boolean =
+        prefsCache.getBoolean("funnel_$step", false)
+
+    fun markFunnelDone(step: String) {
+        prefsCache.edit().putBoolean("funnel_$step", true).apply()
+    }
+
     /** "card" (default) or "button" — where a single short answer is shown. */
     var answerOutput: String
         get() = prefsCache.getString("answer_output", "card") ?: "card"
@@ -262,11 +301,18 @@ object SettingsStore {
     fun recordAnswer(keyIndex: Int): Int {
         val total = answerCount + 1
         answerCount = total
+        lastAnswerMs = System.currentTimeMillis()
         if (keyIndex in 0..7) {
             val k = "key_usage_$keyIndex"
             prefsCache.edit().putInt(k, prefsCache.getInt(k, 0) + 1).apply()
         }
         return total
+    }
+
+    fun recordPrep(): Int {
+        val next = prepCount + 1
+        prepCount = next
+        return next
     }
 
     fun nextKeyIndex(size: Int): Int {

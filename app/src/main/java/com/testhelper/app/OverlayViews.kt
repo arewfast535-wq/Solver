@@ -62,6 +62,40 @@ class BubbleView(context: Context) : View(context) {
     }
 
     private val starIcon: Drawable? = ContextCompat.getDrawable(context, R.drawable.ic_star_white)
+    private val starDarkIcon: Drawable? = ContextCompat.getDrawable(context, R.drawable.ic_star)
+
+    private var scheme: Int = 0
+    private var rimColorInt: Int = Color.parseColor("#FF4D2E")
+
+    fun setColorScheme(index: Int) {
+        val s = index.coerceIn(0, 4)
+        scheme = s
+        rimColorInt = Color.parseColor(
+            listOf("#FF4D2E", "#93C5FD", "#6EE7B7", "#C4B5FD", "#17171B")[s]
+        )
+        refreshShader()
+        invalidate()
+    }
+
+    private fun refreshShader() {
+        if (width == 0 || height == 0) return
+        val pairs = listOf(
+            Color.parseColor("#34343F") to Color.parseColor("#131318"),
+            Color.parseColor("#3B82F6") to Color.parseColor("#1D4ED8"),
+            Color.parseColor("#10B981") to Color.parseColor("#065F46"),
+            Color.parseColor("#8B5CF6") to Color.parseColor("#5B21B6"),
+            Color.parseColor("#FFFFFF") to Color.parseColor("#D8D8DC")
+        )
+        val (c1, c2) = pairs[scheme]
+        val radius = minOf(width, height) / 2f
+        val cx = width / 2f
+        val cy = height / 2f
+        discPaint.shader = android.graphics.LinearGradient(
+            cx - radius, cy - radius, cx + radius, cy + radius,
+            c1, c2,
+            android.graphics.Shader.TileMode.CLAMP
+        )
+    }
     private val discPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -101,16 +135,7 @@ class BubbleView(context: Context) : View(context) {
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        val radius = minOf(w, h) / 2f
-        val cx = w / 2f
-        val cy = h / 2f
-        val shader = android.graphics.LinearGradient(
-            cx - radius, cy - radius, cx + radius, cy + radius,
-            Color.parseColor("#34343F"),
-            Color.parseColor("#131318"),
-            android.graphics.Shader.TileMode.CLAMP
-        )
-        discPaint.shader = shader
+        refreshShader()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -155,7 +180,7 @@ class BubbleView(context: Context) : View(context) {
         )
         val rimCorner = (corner - rimInset).coerceAtLeast(2f)
         ringPaint.alpha = 120
-        ringPaint.color = Color.parseColor("#FF4D2E")
+        ringPaint.color = rimColorInt
         ringPaint.strokeWidth = 1.8f * density
         canvas.drawRoundRect(rim, rimCorner, rimCorner, ringPaint)
 
@@ -189,7 +214,7 @@ class BubbleView(context: Context) : View(context) {
         if (txt != null) {
             // Pill mode: small star at the left, answer text centered.
             val starSize = 15f * density
-            starIcon?.let { d ->
+            (if (scheme == 4) starDarkIcon else starIcon)?.let { d ->
                 d.setBounds(
                     (outer.left + 11f * density).toInt(),
                     (cy - starSize / 2f).toInt(),
@@ -199,6 +224,7 @@ class BubbleView(context: Context) : View(context) {
                 d.draw(canvas)
             }
             val baseSize = 13f * density
+            textPaint.color = if (scheme == 4) Color.parseColor("#17171B") else Color.WHITE
             textPaint.textSize = baseSize
             val measured = textPaint.measureText(txt)
             val avail = rectW - 46f * density
@@ -212,7 +238,7 @@ class BubbleView(context: Context) : View(context) {
             canvas.drawText(txt, cx + 9f * density, textY, textPaint)
         } else {
             // white star glyph (gently pulsing while busy)
-            starIcon?.let { d ->
+            (if (scheme == 4) starDarkIcon else starIcon)?.let { d ->
                 val pulse = if (busy) {
                     1f + 0.10f * kotlin.math.sin(SystemClock.uptimeMillis() / 180.0).toFloat()
                 } else {

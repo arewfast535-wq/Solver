@@ -50,6 +50,8 @@ class AssistantService : Service() {
         const val ACTION_UPDATE_BUBBLE = "com.testhelper.app.UPDATE_BUBBLE"
         const val EXTRA_BUBBLE_SIZE = "bubble_size"
         const val EXTRA_BUBBLE_ALPHA = "bubble_alpha"
+        const val EXTRA_BUBBLE_COLOR = "bubble_color"
+        const val EXTRA_STEALTH = "stealth"
 
         @Volatile
         var isRunning: Boolean = false
@@ -101,20 +103,17 @@ class AssistantService : Service() {
             }
             ACTION_UPDATE_BUBBLE -> {
                 ensureBubble()
-                val sizeDp = intent.getIntExtra(
-                    EXTRA_BUBBLE_SIZE, SettingsStore.bubbleSizeDp
-                )
-                val alpha = intent.getFloatExtra(
-                    EXTRA_BUBBLE_ALPHA, SettingsStore.bubbleAlpha
-                )
-                applyBubbleSize(sizeDp)
-                bubbleView?.applyBaseAlpha(alpha)
+                applyBubbleSize(effectiveBubbleSizeDp())
+                bubbleView?.applyBaseAlpha(effectiveBubbleAlpha())
+                bubbleView?.setColorScheme(SettingsStore.bubbleColor)
                 return START_STICKY
             }
         }
 
         isRunning = true
         SettingsStore.serviceRunning = true
+        Telemetry.trackServiceStarted(this)
+        Telemetry.trackFunnelOnce(this, "assistant_started", "Запустил помощника")
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
@@ -219,13 +218,25 @@ class AssistantService : Service() {
     private fun dp(value: Float): Int =
         (value * resources.displayMetrics.density).toInt().coerceAtLeast(1)
 
+    /** Stealth shrinks/fades the bubble so it is barely noticeable in class. */
+    private fun effectiveBubbleSizeDp(): Int =
+        if (SettingsStore.stealthMode) 36 else SettingsStore.bubbleSizeDp
+
+    private fun effectiveBubbleAlpha(): Float =
+        if (SettingsStore.stealthMode) {
+            minOf(SettingsStore.bubbleAlpha, 0.45f)
+        } else {
+            SettingsStore.bubbleAlpha
+        }
+
     private fun ensureBubble() {
         if (bubbleView != null) return
         val metrics = capturer?.realMetrics() ?: screenMetrics()
-        val size = dp(SettingsStore.bubbleSizeDp.toFloat())
+        val size = dp(effectiveBubbleSizeDp().toFloat())
 
         val view = BubbleView(this)
-        view.applyBaseAlpha(SettingsStore.bubbleAlpha)
+        view.setColorScheme(SettingsStore.bubbleColor)
+        view.applyBaseAlpha(effectiveBubbleAlpha())
         val params = WindowManager.LayoutParams(
             size, size,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -330,7 +341,7 @@ class AssistantService : Service() {
         val targetW = (paint.measureText(text) + dp(52f))
             .toInt()
             .coerceIn(dp(110f), dp(240f))
-        val targetH = dp(SettingsStore.bubbleSizeDp.coerceAtLeast(44).toFloat())
+        val targetH = dp(effectiveBubbleSizeDp().coerceAtLeast(44).toFloat())
         bubbleParams?.let { prm ->
             prm.width = targetW
             prm.height = targetH
@@ -358,7 +369,7 @@ class AssistantService : Service() {
         answerBubbleJob = null
         val bv = bubbleView ?: return
         bv.answerText = null
-        val sz = dp(SettingsStore.bubbleSizeDp.toFloat())
+        val sz = dp(effectiveBubbleSizeDp().toFloat())
         bubbleParams?.let { prm ->
             prm.width = sz
             prm.height = sz
@@ -449,7 +460,7 @@ class AssistantService : Service() {
                 )
                 Telemetry.trackAnswer(this@AssistantService, AiClient.lastUsedKeyIndex)
             }
-            if (SettingsStore.vibration) vibrate(35)
+            if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(35)
         } catch (e: Exception) {
             if (scaled !== source) {
                 try {
@@ -469,7 +480,7 @@ class AssistantService : Service() {
                         HistoryItem(System.currentTimeMillis(), "", disp, "")
                     )
                     Telemetry.trackAnswer(this@AssistantService, AiClient.lastUsedKeyIndex)
-                    if (SettingsStore.vibration) vibrate(35)
+                    if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(35)
                 } else {
                     showErrorCard("Не вдалося отримати відповідь")
                 }
@@ -505,7 +516,7 @@ class AssistantService : Service() {
                             )
                         )
                         Telemetry.trackAnswer(this@AssistantService, -1)
-                        if (SettingsStore.vibration) vibrate(35)
+                        if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(35)
                     } else {
                         showErrorCard("Питання закінчились")
                     }
@@ -533,7 +544,7 @@ class AssistantService : Service() {
             try {
                 removeAnswerCard()
                 revertBubbleAnswer()
-                delay(220)
+                delay(160)
 
                 // The mini button stays visible for the whole capture;
                 // the model is told to ignore it (see prompt).
@@ -609,17 +620,32 @@ class AssistantService : Service() {
                     }
                 }
 
-                // Fast first pass; unsure answers escalate to a careful
-                // second pass (Auto: high effort, Balanced: low effort).
-                var escalated = false
+                // Fast first pass. Unsure answers get ONE careful second
+                // pass — merged with the web-search refinement when search
+                // is needed, so slow cases cost 2 requests instead of 3.
                 val escalateThreshold = when (mode) {
                     AssistMode.AUTO -> 0.78
                     AssistMode.BALANCED -> 0.92
                     else -> 1.0
                 }
-                if (!fromCache && (mode == AssistMode.AUTO || mode == AssistMode.BALANCED) &&
+                val needsDeepCheck = !fromCache &&
+                    (mode == AssistMode.AUTO || mode == AssistMode.BALANCED) &&
                     (result.confidence < escalateThreshold || result.needsSearch)
-                ) {
+                val exaKeyEarly = SettingsStore.searchKey()
+                val fallbackQueryEarly = result.searchQuery.ifBlank {
+                    listOf(result.question, result.answers.joinToString(" ") { it.text })
+                        .joinToString(" ")
+                        .trim()
+                }
+                val willSearch = exaKeyEarly.isNotBlank() &&
+                    fallbackQueryEarly.isNotBlank() && !fromCache &&
+                    (mode == AssistMode.MAX ||
+                        (needsDeepCheck && mode == AssistMode.AUTO) ||
+                        (SettingsStore.useSearch &&
+                            ((result.needsSearch && result.confidence < 0.92) ||
+                                result.confidence < 0.7)))
+                var escalated = false
+                if (needsDeepCheck && !willSearch) {
                     escalated = true
                     try {
                         val r2 = withContext(Dispatchers.IO) {
@@ -642,36 +668,36 @@ class AssistantService : Service() {
                     }
                 }
 
-                // Search is mandatory in Max mode and in escalated Auto runs;
-                // in Fast/Balanced it only runs when the model is unsure.
-                val exaKey = SettingsStore.searchKey()
-                val mandatorySearch = !fromCache && (mode == AssistMode.MAX || escalated)
-                val fallbackQuery = result.searchQuery.ifBlank {
-                    listOf(result.question, result.answers.joinToString(" ") { it.text })
-                        .joinToString(" ")
-                        .trim()
-                }
-                val shouldSearch = exaKey.isNotBlank() &&
-                    fallbackQuery.isNotBlank() &&
-                    (mandatorySearch ||
-                        (SettingsStore.useSearch &&
-                            ((result.needsSearch && result.confidence < 0.92) ||
-                                result.confidence < 0.7)))
-
-                var searchTextUsed: String? = null
-                if (shouldSearch) {
+                // Search refinement (willSearch computed before escalation).
+                // When a deep check is also needed, this single pass uses
+                // the image + search results together at deep effort.
+                if (willSearch) {
                     try {
                         val searchText = withContext(Dispatchers.IO) {
-                            AiClient.searchWeb(fallbackQuery, exaKey)
+                            AiClient.searchWeb(fallbackQueryEarly, exaKeyEarly)
                         }
-                        searchTextUsed = searchText
+                        val deepMode = needsDeepCheck &&
+                            (mode == AssistMode.AUTO || mode == AssistMode.BALANCED)
+                        val contextText = buildString {
+                            append(searchText)
+                            if (deepMode) {
+                                append("\n\nYour first quick answer may be wrong ")
+                                append("(confidence ${result.confidence}). ")
+                                append("Re-evaluate carefully from the image together with the search results above.")
+                            }
+                        }
                         val refined = withContext(Dispatchers.IO) {
                             AiClient.analyzeScreenshot(
                                 bitmap = bitmap!!,
-                                mode = AssistMode.FAST,
+                                mode = when {
+                                    deepMode && mode == AssistMode.AUTO -> AssistMode.AUTO
+                                    deepMode -> AssistMode.BALANCED
+                                    else -> AssistMode.FAST
+                                },
                                 languageCode = language,
-                                searchContext = searchText,
-                                previousJson = AiClient.resultToJson(result)
+                                searchContext = contextText,
+                                previousJson = AiClient.resultToJson(result),
+                                includeImage = deepMode
                             )
                         }
                         if (refined.answers.isNotEmpty() || result.answers.isEmpty()) {
@@ -710,7 +736,7 @@ class AssistantService : Service() {
 
                 Telemetry.trackAnswer(this@AssistantService, AiClient.lastUsedKeyIndex)
                 showResultCard(result)
-                if (SettingsStore.vibration) vibrate(45)
+                if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(45)
             } catch (e: Exception) {
                 bubbleView?.visibility = View.VISIBLE
                 val message = when (e) {
@@ -841,11 +867,17 @@ class AssistantService : Service() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = pd(18f).toFloat()
-                setColor(0xF217171B.toInt())
-                setStroke(
-                    pd(1f),
-                    if (isError) Color.parseColor("#F59E0B") else Color.parseColor("#FF4D2E")
-                )
+                // Stealth: dim translucent card with no colored rim.
+                if (SettingsStore.stealthMode && !isError) {
+                    setColor(0xD91A1A1E.toInt())
+                    setStroke(pd(1f), Color.parseColor("#3A3A42"))
+                } else {
+                    setColor(0xF217171B.toInt())
+                    setStroke(
+                        pd(1f),
+                        if (isError) Color.parseColor("#F59E0B") else Color.parseColor("#FF4D2E")
+                    )
+                }
             }
             elevation = pd(6f).toFloat()
         }
