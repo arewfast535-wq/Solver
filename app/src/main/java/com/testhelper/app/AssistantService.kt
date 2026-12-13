@@ -93,8 +93,18 @@ class AssistantService : Service() {
         createNotificationChannel()
     }
 
+    // Foreground type chosen at first start; reused on later startForeground calls.
+    private var fgType: Int = 0
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundWithType()
+        val earlyResultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
+        val earlyResultData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+            intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra(EXTRA_RESULT_DATA) as? Intent
+        }
+        startForegroundWithType(earlyResultData != null && earlyResultCode != 0)
 
         when (intent?.action) {
             ACTION_STOP -> {
@@ -146,6 +156,7 @@ class AssistantService : Service() {
     }
 
     override fun onDestroy() {
+        fgType = 0
         isRunning = false
         SettingsStore.serviceRunning = false
         removeAnswerCard()
@@ -180,7 +191,7 @@ class AssistantService : Service() {
         }
     }
 
-    private fun startForegroundWithType() {
+    private fun startForegroundWithType(hasProjection: Boolean) {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -204,10 +215,27 @@ class AssistantService : Service() {
             .build()
 
         if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(
-                101, notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
+            // Android 14+ validates the mediaProjection FGS type: without an
+            // active screen-capture consent it throws SecurityException
+            // (filming mode starts with no capture intent at all). Filming
+            // therefore uses the specialUse type; a session that already
+            // holds a projection keeps mediaProjection for its lifetime.
+            val desiredType = when {
+                fgType != 0 -> fgType
+                !hasProjection && capturer == null && Build.VERSION.SDK_INT >= 34 ->
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                else -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
+            try {
+                startForeground(101, notification, desiredType)
+                fgType = desiredType
+            } catch (_: Exception) {
+                try {
+                    startForeground(101, notification)
+                    fgType = desiredType
+                } catch (_: Exception) {
+                }
+            }
         } else {
             startForeground(101, notification)
         }
