@@ -232,6 +232,20 @@ object SettingsStore {
         prefsCache.edit().putBoolean("funnel_$step", true).apply()
     }
 
+    /**
+     * Custom filming answer sequence (letter per question, by tap order).
+     * Stored comma-joined with blanks for unanswered slots; defaults to the
+     * built-in preset letters until the user edits them.
+     */
+    var filmingCustom: List<String>
+        get() {
+            val raw = prefsCache.getString("filming_custom", null)
+                ?: return PresetAnswers.filming8.map { it.letter }
+            if (raw.isBlank()) return emptyList()
+            return raw.split(",")
+        }
+        set(value) = prefsCache.edit().putString("filming_custom", value.joinToString(",")).apply()
+
     /** "card" (default) or "button" — where a single short answer is shown. */
     var answerOutput: String
         get() = prefsCache.getString("answer_output", "card") ?: "card"

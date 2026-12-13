@@ -298,6 +298,7 @@ private fun HelperScreen() {
     var bubbleColor by remember { mutableStateOf(SettingsStore.bubbleColor) }
     var prepMode by remember { mutableStateOf(SettingsStore.mode) }
     var appIcon by remember { mutableStateOf(SettingsStore.appIcon) }
+    var filmingCustom by remember { mutableStateOf(SettingsStore.filmingCustom) }
 
     val brand = Build.MANUFACTURER.lowercase()
     val isXiaomi = brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco")
@@ -658,7 +659,26 @@ private fun HelperScreen() {
                         serviceOn = serviceOn,
                         hasOverlay = hasOverlay,
                         onStart = { launchAssistant() },
-                        onStop = { stopAssistant() }
+                        onStop = { stopAssistant() },
+                        customAnswers = filmingCustom,
+                        onCustomCount = { n ->
+                            val resized = List(n) { i -> filmingCustom.getOrNull(i) ?: "" }
+                            filmingCustom = resized
+                            SettingsStore.filmingCustom = resized
+                        },
+                        onCustomLetter = { idx, letter ->
+                            val updated = filmingCustom.toMutableList()
+                            if (idx in updated.indices) {
+                                updated[idx] = letter
+                                filmingCustom = updated
+                                SettingsStore.filmingCustom = updated
+                            }
+                        },
+                        onResetCustom = {
+                            val defaults = PresetAnswers.filming8.map { it.letter }
+                            filmingCustom = defaults
+                            SettingsStore.filmingCustom = defaults
+                        }
                     )
                     AppScreen.PREP -> PrepScreen(
                         input = prepInput,
@@ -1215,7 +1235,11 @@ private fun VideoScreen(
     serviceOn: Boolean,
     hasOverlay: Boolean,
     onStart: () -> Unit,
-    onStop: () -> Unit
+    onStop: () -> Unit,
+    customAnswers: List<String>,
+    onCustomCount: (Int) -> Unit,
+    onCustomLetter: (Int, String) -> Unit,
+    onResetCustom: () -> Unit
 ) {
     val p = LocalPalette.current
     ScreenColumn {
@@ -1232,6 +1256,81 @@ private fun VideoScreen(
                 lineHeight = 17.sp,
                 color = p.muted
             )
+        }
+
+        if (BuildConfig.VIDEO_SECTION) {
+            InfoCard {
+                Text("Свої відповіді для зйомки", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
+                Text(
+                    "Постав кількість питань і для кожного обери літеру правильного варіанту. При запуску відповіді йтимуть саме в цьому порядку.",
+                    fontSize = 12.5.sp,
+                    lineHeight = 17.sp,
+                    color = p.muted
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onCustomCount((customAnswers.size - 1).coerceAtLeast(1)) },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Text("−", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Coral)
+                    }
+                    Text(
+                        "Питань: ${customAnswers.size}",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = p.ink,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedButton(
+                        onClick = { onCustomCount((customAnswers.size + 1).coerceAtMost(30)) },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Text("+", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Coral)
+                    }
+                }
+                val letterOptions = listOf("A", "B", "C", "D", "E", "F")
+                customAnswers.forEachIndexed { idx, selected ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "${idx + 1}.",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p.ink,
+                            modifier = Modifier.width(30.dp)
+                        )
+                        letterOptions.forEach { letter ->
+                            val isSelected = selected == letter
+                            Box(
+                                Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isSelected) Coral else p.soft)
+                                    .border(1.dp, if (isSelected) Coral else p.stroke, CircleShape)
+                                    .clickable { onCustomLetter(idx, letter) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    letter,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isSelected) Color.White else p.body
+                                )
+                            }
+                        }
+                    }
+                }
+                TextButton(onClick = onResetCustom) {
+                    Text("Повернути стандартні", fontSize = 13.sp, color = Coral)
+                }
+            }
         }
 
         if (!serviceOn) {

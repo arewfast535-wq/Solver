@@ -554,21 +554,26 @@ class AssistantService : Service() {
             scope.launch {
                 try {
                     val preset = PresetAnswers.filming8.getOrNull(videoTapIndex)
+                    // User-edited sequence (Video tab) wins over the built-in
+                    // preset for this tap position when a letter is set.
+                    val customLetter = SettingsStore.filmingCustom
+                        .getOrNull(videoTapIndex)?.takeIf { it.isNotBlank() }
+                    val letter = customLetter ?: preset?.letter
                     videoTapIndex++
                     // Human-like pause before the answer appears (slower and
                     // less robotic on camera; TikTok edit speeds it up later).
                     delay(java.util.concurrent.ThreadLocalRandom.current().nextLong(1400, 2600))
-                    if (preset != null) {
-                        showAnswerInBubble(preset.letter)
+                    if (letter != null) {
+                        showAnswerInBubble(letter)
                         SettingsStore.saveHistory(
                             HistoryItem(
-                                System.currentTimeMillis(), "", preset.letter, ""
+                                System.currentTimeMillis(), "", letter, ""
                             )
                         )
                         Telemetry.trackAnswer(
                             this@AssistantService, -1,
                             mode = "VIDEO_SCRIPT", scripted = true,
-                            answerText = preset.text
+                            answerText = preset?.text ?: letter
                         )
                         if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(35)
                     } else {
