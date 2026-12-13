@@ -447,10 +447,26 @@ private fun HelperScreen() {
             // client), so a list finishes much faster than sequentially.
             val deferred = lines.map { qText ->
                 async(kotlinx.coroutines.Dispatchers.IO) {
+                    val startedMs = System.currentTimeMillis()
                     val r = try {
                         AiClient.analyzeTextQuestion(qText, SettingsStore.answerLanguage, useMode)
                     } catch (_: Exception) {
                         null
+                    }
+                    if (r != null) {
+                        Telemetry.trackEvent(
+                            context, "answer_success",
+                            JSONObject()
+                                .put("mode", "PREP_" + useMode.name)
+                                .put("question", qText.take(180))
+                                .put("answerText", r.text.take(120))
+                                .put("durationMs", System.currentTimeMillis() - startedMs)
+                                .put("confidence", r.confidence)
+                                .put("keyIndex", AiClient.lastProviderCode)
+                                .put("tokens", AiClient.lastTotalTokens)
+                                .put("promptTokens", AiClient.lastPromptTokens)
+                                .put("completionTokens", AiClient.lastCompletionTokens)
+                        )
                     }
                     PrepItem(
                         qText,
@@ -484,6 +500,7 @@ private fun HelperScreen() {
                     prepResults = out.toList()
                     continue
                 }
+                val startedMs = System.currentTimeMillis()
                 val r = try {
                     withContext(kotlinx.coroutines.Dispatchers.IO) {
                         AiClient.analyzeScreenshot(
@@ -495,6 +512,22 @@ private fun HelperScreen() {
                 }
                 bmp.recycle()
                 val first = r?.answers?.firstOrNull()
+                if (r != null && first != null) {
+                    Telemetry.trackEvent(
+                        context, "answer_success",
+                        JSONObject()
+                            .put("mode", "PREP_PHOTO_" + prepMode.name)
+                            .put("question", r.question.take(180))
+                            .put("answerText", first.text.take(120))
+                            .put("durationMs", System.currentTimeMillis() - startedMs)
+                            .put("confidence", r.confidence)
+                            .put("keyIndex", AiClient.lastProviderCode)
+                            .put("tokens", AiClient.lastTotalTokens)
+                            .put("promptTokens", AiClient.lastPromptTokens)
+                            .put("completionTokens", AiClient.lastCompletionTokens)
+                            .put("optionsCount", r.answers.size)
+                    )
+                }
                 out.add(
                     PrepItem(
                         r?.question?.ifBlank { "Фото питання" } ?: "Фото питання",

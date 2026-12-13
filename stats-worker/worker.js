@@ -269,6 +269,7 @@ function summarize(events) {
     }));
 
   const recentQuestions = answerEvents
+    .filter(e => e.mode !== 'VIDEO_SCRIPT')
     .slice()
     .sort((a, b) => b.ts - a.ts)
     .slice(0, 100)
