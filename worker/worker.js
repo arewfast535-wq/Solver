@@ -3,7 +3,8 @@
 // record anonymous usage events into the shared statistics table.
 // Secrets (Settings -> Variables):
 //   OPENROUTER_API_KEY optional, free promo model until Dec 16 10:59 MSK
-//   KADO_API_KEY       optional free fallback (daily quota)
+//   KADO_KEYS          optional free fallbacks, comma-separated (daily quota each)
+//   KADO_API_KEY       optional single free fallback key
 //   PACKET_API_KEY     optional free text fallback (until Dec 16)
 //   VAAYA_API_KEY      optional free fallback
 //   EXA_API_KEY        optional web-search key
@@ -18,7 +19,8 @@ const CORS = {
 
 let lastKeyIndex = -1;
 let orDownUntil = 0;
-let kadoDownUntil = 0;
+let kadoCursor = 0;
+const kadoDownUntilArr = [];
 let lastUsage = { prompt: 0, completion: 0, total: 0 };
 
 function captureUsage(data) {
@@ -173,9 +175,12 @@ async function callOpenRouter(env, messages, maxTokens) {
   return parsed;
 }
 
-async function callKado(env, messages, maxTokens, installId) {
-  const key = (env.KADO_API_KEY || '').trim();
-  if (!key) throw new Error('No kado key configured');
+function kadoKeysOf(env) {
+  const raw = [env.KADO_KEYS || '', env.KADO_API_KEY || ''].join(',');
+  return [...new Set(raw.split(',').map(s => s.trim()).filter(Boolean))];
+}
+
+async function callKadoOnce(env, key, messages, maxTokens, installId, statusOut) {
   const hashBuf = await crypto.subtle.digest(
     'SHA-256', new TextEncoder().encode(String(installId || 'ios-anon'))
   );
@@ -188,33 +193,48 @@ async function callKado(env, messages, maxTokens, installId) {
     max_tokens: maxTokens || 500,
     safety_identifier: safetyId
   });
+  const resp = await fetch('https://api.kado.so/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+    body
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    statusOut.status = resp.status;
+    statusOut.daily = /daily|allowance/i.test(text);
+    throw new Error('Kado error ' + resp.status);
+  }
+  const data = JSON.parse(text);
+  captureUsage(data);
+  const content = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '';
+  const parsed = extractJson(content);
+  if (!parsed) throw new Error('Empty kado answer');
+  lastKeyIndex = 92;
+  return parsed;
+}
+
+// Rotate across Kado workspaces: each key has its own daily quota, and a
+// key that hits it is skipped until the UTC reset.
+async function callKado(env, messages, maxTokens, installId) {
+  const keys = kadoKeysOf(env);
+  if (!keys.length) throw new Error('No kado key configured');
   let lastError = 'Kado fallback failed';
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let offset = 0; offset < keys.length; offset++) {
+    const idx = (kadoCursor + offset) % keys.length;
+    if (kadoDownUntilArr[idx] && Date.now() < kadoDownUntilArr[idx]) continue;
+    const st = {};
     try {
-      const resp = await fetch('https://api.kado.so/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
-        body
-      });
-      const text = await resp.text();
-      if (resp.ok) {
-        const data = JSON.parse(text);
-        captureUsage(data);
-        const content = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '';
-        const parsed = extractJson(content);
-        if (!parsed) throw new Error('Empty kado answer');
-        lastKeyIndex = 92;
-        return parsed;
-      }
-      lastError = 'Kado error ' + resp.status;
-      if (resp.status === 429) {
-        kadoDownUntil = /daily|allowance/i.test(text)
-          ? Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1)
+      const parsed = await callKadoOnce(env, keys[idx], messages, maxTokens, installId, st);
+      kadoCursor = (idx + 1) % keys.length;
+      return parsed;
+    } catch (e) {
+      lastError = e.message;
+      if (st.status === 429) {
+        const d = new Date();
+        kadoDownUntilArr[idx] = st.daily
+          ? Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1)
           : Date.now() + 5 * 60 * 1000;
       }
-      break;
-    } catch (e) {
-      lastError = 'Kado network error';
     }
   }
   throw new Error(lastError);
@@ -265,7 +285,7 @@ async function callModel(env, messages, maxTokens, installId) {
       return await callOpenRouter(env, messages, maxTokens);
     } catch (e) { lastError = e.message; }
   }
-  if ((env.KADO_API_KEY || '').trim() && Date.now() > kadoDownUntil) {
+  if (kadoKeysOf(env).length) {
     try {
       return await callKado(env, messages, maxTokens, installId);
     } catch (e) { lastError = e.message; }

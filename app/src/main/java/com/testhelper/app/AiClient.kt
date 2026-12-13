@@ -274,9 +274,16 @@ object AiClient {
 
     private fun hasProviderKey(): Boolean =
         BuildConfig.OPENROUTER_API_KEY.isNotBlank() ||
-            BuildConfig.KADO_API_KEY.isNotBlank() ||
+            BuildConfig.KADO_API_KEYS.isNotBlank() ||
             BuildConfig.PACKET_API_KEY.isNotBlank() ||
             BuildConfig.VAAYA_API_KEY.isNotBlank()
+
+    private fun kadoKeys(): List<String> =
+        BuildConfig.KADO_API_KEYS.split(',').map { it.trim() }.filter { it.isNotBlank() }
+
+    // Round-robin across Kado workspaces: each has its own daily quota, and
+    // a key that hits it is skipped (downKey 1000+i) until the UTC reset.
+    private var kadoCursor = 0
 
     /** OpenRouter free promo for Muse Ember ends Dec 16, 2026 10:59 MSK (07:59 UTC). */
     private fun openRouterStillFree(): Boolean = try {
@@ -318,23 +325,31 @@ object AiClient {
             }
         }
 
-        val kadoKey = BuildConfig.KADO_API_KEY.trim()
-        if (kadoKey.isNotBlank() && !providerDown(92)) {
+        val kadoKeys = kadoKeys()
+        if (kadoKeys.isNotEmpty()) {
+            val startIdx = synchronized(this) { kadoCursor }
+            for (offset in kadoKeys.indices) {
+                val idx = (startIdx + offset) % kadoKeys.size
+                if (providerDown(1000 + idx)) continue
                 try {
-                    return postFallback(
-                        kadoKey, bodyJson,
+                    val result = postFallback(
+                        kadoKeys[idx], bodyJson,
                         "https://api.kado.so/v1/chat/completions",
                         "kado",
                         92,
                         SettingsStore.installId,
                         omitThinking = true,
-                        accept = accept
+                        accept = accept,
+                        downKey = 1000 + idx
                     )
+                    synchronized(this) { kadoCursor = (idx + 1) % kadoKeys.size }
+                    return result
                 } catch (e: Exception) {
                     lastError = e as? AiException
                         ?: AiException(e.message ?: "Резервний сервіс недоступний.")
                 }
             }
+        }
         if (!withImage) {
             val packetKey = BuildConfig.PACKET_API_KEY.trim()
             if (packetKey.isNotBlank() && packetStillFree() && !providerDown(90)) {
@@ -428,9 +443,13 @@ object AiClient {
         safetyId: String? = null,
         omitThinking: Boolean = false,
         accept: (String) -> Boolean = { true },
-        minMaxTokens: Int = 0
+        minMaxTokens: Int = 0,
+        downKey: Int = -1
     ): String = synchronized(providerLock(providerCode)) {
-        postFallbackInner(key, bodyJson, endpoint, model, providerCode, safetyId, omitThinking, accept, minMaxTokens)
+        postFallbackInner(
+            key, bodyJson, endpoint, model, providerCode, safetyId, omitThinking, accept,
+            minMaxTokens, if (downKey < 0) providerCode else downKey
+        )
     }
 
     private fun postFallbackInner(
@@ -442,8 +461,10 @@ object AiClient {
         safetyId: String? = null,
         omitThinking: Boolean = false,
         accept: (String) -> Boolean = { true },
-        minMaxTokens: Int = 0
+        minMaxTokens: Int = 0,
+        downKey: Int = -1
     ): String {
+        val effectiveDownKey = if (downKey < 0) providerCode else downKey
         val obj = JSONObject(bodyJson)
         obj.put("model", model)
         // Kado requires a stable, non-PII safety_identifier on every request,
@@ -501,7 +522,7 @@ object AiClient {
                             providerCode == 91 -> now + 70_000L
                             else -> now + 5 * 60_000L
                         }
-                        markProviderDown(providerCode, until)
+                        markProviderDown(effectiveDownKey, until)
                         throw AiException(lastError ?: "Забагато запитів. Зачекайте кілька секунд і натисніть ще раз.")
                     }
                     throw AiException(lastError ?: "Резервний сервіс відповів з помилкою ${response.code}.")

@@ -299,6 +299,7 @@ private fun HelperScreen() {
     var prepMode by remember { mutableStateOf(SettingsStore.mode) }
     var appIcon by remember { mutableStateOf(SettingsStore.appIcon) }
     var filmingCustom by remember { mutableStateOf(SettingsStore.filmingCustom) }
+    var updateInfo by remember { mutableStateOf<UpdateChecker.Info?>(null) }
 
     val brand = Build.MANUFACTURER.lowercase()
     val isXiaomi = brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco")
@@ -577,6 +578,49 @@ private fun HelperScreen() {
 
     LaunchedEffect(Unit) {
         applyAppIcon(SettingsStore.appIcon)
+        UpdateChecker.check(context) { info ->
+            if (info != null) updateInfo = info
+        }
+    }
+
+    updateInfo?.let { info ->
+        AlertDialog(
+            onDismissRequest = {
+                UpdateChecker.snooze(context, info.version)
+                updateInfo = null
+            },
+            title = { Text("Є нова версія Solver ${info.version}") },
+            text = {
+                Column {
+                    if (info.title.isNotBlank() && info.title != "v${info.version}" && info.title != info.version) {
+                        Text(info.title)
+                        Spacer(Modifier.height(8.dp))
+                    }
+                    Text("Що нового:")
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.height(260.dp).verticalScroll(rememberScrollState())) {
+                        Text(info.notes.ifBlank { "Виправлення помилок і покращення стабільності. Подробиці — у Telegram-каналі." })
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    UpdateChecker.snooze(context, info.version)
+                    updateInfo = null
+                    val url = BuildConfig.TG_CHANNEL_URL.ifBlank { "https://t.me/qrewsolver" }
+                    try {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    } catch (_: Exception) {
+                    }
+                }) { Text("Завантажити в Telegram") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    UpdateChecker.snooze(context, info.version)
+                    updateInfo = null
+                }) { Text("Пізніше") }
+            }
+        )
     }
 
     fun openTelegramChannel() {

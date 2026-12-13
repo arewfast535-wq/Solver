@@ -20,6 +20,8 @@ fun loadEnvFile(): Map<String, String> {
 }
 
 val env = loadEnvFile()
+val kadoKeysFromBuild = ((env["KADO_API_KEY"] ?: "") + "," + (env["KADO_KEYS"] ?: ""))
+    .split(",").map { it.trim() }.filter { it.isNotBlank() }.distinct().joinToString(",")
 val exaKeyFromBuild = env.entries.firstOrNull {
     it.key.equals("EXA_API_KEY", ignoreCase = true) || it.key.equals("Exa", ignoreCase = true)
 }?.value?.trim().orEmpty()
@@ -34,8 +36,8 @@ android {
         applicationId = "com.testhelper.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.2.1"
 
         buildConfigField("String", "SEARCH_KEY_FROM_BUILD", exaKeyFromBuild.asBuildConfigString())
         buildConfigField("boolean", "VIDEO_SECTION", "true")
@@ -80,8 +82,8 @@ android {
             (env["PACKET_API_KEY"] ?: "").asBuildConfigString()
         )
         buildConfigField(
-            "String", "KADO_API_KEY",
-            (env["KADO_API_KEY"] ?: "").asBuildConfigString()
+            "String", "KADO_API_KEYS",
+            kadoKeysFromBuild.asBuildConfigString()
         )
     }
 
