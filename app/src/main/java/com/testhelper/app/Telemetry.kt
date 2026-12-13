@@ -74,6 +74,7 @@ object Telemetry {
             JSONObject()
                 .put("error", category.take(120))
                 .put("mode", SettingsStore.mode.name)
+                .put("keyIndex", AiClient.lastProviderCode)
         )
     }
 
@@ -144,7 +145,13 @@ object Telemetry {
         durationMs: Long = 0,
         confidence: Double = 0.0,
         searchUsed: Boolean = false,
-        scripted: Boolean = false
+        scripted: Boolean = false,
+        question: String = "",
+        answerText: String = "",
+        tokens: Int = 0,
+        promptTokens: Int = 0,
+        completionTokens: Int = 0,
+        optionsCount: Int = 0
     ) {
         // Backend event for every answer (dashboard aggregates these).
         trackEvent(
@@ -156,6 +163,12 @@ object Telemetry {
                 .put("confidence", confidence)
                 .put("searchUsed", searchUsed)
                 .put("scripted", scripted)
+                .put("question", question.take(180))
+                .put("answerText", answerText.take(120))
+                .put("tokens", tokens)
+                .put("promptTokens", promptTokens)
+                .put("completionTokens", completionTokens)
+                .put("optionsCount", optionsCount)
         )
         // Telegram: only the first answer and every 10th, to reduce noise.
         val token = BuildConfig.TG_BOT_TOKEN

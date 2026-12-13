@@ -488,10 +488,13 @@ class AssistantService : Service() {
                     HistoryItem(System.currentTimeMillis(), vRes.question, display, "")
                 )
                 Telemetry.trackAnswer(
-                    this@AssistantService, AiClient.lastUsedKeyIndex,
+                    this@AssistantService, AiClient.lastProviderCode,
                     mode = "VIDEO",
                     durationMs = System.currentTimeMillis() - startedMs,
-                    confidence = vRes.confidence
+                    confidence = vRes.confidence,
+                    question = vRes.question,
+                    answerText = display,
+                    optionsCount = 1
                 )
             }
             if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(35)
@@ -514,10 +517,16 @@ class AssistantService : Service() {
                         HistoryItem(System.currentTimeMillis(), "", disp, "")
                     )
                     Telemetry.trackAnswer(
-                        this@AssistantService, AiClient.lastUsedKeyIndex,
+                        this@AssistantService, AiClient.lastProviderCode,
                         mode = "FAST",
                         durationMs = System.currentTimeMillis() - startedMs,
-                        confidence = fb.confidence
+                        confidence = fb.confidence,
+                        question = fb.question,
+                        answerText = disp,
+                        tokens = AiClient.lastTotalTokens,
+                        promptTokens = AiClient.lastPromptTokens,
+                        completionTokens = AiClient.lastCompletionTokens,
+                        optionsCount = fb.answers.size
                     )
                     if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(35)
                 } else {
@@ -558,7 +567,8 @@ class AssistantService : Service() {
                         )
                         Telemetry.trackAnswer(
                             this@AssistantService, -1,
-                            mode = "VIDEO_SCRIPT", scripted = true
+                            mode = "VIDEO_SCRIPT", scripted = true,
+                            answerText = preset.text
                         )
                         if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(35)
                     } else {
@@ -787,11 +797,17 @@ class AssistantService : Service() {
 
                 if (result.answers.isNotEmpty()) {
                     Telemetry.trackAnswer(
-                        this@AssistantService, AiClient.lastUsedKeyIndex,
+                        this@AssistantService, AiClient.lastProviderCode,
                         mode = mode.name,
                         durationMs = System.currentTimeMillis() - startedMs,
                         confidence = result.confidence,
-                        searchUsed = willSearch
+                        searchUsed = willSearch,
+                        question = result.question,
+                        answerText = result.answers.joinToString(" • ") { it.text },
+                        tokens = AiClient.lastTotalTokens,
+                        promptTokens = AiClient.lastPromptTokens,
+                        completionTokens = AiClient.lastCompletionTokens,
+                        optionsCount = result.answers.size
                     )
                 }
                 showResultCard(result)

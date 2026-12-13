@@ -47,6 +47,37 @@ object AiClient {
     var lastUsedKeyIndex: Int = -1
         private set
 
+    /**
+     * Provider code of the last successful request for statistics:
+     * 0..3 primary gateway keys, 90 packet, 91 vaaya, -1 unknown/scripted.
+     */
+    @Volatile
+    var lastProviderCode: Int = -1
+        private set
+
+    @Volatile
+    var lastPromptTokens: Int = 0
+        private set
+
+    @Volatile
+    var lastCompletionTokens: Int = 0
+        private set
+
+    @Volatile
+    var lastTotalTokens: Int = 0
+        private set
+
+    private fun captureUsage(responseText: String) {
+        try {
+            val u = JSONObject(responseText).optJSONObject("usage") ?: return
+            lastPromptTokens = u.optInt("prompt_tokens")
+            lastCompletionTokens = u.optInt("completion_tokens")
+            val total = u.optInt("total_tokens")
+            lastTotalTokens = if (total > 0) total else lastPromptTokens + lastCompletionTokens
+        } catch (_: Exception) {
+        }
+    }
+
     /** Paces model requests (min. gap between POSTs) to avoid 429 bursts. */
     private fun paceRequests(minGapMs: Long = 1000L) {
         synchronized(this) {
@@ -253,7 +284,8 @@ object AiClient {
                         return postFallback(
                             packetKey, bodyJson,
                             "https://api.packet.ai/v1/chat/completions",
-                            "deepseek-ai-deepseek-v4-1-flash-1017"
+                            "deepseek-ai-deepseek-v4-1-flash-1017",
+                            90
                         )
                     } catch (_: Exception) {
                     }
@@ -283,14 +315,15 @@ object AiClient {
         } else {
             "deepseek/deepseek-v4-flash:free"
         }
-        return postFallback(key, bodyJson, "https://vaaya.ai/api/llm/v1/chat/completions", model)
+        return postFallback(key, bodyJson, "https://vaaya.ai/api/llm/v1/chat/completions", model, 91)
     }
 
     private fun postFallback(
         key: String,
         bodyJson: String,
         endpoint: String,
-        model: String
+        model: String,
+        providerCode: Int
     ): String {
         val obj = JSONObject(bodyJson)
         obj.put("model", model)
@@ -312,6 +345,8 @@ object AiClient {
                 http.newCall(request).execute().use { response ->
                     val text = response.body?.string().orEmpty()
                     if (response.isSuccessful) {
+                        captureUsage(text)
+                        lastProviderCode = providerCode
                         lastUsedKeyIndex = -1
                         return extractContent(text)
                     }
@@ -357,6 +392,8 @@ object AiClient {
                     if (response.isSuccessful) {
                         // Round-robin: the next request starts from the next key,
                         // so load (and rate limits) spread across all keys.
+                        captureUsage(text)
+                        lastProviderCode = idx
                         lastUsedKeyIndex = idx
                         SettingsStore.keyIndex = (idx + 1) % keys.size
                         return extractContent(text)
@@ -562,6 +599,8 @@ object AiClient {
                     }
                 }
                 if (streamed != null) {
+                    lastProviderCode = idx
+                    lastUsedKeyIndex = idx
                     SettingsStore.keyIndex = (idx + 1) % keys.size
                     return streamed!!
                 }

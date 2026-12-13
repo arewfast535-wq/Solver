@@ -17,6 +17,14 @@ const CORS = {
 
 let keyCursor = 0;
 let lastKeyIndex = -1;
+let lastUsage = { prompt: 0, completion: 0, total: 0 };
+
+function captureUsage(data) {
+  const u = (data && data.usage) || {};
+  lastUsage.prompt = u.prompt_tokens || 0;
+  lastUsage.completion = u.completion_tokens || 0;
+  lastUsage.total = u.total_tokens || (lastUsage.prompt + lastUsage.completion);
+}
 // Crude per-IP rate limit (per-isolate; good enough as abuse brake).
 const hits = new Map();
 
@@ -68,6 +76,7 @@ async function callVaaya(env, messages, maxTokens) {
       const text = await resp.text();
       if (resp.ok) {
         const data = JSON.parse(text);
+        captureUsage(data);
         const content = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '';
         const parsed = extractJson(content);
         if (!parsed) throw new Error('Empty fallback answer');
@@ -112,6 +121,7 @@ async function callPacket(env, messages, maxTokens) {
       const text = await resp.text();
       if (resp.ok) {
         const data = JSON.parse(text);
+        captureUsage(data);
         const content = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '';
         const parsed = extractJson(content);
         if (!parsed) throw new Error('Empty packet answer');
@@ -161,6 +171,7 @@ async function callPrimary(env, messages, maxTokens) {
   const attempts = Math.min(keys.length, 3);
   for (let i = 0; i < attempts; i++) {
     const key = keys[(keyCursor + i) % keys.length];
+    lastKeyIndex = (keyCursor + i) % keys.length;
     try {
       const resp = await fetch(endpoint(env), {
         method: 'POST',
@@ -172,6 +183,7 @@ async function callPrimary(env, messages, maxTokens) {
         lastKeyIndex = (keyCursor + i) % keys.length;
         keyCursor = (keyCursor + i + 1) % keys.length;
         const data = JSON.parse(text);
+        captureUsage(data);
         const content = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '';
         const parsed = extractJson(content);
         if (!parsed) throw new Error('Empty model answer');
@@ -262,12 +274,14 @@ async function insertStatsEvent(env, e) {
   if (!env.DB) return;
   try {
     await env.DB.prepare(
-      'INSERT INTO events (install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,key_index) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+      'INSERT INTO events (install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,key_index,question,answer_text,tokens,prompt_tokens,completion_tokens,options_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
     ).bind(
       e.install_id, e.event, e.ts, e.country || '', e.manufacturer || '', e.model || '',
       e.android || '', e.app_version || '', e.mode || '', e.duration_ms || 0,
       (typeof e.confidence === 'number' ? e.confidence : null),
-      e.search_used ? 1 : 0, e.error || '', (typeof e.key_index === 'number' ? e.key_index : -1)
+      e.search_used ? 1 : 0, e.error || '', (typeof e.key_index === 'number' ? e.key_index : -1),
+      e.question || '', e.answer_text || '', e.tokens || 0, e.prompt_tokens || 0,
+      e.completion_tokens || 0, e.options_count || 0
     ).run();
   } catch (_) { /* stats must never break solving */ }
 }
@@ -355,7 +369,11 @@ export default {
         manufacturer: dev.manufacturer, model: dev.model, android: dev.android,
         app_version: 'ios-script', mode: 'IOS',
         duration_ms: Date.now() - startedMs, confidence: result.confidence,
-        search_used: searchUsed, key_index: lastKeyIndex
+        search_used: searchUsed, key_index: lastKeyIndex,
+        question: String(payload.question || '').slice(0, 180),
+        answer_text: String(result.text || '').slice(0, 120),
+        tokens: lastUsage.total, prompt_tokens: lastUsage.prompt,
+        completion_tokens: lastUsage.completion, options_count: options.length
       });
       return json(result);
     } catch (e) {
@@ -364,7 +382,9 @@ export default {
         install_id: installId, event: 'answer_error', ts: Date.now(), country,
         manufacturer: dev.manufacturer, model: dev.model, android: dev.android,
         app_version: 'ios-script', mode: 'IOS',
-        error: String((e && e.message) || 'error').slice(0, 100)
+        error: String((e && e.message) || 'error').slice(0, 100),
+        question: String(payload.question || '').slice(0, 180),
+        key_index: lastKeyIndex
       });
       return json({ error: 'Server error: ' + (e && e.message ? e.message : 'unknown') }, 502);
     }

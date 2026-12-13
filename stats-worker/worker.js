@@ -1,8 +1,9 @@
 // Solver statistics backend (Cloudflare Worker + D1, free tier).
 // Deploy: create a Worker, paste this file, bind a D1 database as DB,
-// run schema.sql in the D1 console, set secrets:
+// run schema.sql (fresh) or migration.sql (existing DB) in the D1 console,
+// set secrets:
 //   ADMIN_TOKEN   - password for the dashboard (?token=...)
-//   STATS_TOKEN   - optional shared token the app must send (X-Stats-Token)
+//   STATS_TOKEN   - optional shared token the Android app must send (X-Stats-Token)
 //   TG_BOT_TOKEN / TG_CHAT_ID - optional, daily digest + install alerts
 //
 // Routes:
@@ -11,8 +12,7 @@
 //   GET  /api/summary?token=  dashboard data as JSON
 //   GET  /health
 //
-// Without a DB binding it falls back to in-memory storage (local testing only;
-// data is lost when the isolate restarts).
+// Without a DB binding it falls back to in-memory storage (local testing only).
 
 const memoryEvents = [];
 const ALLOWED_EVENTS = new Set([
@@ -32,13 +32,21 @@ function str(v, max) {
   return String(v == null ? '' : v).slice(0, max || 120);
 }
 
+function num(v) {
+  return typeof v === 'number' && isFinite(v) ? v : 0;
+}
+
 async function insertEvent(env, e) {
   if (env.DB) {
     await env.DB.prepare(
-      'INSERT INTO events (install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,key_index) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+      'INSERT INTO events (install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,key_index,question,answer_text,tokens,prompt_tokens,completion_tokens,options_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
     ).bind(
-      e.install_id, e.event, e.ts, e.country, e.manufacturer, e.model, e.android,
-      e.app_version, e.mode, e.duration_ms, e.confidence, e.search_used, e.error, e.key_index
+      e.install_id, e.event, e.ts, e.country || '', e.manufacturer || '', e.model || '', e.android || '',
+      e.app_version || '', e.mode || '', e.duration_ms || 0,
+      (typeof e.confidence === 'number' ? e.confidence : null),
+      e.search_used ? 1 : 0, e.error || '', (typeof e.key_index === 'number' ? e.key_index : -1),
+      e.question || '', e.answer_text || '', e.tokens || 0, e.prompt_tokens || 0,
+      e.completion_tokens || 0, e.options_count || 0
     ).run();
   } else {
     memoryEvents.push(e);
@@ -71,6 +79,13 @@ function median(nums) {
   return s[Math.floor(s.length / 2)];
 }
 
+function keyLabel(k) {
+  if (k === 90) return 'packet (free)';
+  if (k === 91) return 'vaaya (free)';
+  if (typeof k === 'number' && k >= 0 && k <= 15) return 'ключ ' + (k + 1);
+  return 'інше';
+}
+
 function summarize(events) {
   const now = Date.now();
   const today = dayKey(now);
@@ -85,7 +100,8 @@ function summarize(events) {
         id, firstTs: e.ts, lastTs: e.ts, country: '', manufacturer: '', model: '',
         android: '', appVersion: '', launches: 0, answers: 0, errors: 0,
         activeDays: new Set(), modes: {}, lastMode: '', durations: [], confs: [],
-        hasOverlay: false, hasStarted: false, hasAnswer: false, keys: {}
+        hasOverlay: false, hasStarted: false, hasAnswer: false, keys: {},
+        tokens: 0, lastQuestion: ''
       };
       installs.set(id, u);
     }
@@ -110,6 +126,8 @@ function summarize(events) {
       if (e.duration_ms > 0) u.durations.push(e.duration_ms);
       if (typeof e.confidence === 'number') u.confs.push(e.confidence);
       if (typeof e.key_index === 'number' && e.key_index >= 0) u.keys[e.key_index] = (u.keys[e.key_index] || 0) + 1;
+      u.tokens += num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens));
+      if (e.question) u.lastQuestion = e.question;
     }
     if (e.event === 'answer_error') u.errors++;
   }
@@ -127,20 +145,46 @@ function summarize(events) {
     }
   }
 
-  let answersTotal = 0, errorsTotal = 0;
-  const modeCounts = {}, errorCounts = {}, keyCounts = {}, deviceCounts = {}, androidCounts = {}, versionCounts = {};
+  let answersTotal = 0, errorsTotal = 0, tokensTotal = 0, searchUsedTotal = 0;
+  const modeCounts = {}, errorCounts = {}, deviceCounts = {}, androidCounts = {}, versionCounts = {};
+  const platformCounts = { android: 0, ios: 0, other: 0 };
   const allDurations = [];
+  const keyStats = new Map();
+
+  function keyStat(k) {
+    if (!keyStats.has(k)) {
+      keyStats.set(k, {
+        key: k, label: keyLabel(k), success: 0, errors: 0,
+        tokens: 0, promptTokens: 0, completionTokens: 0,
+        lastSuccessTs: 0, lastErrorTs: 0, lastError: ''
+      });
+    }
+    return keyStats.get(k);
+  }
+
   for (const e of events) {
     if (e.event === 'answer_success') {
       answersTotal++;
       if (e.mode) modeCounts[e.mode] = (modeCounts[e.mode] || 0) + 1;
       if (e.duration_ms > 0) allDurations.push(e.duration_ms);
-      if (typeof e.key_index === 'number' && e.key_index >= 0) keyCounts[e.key_index] = (keyCounts[e.key_index] || 0) + 1;
+      if (e.search_used) searchUsedTotal++;
+      const toks = num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens));
+      tokensTotal += toks;
+      const ks = keyStat(typeof e.key_index === 'number' ? e.key_index : -1);
+      ks.success++;
+      ks.tokens += toks;
+      ks.promptTokens += num(e.prompt_tokens);
+      ks.completionTokens += num(e.completion_tokens);
+      ks.lastSuccessTs = Math.max(ks.lastSuccessTs, e.ts);
     }
     if (e.event === 'answer_error') {
       errorsTotal++;
       const k = e.error || 'error';
       errorCounts[k] = (errorCounts[k] || 0) + 1;
+      const ks = keyStat(typeof e.key_index === 'number' ? e.key_index : -1);
+      ks.errors++;
+      ks.lastErrorTs = Math.max(ks.lastErrorTs, e.ts);
+      ks.lastError = k;
     }
   }
   for (const u of users) {
@@ -148,7 +192,21 @@ function summarize(events) {
     deviceCounts[devKey] = (deviceCounts[devKey] || 0) + 1;
     if (u.android) androidCounts[u.android] = (androidCounts[u.android] || 0) + 1;
     if (u.appVersion) versionCounts[u.appVersion] = (versionCounts[u.appVersion] || 0) + 1;
+    if (u.manufacturer === 'Apple') platformCounts.ios++;
+    else if (u.manufacturer) platformCounts.android++;
+    else platformCounts.other++;
   }
+
+  // Key health: healthy when it answered recently without fresh errors.
+  const keysHealth = Array.from(keyStats.values()).map(ks => {
+    let status = 'unknown';
+    if (ks.success > 0 && ks.lastSuccessTs >= ks.lastErrorTs) status = 'healthy';
+    else if (ks.errors > 0 && ks.lastErrorTs > ks.lastSuccessTs) {
+      status = String(ks.lastError).includes('402') || String(ks.lastError).includes('ліміт') ||
+        String(ks.lastError).includes('коштів') ? 'exhausted' : 'failing';
+    }
+    return { ...ks, status };
+  }).sort((a, b) => b.success - a.success);
 
   const funnel = {
     installs: totalInstalls,
@@ -158,35 +216,70 @@ function summarize(events) {
   };
   const pct = (n, d) => d > 0 ? Math.round(n * 1000 / d) / 10 : 0;
 
-  // Retention: share of installs old enough, active again on day+1 / day+7.
   let eligible1 = 0, retained1 = 0, eligible7 = 0, retained7 = 0;
   for (const u of users) {
     const d1 = dayDiff(u.firstTs, now);
     if (d1 >= 1) {
       eligible1++;
-      const target = dayKey(u.firstTs + 86400000);
-      if (u.activeDays.has(target)) retained1++;
+      if (u.activeDays.has(dayKey(u.firstTs + 86400000))) retained1++;
     }
     if (d1 >= 7) {
       eligible7++;
-      const target = dayKey(u.firstTs + 7 * 86400000);
-      if (u.activeDays.has(target)) retained7++;
+      if (u.activeDays.has(dayKey(u.firstTs + 7 * 86400000))) retained7++;
     }
   }
 
-  // Last 14 days series
   const series = [];
   for (let i = 13; i >= 0; i--) {
     const day = dayKey(now - i * 86400000);
-    let ans = 0, opens = 0, errs = 0;
+    let ans = 0, opens = 0, errs = 0, toks = 0;
     for (const e of events) {
       if (dayKey(e.ts) !== day) continue;
-      if (e.event === 'answer_success') ans++;
+      if (e.event === 'answer_success') { ans++; toks += num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)); }
       if (e.event === 'app_open' || e.event === 'install') opens++;
       if (e.event === 'answer_error') errs++;
     }
-    series.push({ day, answers: ans, opens, errors: errs });
+    series.push({ day, answers: ans, opens, errors: errs, tokens: toks });
   }
+
+  // Duration buckets: is Solver thinking long on simple questions?
+  const buckets = [
+    { label: '< 2 c', n: 0 }, { label: '2–5 c', n: 0 }, { label: '5–15 c', n: 0 },
+    { label: '15–30 c', n: 0 }, { label: '30+ c', n: 0 }
+  ];
+  for (const d of allDurations) {
+    if (d < 2000) buckets[0].n++;
+    else if (d < 5000) buckets[1].n++;
+    else if (d < 15000) buckets[2].n++;
+    else if (d < 30000) buckets[3].n++;
+    else buckets[4].n++;
+  }
+
+  const answerEvents = events.filter(e => e.event === 'answer_success');
+  const slowAnswers = answerEvents
+    .slice()
+    .sort((a, b) => (b.duration_ms || 0) - (a.duration_ms || 0))
+    .slice(0, 20)
+    .map(e => ({
+      ts: e.ts, question: e.question || '', answerText: e.answer_text || '',
+      mode: e.mode || '', key: keyLabel(e.key_index),
+      durationMs: e.duration_ms || 0, confidence: e.confidence || 0,
+      tokens: num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)),
+      device: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown'
+    }));
+
+  const recentQuestions = answerEvents
+    .slice()
+    .sort((a, b) => b.ts - a.ts)
+    .slice(0, 100)
+    .map(e => ({
+      ts: e.ts, question: e.question || '', answerText: e.answer_text || '',
+      mode: e.mode || '', key: keyLabel(e.key_index),
+      durationMs: e.duration_ms || 0, confidence: e.confidence || 0,
+      tokens: num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)),
+      optionsCount: e.options_count || 0,
+      device: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown'
+    }));
 
   const perUser = users
     .map(u => ({
@@ -202,16 +295,22 @@ function summarize(events) {
       launches: u.launches,
       answers: u.answers,
       errors: u.errors,
+      tokens: u.tokens,
+      avgConfidence: u.confs.length ? Math.round(u.confs.reduce((a, b) => a + b, 0) / u.confs.length * 100) / 100 : 0,
       lastMode: u.lastMode,
+      lastQuestion: u.lastQuestion,
       avgDurationMs: u.durations.length ? Math.round(u.durations.reduce((a, b) => a + b, 0) / u.durations.length) : 0
     }))
     .sort((a, b) => b.lastSeen.localeCompare(a.lastSeen))
-    .slice(0, 200);
+    .slice(0, 300);
+
+  const newInstallsToday = users.filter(u => dayKey(u.firstTs) === today).length;
 
   return {
     generatedAt: new Date(now).toISOString(),
     totals: {
       installs: totalInstalls,
+      newToday: newInstallsToday,
       activeToday, active7d: since7.size, active30d: since30.size,
       launches: events.filter(e => e.event === 'app_open' || e.event === 'install').length,
       answers: answersTotal,
@@ -219,7 +318,9 @@ function summarize(events) {
       errorRatePct: (answersTotal + errorsTotal) > 0 ? pct(errorsTotal, answersTotal + errorsTotal) : 0,
       avgAnswersPerUser: totalInstalls ? Math.round(answersTotal * 10 / totalInstalls) / 10 : 0,
       medianDurationMs: median(allDurations),
-      avgDurationMs: allDurations.length ? Math.round(allDurations.reduce((a, b) => a + b, 0) / allDurations.length) : 0
+      avgDurationMs: allDurations.length ? Math.round(allDurations.reduce((a, b) => a + b, 0) / allDurations.length) : 0,
+      tokensTotal, searchUsedTotal,
+      searchUsedPct: answersTotal ? pct(searchUsedTotal, answersTotal) : 0
     },
     funnel: {
       ...funnel,
@@ -231,12 +332,16 @@ function summarize(events) {
       d1Pct: pct(retained1, eligible1), d1Base: eligible1,
       d7Pct: pct(retained7, eligible7), d7Base: eligible7
     },
+    platform: platformCounts,
     byMode: modeCounts,
     byError: errorCounts,
-    byKey: keyCounts,
     byDevice: deviceCounts,
     byAndroid: androidCounts,
     byVersion: versionCounts,
+    keys: keysHealth,
+    durationBuckets: buckets,
+    slowAnswers,
+    recentQuestions,
     series,
     perUser
   };
@@ -251,7 +356,20 @@ function esc(s) {
 function topList(obj, limit) {
   return Object.entries(obj || {})
     .sort((a, b) => b[1] - a[1])
-    .slice(0, limit || 10);
+    .slice(0, limit || 12);
+}
+
+function fmtDur(ms) {
+  if (!ms) return '—';
+  return (Math.round(ms / 100) / 10) + ' c';
+}
+
+function fmtTime(ms) {
+  if (!ms) return '—';
+  const d = new Date(ms);
+  const today = dayKey(Date.now());
+  const time = String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0');
+  return dayKey(ms) === today ? time : dayKey(ms) + ' ' + time;
 }
 
 function renderDashboard(s) {
@@ -260,7 +378,7 @@ function renderDashboard(s) {
   const maxAns = Math.max(1, ...s.series.map(x => x.answers));
   const bars = s.series.map(x => {
     const h = Math.max(2, Math.round(x.answers * 100 / maxAns));
-    return `<div class="col" title="${esc(x.day)}: відповідей ${x.answers}, запусків ${x.opens}, помилок ${x.errors}"><div class="bar" style="height:${h}%"></div><span>${esc(x.day.slice(5))}</span></div>`;
+    return `<div class="col" title="${esc(x.day)}: відповідей ${x.answers}, запусків ${x.opens}, помилок ${x.errors}, токенів ${x.tokens}"><div class="bar" style="height:${h}%"></div><span>${esc(x.day.slice(5))}</span></div>`;
   }).join('');
   const funnelBar = (label, n, pctv) => `
     <div class="frow"><span class="flabel">${label}</span>
@@ -270,72 +388,163 @@ function renderDashboard(s) {
     items.length
       ? items.map(([k, v]) => `<div class="lrow"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')
       : `<div class="muted">${empty}</div>`;
+
+  const statusBadge = st => {
+    const map = {
+      healthy: ['працює', '#22C55E'],
+      exhausted: ['вичерпано', '#EF4444'],
+      failing: ['помилки', '#F59E0B'],
+      unknown: ['немає даних', '#6E6E76']
+    };
+    const [label, color] = map[st] || map.unknown;
+    return `<span class="badge" style="border-color:${color};color:${color}">${label}</span>`;
+  };
+
+  const keyRows = (s.keys || []).map(k => `<tr>
+    <td><b>${esc(k.label)}</b> ${statusBadge(k.status)}</td>
+    <td>${k.success}</td><td>${k.errors}</td>
+    <td>${k.tokens.toLocaleString('uk-UA')}</td>
+    <td>${k.promptTokens.toLocaleString('uk-UA')}/${k.completionTokens.toLocaleString('uk-UA')}</td>
+    <td>${fmtTime(k.lastSuccessTs)}</td>
+    <td class="muted">${esc(k.lastError || '—')}</td>
+  </tr>`).join('');
+
+  const maxBucket = Math.max(1, ...s.durationBuckets.map(b => b.n));
+  const bucketRows = s.durationBuckets.map(b => `
+    <div class="frow"><span class="flabel">${esc(b.label)}</span>
+    <div class="ftrack"><div class="ffill blue" style="width:${Math.round(b.n * 100 / maxBucket)}%"></div></div>
+    <span class="fnum">${b.n}</span></div>`).join('');
+
+  const slowRows = (s.slowAnswers || []).map(q => `<tr>
+    <td>${esc(fmtTime(q.ts))}</td>
+    <td class="q">${esc(q.question || '(без тексту)')}<br><span class="muted">→ ${esc(q.answerText)}</span></td>
+    <td>${esc(q.mode)}</td><td>${esc(q.key)}</td>
+    <td><b>${fmtDur(q.durationMs)}</b></td><td>${q.confidence ? Math.round(q.confidence * 100) + '%' : '—'}</td>
+    <td>${q.tokens || '—'}</td><td class="muted">${esc(q.device)}</td>
+  </tr>`).join('');
+
+  const questionRows = (s.recentQuestions || []).map(q => `<tr>
+    <td>${esc(fmtTime(q.ts))}</td>
+    <td class="q">${esc(q.question || '(без тексту)')}<br><span class="muted">→ ${esc(q.answerText)}</span></td>
+    <td>${esc(q.mode)}</td><td>${esc(q.key)}</td>
+    <td>${fmtDur(q.durationMs)}</td><td>${q.confidence ? Math.round(q.confidence * 100) + '%' : '—'}</td>
+    <td>${q.tokens || '—'}</td><td>${q.optionsCount || '—'}</td>
+    <td class="muted">${esc(q.device)}</td>
+  </tr>`).join('');
+
   const userRows = s.perUser.map(u => `<tr>
     <td>${esc(u.idShort)}<br><span class="muted">${esc(u.country)}</span></td>
     <td>${esc(u.device)}<br><span class="muted">${esc(u.manufacturer === 'Apple' ? 'iOS' : 'Android')} ${esc(u.android)} · v${esc(u.appVersion)}</span></td>
     <td>${esc(u.firstSeen)}</td><td>${esc(u.lastSeen)}</td>
     <td>${u.activeDays} дн.</td><td>${u.launches}</td><td><b>${u.answers}</b></td><td>${u.errors}</td>
-    <td>${esc(u.lastMode)}</td><td>${u.avgDurationMs ? Math.round(u.avgDurationMs / 100) / 10 + ' c' : '—'}</td>
+    <td>${u.tokens ? u.tokens.toLocaleString('uk-UA') : '—'}</td>
+    <td>${u.avgConfidence || '—'}</td>
+    <td>${esc(u.lastMode)}</td><td>${u.avgDurationMs ? fmtDur(u.avgDurationMs) : '—'}</td>
+    <td class="q muted">${esc((u.lastQuestion || '').slice(0, 60))}</td>
   </tr>`).join('');
 
   return `<!doctype html>
 <html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Solver — статистика</title>
 <style>
-body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0E0E11;color:#FAFAF7;margin:0;padding:20px 16px 40px}
-.wrap{max-width:1080px;margin:0 auto}
-h1{font-size:22px;margin:0 0 4px} .sub{color:#9B9BA4;font-size:13px;margin-bottom:20px}
-h2{font-size:15px;margin:26px 0 10px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
-.card{background:#17171C;border:1px solid #26262E;border-radius:16px;padding:14px}
-.card .n{font-size:26px;font-weight:800} .card .l{color:#9B9BA4;font-size:12px;margin-top:2px}
-.panel{background:#17171C;border:1px solid #26262E;border-radius:16px;padding:16px}
-.chart{display:flex;align-items:flex-end;gap:4px;height:150px}
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0B0D12;color:#FAFAF7;margin:0;padding:0 16px 48px;
+background-image:radial-gradient(900px 400px at 20% -100px,rgba(255,77,46,.14),transparent 60%),radial-gradient(800px 380px at 90% -120px,rgba(59,130,246,.12),transparent 60%)}
+.top{max-width:1180px;margin:0 auto;padding:26px 0 6px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.logo{width:44px;height:44px;border-radius:13px;background:linear-gradient(145deg,#2B2B34,#0A0A0F);border:2px solid #FF4D2E;display:flex;align-items:center;justify-content:center;font-size:22px;color:#fff}
+h1{font-size:23px;margin:0} .sub{color:#9B9BA4;font-size:13px}
+.wrap{max-width:1180px;margin:0 auto}
+h2{font-size:16px;margin:30px 0 12px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:10px;margin-top:18px}
+.card{background:rgba(23,23,28,.92);border:1px solid #26262E;border-radius:18px;padding:16px}
+.card .n{font-size:27px;font-weight:800;letter-spacing:-.5px} .card .l{color:#9B9BA4;font-size:12px;margin-top:3px}
+.card .s{color:#6E6E76;font-size:11px;margin-top:2px}
+.panel{background:rgba(23,23,28,.92);border:1px solid #26262E;border-radius:18px;padding:18px}
+.chart{display:flex;align-items:flex-end;gap:4px;height:160px}
 .col{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%}
-.col span{font-size:9px;color:#6E6E76;margin-top:4px}
-.bar{width:70%;background:#FF4D2E;border-radius:4px 4px 0 0;min-height:2px}
-.frow{display:flex;align-items:center;gap:10px;margin:8px 0}
-.flabel{width:150px;font-size:13px} .ftrack{flex:1;height:16px;background:#212127;border-radius:8px;overflow:hidden}
-.ffill{height:100%;background:#FF4D2E} .fnum{width:110px;font-size:13px;text-align:right}
-.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}
-.lrow{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #212127;font-size:13px}
+.col span{font-size:9px;color:#6E6E76;margin-top:5px}
+.bar{width:72%;background:linear-gradient(180deg,#FF6A4D,#E8482C);border-radius:5px 5px 0 0;min-height:2px}
+.frow{display:flex;align-items:center;gap:10px;margin:9px 0}
+.flabel{width:170px;font-size:13px;flex-shrink:0} .ftrack{flex:1;height:16px;background:#212127;border-radius:8px;overflow:hidden}
+.ffill{height:100%;background:linear-gradient(90deg,#E8482C,#FF7A59)} .ffill.blue{background:linear-gradient(90deg,#2563EB,#60A5FA)}
+.fnum{width:120px;font-size:13px;text-align:right;flex-shrink:0}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+.lrow{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid #212127;font-size:13px}
 .muted{color:#6E6E76;font-size:12px}
+.badge{display:inline-block;border:1.5px solid;border-radius:999px;padding:1px 9px;font-size:11px;font-weight:700;margin-left:6px;vertical-align:middle}
 table{border-collapse:collapse;width:100%;font-size:12.5px}
-th,td{padding:8px 6px;border-bottom:1px solid #212127;text-align:left;vertical-align:top}
-th{color:#9B9BA4;font-weight:600}
+th,td{padding:8px 7px;border-bottom:1px solid #212127;text-align:left;vertical-align:top}
+th{color:#9B9BA4;font-weight:600;white-space:nowrap}
+td.q{max-width:340px;word-break:break-word}
 .scroll{overflow-x:auto}
-</style></head><body><div class="wrap">
-<h1>Solver — статистика</h1>
-<div class="sub">Згенеровано ${esc(s.generatedAt.replace('T', ' ').slice(0, 16))} UTC · дані анонімні (номер установки, без особистих даних)</div>
+.tabs{display:flex;gap:8px;margin-top:18px;flex-wrap:wrap}
+.tabs a{color:#FAFAF7;text-decoration:none;background:#17171C;border:1px solid #26262E;border-radius:999px;padding:8px 16px;font-size:13px;font-weight:600}
+.tabs a:hover{border-color:#FF4D2E;color:#FF8A70}
+.note{background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.35);border-radius:14px;padding:12px 16px;font-size:13px;color:#FCD9A8;margin-top:14px;line-height:1.5}
+</style></head><body>
+<div class="top">
+  <div class="logo">✦</div>
+  <div><h1>Solver — статистика</h1>
+  <div class="sub">Оновлено ${esc(s.generatedAt.replace('T', ' ').slice(0, 16))} UTC · Android: ${s.platform.android} · iOS: ${s.platform.ios} · анонімні дані без вмісту скріншотів</div></div>
+</div>
+<div class="wrap">
+<div class="tabs">
+  <a href="#keys">Ключі</a><a href="#slow">Повільні відповіді</a><a href="#questions">Питання</a><a href="#users">Користувачі</a><a href="#devices">Пристрої</a>
+</div>
 <div class="cards">
-  <div class="card"><div class="n">${t.installs}</div><div class="l">встановлень усього</div></div>
-  <div class="card"><div class="n">${t.activeToday}</div><div class="l">активних сьогодні</div></div>
-  <div class="card"><div class="n">${t.active7d}</div><div class="l">активних за 7 днів</div></div>
-  <div class="card"><div class="n">${t.active30d}</div><div class="l">активних за 30 днів</div></div>
-  <div class="card"><div class="n">${t.launches}</div><div class="l">запусків</div></div>
-  <div class="card"><div class="n">${t.answers}</div><div class="l">відповідей отримано</div></div>
-  <div class="card"><div class="n">${t.avgAnswersPerUser}</div><div class="l">відповідей на користувача</div></div>
-  <div class="card"><div class="n">${t.errors} (${t.errorRatePct}%)</div><div class="l">помилок · частка від усіх запитів</div></div>
-  <div class="card"><div class="n">${t.medianDurationMs ? (Math.round(t.medianDurationMs / 100) / 10) + ' c' : '—'}</div><div class="l">медіанний час відповіді</div></div>
+  <div class="card"><div class="n">${t.installs}</div><div class="l">встановлень усього</div><div class="s">нових сьогодні: ${t.newToday}</div></div>
+  <div class="card"><div class="n">${t.activeToday}</div><div class="l">активних сьогодні</div><div class="s">7 днів: ${t.active7d} · 30 днів: ${t.active30d}</div></div>
+  <div class="card"><div class="n">${t.launches}</div><div class="l">запусків застосунку</div><div class="s">Android ${s.platform.android} · iOS ${s.platform.ios}</div></div>
+  <div class="card"><div class="n">${t.answers}</div><div class="l">відповідей отримано</div><div class="s">${t.avgAnswersPerUser} на користувача</div></div>
+  <div class="card"><div class="n">${t.errors} (${t.errorRatePct}%)</div><div class="l">помилок · частка від запитів</div><div class="s">пошук спрацював ${t.searchUsedPct}% разів</div></div>
+  <div class="card"><div class="n">${t.medianDurationMs ? fmtDur(t.medianDurationMs) : '—'}</div><div class="l">медіанний час відповіді</div><div class="s">середній: ${t.avgDurationMs ? fmtDur(t.avgDurationMs) : '—'}</div></div>
+  <div class="card"><div class="n">${t.tokensTotal.toLocaleString('uk-UA')}</div><div class="l">токенів витрачено</div><div class="s">за всіма провайдерами</div></div>
 </div>
 
 <h2>Відповіді за останні 14 днів</h2>
-<div class="panel"><div class="chart">${bars}</div></div>
+<div class="panel"><div class="chart">${bars}</div>
+<div class="muted" style="margin-top:8px">Наведи на стовпчик — побачиш відповіді, запуски, помилки і токени за день.</div></div>
 
 <h2>Воронка: від встановлення до першої відповіді</h2>
 <div class="panel">
   ${funnelBar('Встановили', f.installs, 100)}
-  ${funnelBar('Дозволили поверх вікон', f.overlay, f.overlayPct)}
+  ${funnelBar('Дозволили поверх вікон (Android)', f.overlay, f.overlayPct)}
   ${funnelBar('Запустили помічника', f.started, f.startedPct)}
   ${funnelBar('Отримали відповідь', f.answered, f.answeredPct)}
   <div class="muted" style="margin-top:8px">Повернення: на 2-й день лишаються ${s.retention.d1Pct}% (з ${s.retention.d1Base} установок віком від доби), на 7-й день — ${s.retention.d7Pct}% (з ${s.retention.d7Base}).</div>
 </div>
 
 <div class="grid2">
+  <div><h2>Тривалість відповідей</h2><div class="panel">
+    ${bucketRows}
+    <div class="muted" style="margin-top:8px">Якщо багато відповідей довше 15 секунд — це вже не «прості питання», а важкі або повільний провайдер. Дивись розділ нижче.</div>
+  </div></div>
   <div><h2>За режимами роботи</h2><div class="panel">${listHtml(topList(s.byMode), 'Поки немає відповідей')}</div></div>
-  <div><h2>За ключами (1/2/3/4)</h2><div class="panel">${listHtml(topList(s.byKey).map(([k, v]) => ['ключ ' + (Number(k) + 1), v]), 'Поки немає відповідей')}</div></div>
+</div>
+
+<h2 id="keys">Ключі та провайдери</h2>
+<div class="panel scroll"><table>
+<thead><tr><th>Ключ / провайдер</th><th>Успішно</th><th>Помилок</th><th>Токенів усього</th><th>Промпт / відповідь</th><th>Остання успішна</th><th>Остання помилка</th></tr></thead>
+<tbody>${keyRows || '<tr><td colspan="7" class="muted">Поки немає даних по ключах</td></tr>'}</tbody>
+</table>
+<div class="note">Залишок лімітів провайдер не показує через API, тому тут видно витрату (токени і запити) та стан за останніми подіями: <b>вичерпано</b> — останнє було 402/ліміт, <b>помилки</b> — свіжі збої після останнього успіху, <b>працює</b> — остання подія успішна. Ключі 1–4 — основний шлюз по черзі; packet і vaaya — резервні безкоштовні провайдери (packet працює лише до 16 грудня).</div>
+</div>
+
+<h2 id="slow">Найповільніші відповіді</h2>
+<div class="panel scroll"><table>
+<thead><tr><th>Час</th><th>Питання → відповідь</th><th>Режим</th><th>Ключ</th><th>Час</th><th>Впевненість</th><th>Токени</th><th>Пристрій</th></tr></thead>
+<tbody>${slowRows || '<tr><td colspan="8" class="muted">Поки немає відповідей із часом</td></tr>'}</tbody>
+</table></div>
+
+<h2 id="questions">Останні питання</h2>
+<div class="panel scroll"><table>
+<thead><tr><th>Час</th><th>Питання → відповідь</th><th>Режим</th><th>Ключ</th><th>Час</th><th>Впевненість</th><th>Токени</th><th>Варіантів</th><th>Пристрій</th></tr></thead>
+<tbody>${questionRows || '<tr><td colspan="9" class="muted">Поки немає питань із текстом (старі відповіді без тексту)</td></tr>'}</tbody>
+</table></div>
+
+<div class="grid2" id="devices">
   <div><h2>Пристрої</h2><div class="panel">${listHtml(topList(s.byDevice), 'Немає даних')}</div></div>
-  <div><h2>Версії Android / застосунку</h2><div class="panel">
+  <div><h2>Версії ОС / застосунку</h2><div class="panel">
     ${listHtml(topList(s.byAndroid), 'Немає даних')}
     <div class="muted" style="margin-top:6px">Solver:</div>
     ${listHtml(topList(s.byVersion), '')}
@@ -343,10 +552,10 @@ th{color:#9B9BA4;font-weight:600}
   <div><h2>Помилки</h2><div class="panel">${listHtml(topList(s.byError), 'Помилок не зафіксовано')}</div></div>
 </div>
 
-<h2>Користувачі (останні 200)</h2>
+<h2 id="users">Користувачі</h2>
 <div class="panel scroll"><table>
-<thead><tr><th>Установка</th><th>Пристрій</th><th>Перший візит</th><th>Останній</th><th>Днів актив.</th><th>Запусків</th><th>Відповідей</th><th>Помилок</th><th>Режим</th><th>Середній час</th></tr></thead>
-<tbody>${userRows || '<tr><td colspan="10" class="muted">Поки порожньо</td></tr>'}</tbody>
+<thead><tr><th>Установка</th><th>Пристрій</th><th>Перший візит</th><th>Останній</th><th>Днів актив.</th><th>Запусків</th><th>Відповідей</th><th>Помилок</th><th>Токенів</th><th>Впевн.</th><th>Режим</th><th>Середній час</th><th>Останнє питання</th></tr></thead>
+<tbody>${userRows || '<tr><td colspan="13" class="muted">Поки порожньо</td></tr>'}</tbody>
 </table></div>
 </div></body></html>`;
 }
@@ -416,15 +625,19 @@ export default {
         confidence: typeof data.confidence === 'number' ? data.confidence : null,
         search_used: data.searchUsed ? 1 : 0,
         error: str(data.error, 120),
-        key_index: typeof data.keyIndex === 'number' ? data.keyIndex : -1
+        key_index: typeof data.keyIndex === 'number' ? data.keyIndex : -1,
+        question: str(data.question, 180),
+        answer_text: str(data.answerText, 120),
+        tokens: num(data.tokens),
+        prompt_tokens: num(data.promptTokens),
+        completion_tokens: num(data.completionTokens),
+        options_count: num(data.optionsCount)
       };
       try {
         await insertEvent(env, entry);
       } catch (e) {
         return json({ error: 'storage unavailable' }, 503);
       }
-      // Owner alerts for the two moments that matter (app keeps its own TG too;
-      // digest covers the rest). Avoid duplicates by only alerting on install.
       if (event === 'install') {
         await sendTelegram(env,
           'Новая установка Solver\ninstall: ' + installId.slice(0, 6) + '\n' +
@@ -450,7 +663,6 @@ export default {
     return json({ error: 'not found' }, 404);
   },
 
-  // Daily digest to the owner chat (configure a cron trigger 0 6 * * * UTC).
   async scheduled(controller, env, ctx) {
     ctx.waitUntil((async () => {
       if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) return;
