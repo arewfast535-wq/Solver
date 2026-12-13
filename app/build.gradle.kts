@@ -85,6 +85,10 @@ android {
             "String", "STATS_TOKEN",
             (env["STATS_TOKEN"] ?: "").asBuildConfigString()
         )
+        buildConfigField(
+            "String", "VAAYA_API_KEY",
+            (env["VAAYA_API_KEY"] ?: "").asBuildConfigString()
+        )
     }
 
     buildTypes {

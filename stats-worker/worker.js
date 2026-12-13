@@ -192,6 +192,7 @@ function summarize(events) {
     .map(u => ({
       idShort: u.id.slice(0, 8),
       country: u.country,
+      manufacturer: u.manufacturer,
       device: [u.manufacturer, u.model].filter(Boolean).join(' ') || 'unknown',
       android: u.android,
       appVersion: u.appVersion,
@@ -271,7 +272,7 @@ function renderDashboard(s) {
       : `<div class="muted">${empty}</div>`;
   const userRows = s.perUser.map(u => `<tr>
     <td>${esc(u.idShort)}<br><span class="muted">${esc(u.country)}</span></td>
-    <td>${esc(u.device)}<br><span class="muted">Android ${esc(u.android)} · v${esc(u.appVersion)}</span></td>
+    <td>${esc(u.device)}<br><span class="muted">${esc(u.manufacturer === 'Apple' ? 'iOS' : 'Android')} ${esc(u.android)} · v${esc(u.appVersion)}</span></td>
     <td>${esc(u.firstSeen)}</td><td>${esc(u.lastSeen)}</td>
     <td>${u.activeDays} дн.</td><td>${u.launches}</td><td><b>${u.answers}</b></td><td>${u.errors}</td>
     <td>${esc(u.lastMode)}</td><td>${u.avgDurationMs ? Math.round(u.avgDurationMs / 100) / 10 + ' c' : '—'}</td>

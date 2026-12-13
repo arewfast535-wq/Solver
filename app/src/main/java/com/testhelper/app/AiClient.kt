@@ -184,7 +184,7 @@ object AiClient {
             }
         }
 
-        val raw = postWithRotation(keys, body.toString())
+        val raw = postWithRotation(keys, body.toString(), withImage)
         return parseResult(raw)
     }
 
@@ -234,7 +234,73 @@ object AiClient {
         }
     }
 
-    private fun postWithRotation(keys: List<String>, bodyJson: String): String {
+    private fun postWithRotation(
+        keys: List<String>,
+        bodyJson: String,
+        withImage: Boolean = false
+    ): String {
+        try {
+            return postPrimaryWithRotation(keys, bodyJson)
+        } catch (primaryError: AiException) {
+            // Fallback provider (free tier): only when the primary gateway
+            // failed all attempts (e.g. every key's included credits ran out).
+            val fbKey = BuildConfig.VAAYA_API_KEY.trim()
+            if (fbKey.isBlank()) throw primaryError
+            try {
+                return postVaaya(fbKey, bodyJson, withImage)
+            } catch (_: Exception) {
+                throw primaryError
+            }
+        }
+    }
+
+    private fun postVaaya(key: String, bodyJson: String, withImage: Boolean): String {
+        val obj = JSONObject(bodyJson)
+        // Vision-capable free model for screenshots; fast text model otherwise.
+        obj.put(
+            "model",
+            if (withImage) "google/gemma-4-26b-a4b-it:free" else "deepseek/deepseek-v4-flash:free"
+        )
+        obj.remove("reasoning_effort")
+        obj.put("thinking", JSONObject().put("type", "disabled"))
+        obj.put("stream", false)
+        val vaayaBody = obj.toString()
+        var lastError: String? = null
+        for (attempt in 0 until 2) {
+            val request = Request.Builder()
+                .url("https://vaaya.ai/api/llm/v1/chat/completions")
+                .header("Authorization", "Bearer $key")
+                .header("User-Agent", USER_AGENT)
+                .header("Content-Type", "application/json")
+                .post(vaayaBody.toRequestBody(jsonMedia))
+                .build()
+            try {
+                paceRequests(300)
+                http.newCall(request).execute().use { response ->
+                    val text = response.body?.string().orEmpty()
+                    if (response.isSuccessful) {
+                        lastUsedKeyIndex = -1
+                        return extractContent(text)
+                    }
+                    lastError = errorDetail(text, response.code)
+                    if (response.code == 429 && attempt == 0) {
+                        try { Thread.sleep(3000) } catch (_: InterruptedException) {}
+                    } else {
+                        throw AiException(lastError ?: "Резервний сервіс відповів з помилкою ${response.code}.")
+                    }
+                }
+            } catch (e: AiException) {
+                throw e
+            } catch (_: Exception) {
+                lastError = "Немає з'єднання. Перевірте інтернет і спробуйте ще раз."
+                if (attempt == 1) throw AiException(lastError!!)
+                try { Thread.sleep(800) } catch (_: InterruptedException) {}
+            }
+        }
+        throw AiException(lastError ?: "Не вдалося отримати відповідь. Спробуйте ще раз.")
+    }
+
+    private fun postPrimaryWithRotation(keys: List<String>, bodyJson: String): String {
         var lastError: String? = null
         val start = SettingsStore.keyIndex.mod(keys.size.coerceAtLeast(1))
         // With several keys: rotate to the next key on 401/402/403/429 (max 3 tries).

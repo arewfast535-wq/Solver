@@ -19,6 +19,48 @@
   // Токен доступу до сервера (якщо задано на сервері). Порожньо — без токена.
   var SOLVER_TOKEN = '';
 
+  // Anonymous usage statistics (same dashboard as Android): a random install
+  // id kept in localStorage, install/daily-open pings, and the server records
+  // every answer itself. No question contents are stored.
+  var STATS_EVENT_URL = WORKER_URL.replace(/\/solve$/, '') + '/event';
+
+  function installId() {
+    try {
+      var id = localStorage.getItem('solver_install_id');
+      if (!id) {
+        id = (window.crypto && crypto.randomUUID)
+          ? crypto.randomUUID()
+          : 'ios-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+        localStorage.setItem('solver_install_id', id);
+      }
+      return id;
+    } catch (e) {
+      return 'ios-unknown';
+    }
+  }
+
+  function statsPing() {
+    try {
+      var ev = null;
+      var today = new Date().toISOString().slice(0, 10);
+      if (!localStorage.getItem('solver_installed')) {
+        ev = 'install';
+        localStorage.setItem('solver_installed', '1');
+      } else if (localStorage.getItem('solver_last_open') !== today) {
+        ev = 'app_open';
+      }
+      if (ev) {
+        localStorage.setItem('solver_last_open', today);
+        fetch(STATS_EVENT_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ installId: installId(), event: ev }),
+          keepalive: true
+        }).catch(function () {});
+      }
+    } catch (e) { /* stats must never break the script */ }
+  }
+
   var LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
 
   var btn, label, busy = false, revertTimer = null;
@@ -165,6 +207,7 @@
       method: 'POST',
       headers: headers,
       body: JSON.stringify({
+        installId: installId(),
         question: question,
         options: options.map(function (o) { return o.text; }),
         text: pageText()
@@ -232,6 +275,7 @@
     document.body.appendChild(btn);
   }
 
+  statsPing();
   buildButton();
   // Деякі тести перебудовують сторінку без перезавантаження — повертаємо кнопку.
   new MutationObserver(function () {
