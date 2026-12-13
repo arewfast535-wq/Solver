@@ -318,7 +318,20 @@ object AiClient {
         return postFallback(key, bodyJson, "https://vaaya.ai/api/llm/v1/chat/completions", model, 91)
     }
 
+    // Free-tier fallbacks rate-limit concurrent requests; serialize them.
+    private val fallbackLock = Any()
+
     private fun postFallback(
+        key: String,
+        bodyJson: String,
+        endpoint: String,
+        model: String,
+        providerCode: Int
+    ): String = synchronized(fallbackLock) {
+        postFallbackInner(key, bodyJson, endpoint, model, providerCode)
+    }
+
+    private fun postFallbackInner(
         key: String,
         bodyJson: String,
         endpoint: String,
@@ -661,8 +674,21 @@ object AiClient {
             }
         }
         val raw = postWithRotation(keys, body.toString())
-        val jsonText = extractJsonObject(raw)
-            ?: throw AiException("Не вдалося розібрати відповідь.")
+        var jsonText = extractJsonObject(raw)
+        if (jsonText == null) {
+            // Some fallback models answer with plain text (e.g. just a
+            // number) instead of JSON — accept it as the answer text.
+            val plain = raw.trim().trim('`', '"', '\'')
+            if (plain.isBlank() || plain.length > 300) {
+                throw AiException("Не вдалося розібрати відповідь.")
+            }
+            return VideoResult(
+                letter = "",
+                text = plain,
+                confidence = 0.5,
+                question = question
+            )
+        }
         val o = JSONObject(jsonText)
         return VideoResult(
             letter = o.optString("letter", "").trim().take(3),
