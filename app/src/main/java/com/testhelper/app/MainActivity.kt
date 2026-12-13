@@ -591,16 +591,8 @@ private fun HelperScreen() {
             },
             title = { Text("Є нова версія Solver ${info.version}") },
             text = {
-                Column {
-                    if (info.title.isNotBlank() && info.title != "v${info.version}" && info.title != info.version) {
-                        Text(info.title)
-                        Spacer(Modifier.height(8.dp))
-                    }
-                    Text("Що нового:")
-                    Spacer(Modifier.height(6.dp))
-                    Box(Modifier.height(260.dp).verticalScroll(rememberScrollState())) {
-                        Text(info.notes.ifBlank { "Виправлення помилок і покращення стабільності. Подробиці — у Telegram-каналі." })
-                    }
+                Box(Modifier.height(280.dp).verticalScroll(rememberScrollState())) {
+                    Text(info.notes.ifBlank { "Виправлення помилок і покращення стабільності. Подробиці — у Telegram-каналі." })
                 }
             },
             confirmButton = {
