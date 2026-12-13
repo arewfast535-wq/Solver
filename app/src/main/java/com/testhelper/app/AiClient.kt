@@ -674,14 +674,33 @@ object AiClient {
             }
         }
         val raw = postWithRotation(keys, body.toString())
-        var jsonText = extractJsonObject(raw)
-        if (jsonText == null) {
-            // Some fallback models answer with plain text (e.g. just a
-            // number) instead of JSON — accept it as the answer text.
-            val plain = raw.trim().trim('`', '"', '\'')
-            if (plain.isBlank() || plain.length > 300 || plain.equals("null", true)) {
-                throw AiException("Не вдалося розібрати відповідь.")
+
+        fun parsePrep(rawText: String): VideoResult? {
+            val jt = extractJsonObject(rawText) ?: return null
+            val oo = try {
+                JSONObject(jt)
+            } catch (_: Exception) {
+                return null
             }
+            val tt = oo.optString("text", "").trim()
+            if (tt.isBlank() || tt.equals("null", true)) return null
+            return VideoResult(
+                letter = oo.optString("letter", "").trim().take(3),
+                text = tt,
+                confidence = oo.optDouble("confidence", 0.0),
+                question = question,
+                explanation = oo.optString("explanation", "").trim()
+            )
+        }
+
+        parsePrep(raw)?.let { return it }
+
+        // Some fallback models answer with plain text (e.g. just a number)
+        // instead of JSON — accept it, unless it looks like broken JSON.
+        val plain = raw.trim().trim('`', '"', '\'')
+        if (plain.isNotBlank() && plain.length <= 300 &&
+            !plain.equals("null", true) && !plain.startsWith("{")
+        ) {
             return VideoResult(
                 letter = "",
                 text = plain,
@@ -689,40 +708,17 @@ object AiClient {
                 question = question
             )
         }
-        val o = JSONObject(jsonText)
-        val answerText = o.optString("text", "").trim()
-        if (answerText.isBlank() || answerText.equals("null", true)) {
-            // Packet sometimes returns a null text field; retry once via vaaya.
-            val fbKey = BuildConfig.VAAYA_API_KEY.trim()
-            if (fbKey.isNotBlank()) {
-                try {
-                    val raw2 = postVaaya(fbKey, body.toString(), false)
-                    val j2 = extractJsonObject(raw2)
-                    if (j2 != null) {
-                        val o2 = JSONObject(j2)
-                        val t2 = o2.optString("text", "").trim()
-                        if (t2.isNotBlank() && !t2.equals("null", true)) {
-                            return VideoResult(
-                                letter = o2.optString("letter", "").trim().take(3),
-                                text = t2,
-                                confidence = o2.optDouble("confidence", 0.5),
-                                question = question,
-                                explanation = o2.optString("explanation", "").trim()
-                            )
-                        }
-                    }
-                } catch (_: Exception) {
-                }
+
+        // Unusable answer (null text / broken JSON): retry once via vaaya.
+        val fbKey = BuildConfig.VAAYA_API_KEY.trim()
+        if (fbKey.isNotBlank()) {
+            try {
+                val retry = parsePrep(postVaaya(fbKey, body.toString(), false))
+                if (retry != null) return retry
+            } catch (_: Exception) {
             }
-            throw AiException("Порожня відповідь моделі. Спробуйте ще раз.")
         }
-        return VideoResult(
-            letter = o.optString("letter", "").trim().take(3),
-            text = answerText,
-            confidence = o.optDouble("confidence", 0.0),
-            question = question,
-            explanation = o.optString("explanation", "").trim()
-        )
+        throw AiException("Не вдалося розібрати відповідь. Спробуйте ще раз.")
     }
 
     fun parseResult(raw: String): AnalysisResult {
