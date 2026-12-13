@@ -208,6 +208,34 @@ async function resolveInstallId(env, token) {
   return wanted.length >= 36 ? wanted : '';
 }
 
+let orUsageCache = { at: 0, value: null };
+
+async function loadProviderLimits(env) {
+  const out = {};
+  const key = (env.OPENROUTER_API_KEY || '').trim();
+  if (!key) return out;
+  if (orUsageCache.value && Date.now() - orUsageCache.at < 60000) {
+    out.openrouter = orUsageCache.value;
+    return out;
+  }
+  try {
+    const resp = await fetch('https://openrouter.ai/api/v1/auth/key', {
+      headers: { Authorization: 'Bearer ' + key, 'User-Agent': 'Solver Stats' }
+    });
+    if (resp.ok) {
+      const j = await resp.json();
+      const d = (j && j.data) || {};
+      const value = {
+        usageDaily: typeof d.usage_daily === 'number' ? d.usage_daily : 0,
+        limitRemaining: d.limit_remaining == null ? null : d.limit_remaining
+      };
+      orUsageCache = { at: Date.now(), value };
+      out.openrouter = value;
+    }
+  } catch { /* limits are best-effort */ }
+  return out;
+}
+
 function accessDecision(access, installId, versionCode) {
   const ctl = access.control || {};
   const row = (access.bans || []).find(b => b.installId === installId) || null;
@@ -254,6 +282,16 @@ function median(nums) {
   if (!nums.length) return 0;
   const s = nums.slice().sort((x, y) => x - y);
   return s[Math.floor(s.length / 2)];
+}
+
+function normalizeDevice(manufacturer, model) {
+  const mf = String(manufacturer || '').trim();
+  const md = String(model || '').replace(/\s+/g, ' ').trim();
+  if (/sdk_gphone|emulator|android sdk/i.test(md)) return 'Емулятор Android';
+  if (!mf && /^iPhone/i.test(md)) return 'Apple iPhone (Safari)';
+  if (!mf && /^iPad/i.test(md)) return 'Apple iPad (Safari)';
+  const prettyMf = mf ? mf.charAt(0).toUpperCase() + mf.slice(1).toLowerCase() : '';
+  return [prettyMf, md].filter(Boolean).join(' ') || 'Невідомий пристрій';
 }
 
 function providerGroup(k) {
@@ -397,7 +435,7 @@ function summarize(events) {
     }
   }
   for (const u of users) {
-    const devKey = [u.manufacturer, u.model].filter(Boolean).join(' ') || 'unknown';
+    const devKey = normalizeDevice(u.manufacturer, u.model);
     deviceCounts[devKey] = (deviceCounts[devKey] || 0) + 1;
     if (u.android) androidCounts[u.android] = (androidCounts[u.android] || 0) + 1;
     if (u.appVersion) versionCounts[u.appVersion] = (versionCounts[u.appVersion] || 0) + 1;
@@ -535,7 +573,7 @@ function summarize(events) {
       idFull: u.id,
       country: u.country,
       manufacturer: u.manufacturer,
-      device: [u.manufacturer, u.model].filter(Boolean).join(' ') || 'unknown',
+      device: normalizeDevice(u.manufacturer, u.model),
       android: u.android,
       appVersion: u.appVersion,
       firstSeen: dayKey(u.firstTs),
@@ -741,11 +779,38 @@ function renderDashboard(s, token) {
   };
   const providerDesc = label => providerInfo[label] || 'Інші або службові записи.';
 
-  const keyRows = (s.keys || []).map(k => `<tr>
+  const nowMs = Date.now();
+  const OR_END_MS = Date.parse('2026-12-16T07:59:00Z');
+  const PACKET_END_MS = Date.parse('2026-12-17T00:00:00Z');
+  const visibleProviders = (s.keys || []).filter(k =>
+    k.key !== 'legacy' && k.key !== 'service' &&
+    !(k.key === 'openrouter' && nowMs > OR_END_MS) &&
+    !(k.key === 'packet' && nowMs > PACKET_END_MS));
+  const limitText = k => {
+    const d = new Date(nowMs);
+    const todayStart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    if (k.key === 'openrouter') {
+      const u = (s.providerLimits || {}).openrouter;
+      if (u) return 'Сьогодні використано: $' + u.usageDaily + ' · числовий ліміт API не встановлено';
+      return 'Залишок API не показує (безкоштовний тариф)';
+    }
+    if (k.key === 'kado') {
+      if (k.lastErrorTs >= todayStart && k.lastErrorTs >= k.lastSuccessTs && /daily|allowance/i.test(k.lastError || '')) {
+        return 'Сьогодні вичерпано, скидання о 00:00 UTC';
+      }
+      return 'Активний, залишок API не показує (денний ліміт)';
+    }
+    if (k.key === 'packet') return 'Безкоштовний період до 16 грудня, залишок невідомий';
+    if (k.key === 'vaaya' || k.key === 'gptoss') return 'Ліміт 30 запитів/хв, залишок у хвилині не показується';
+    return '—';
+  };
+
+  const keyRows = visibleProviders.map(k => `<tr>
     <td><b>${esc(k.label)}</b> ${statusBadge(k.status)}<br><span class="muted">${esc(providerDesc(k.label))}</span></td>
     <td class="num">${k.success}</td><td class="num">${k.errors}</td>
     <td class="num">${k.searchPct ? k.searchPct + '%' : '—'}</td>
     <td class="num">${k.tokens.toLocaleString('uk-UA')}<br><span class="muted">${k.promptTokens.toLocaleString('uk-UA')} / ${k.completionTokens.toLocaleString('uk-UA')}</span></td>
+    <td class="muted">${esc(limitText(k))}</td>
     <td>${fmtTime(k.lastSuccessTs)}</td>
     <td class="muted">${esc(k.lastError || '—')}</td>
   </tr>`).join('');
@@ -909,10 +974,10 @@ input:focus,textarea:focus{outline:2px solid rgba(34,211,238,.55);border-color:#
 
   <h2 id="providers">Сервіси відповідей</h2>
   <div class="panel scroll"><table>
-  <thead><tr><th>Сервіс</th><th>Відповідей</th><th>Помилок</th><th>Пошук %</th><th>Токени (усього / запит / відповідь моделі)</th><th>Остання успішна</th><th>Остання помилка</th></tr></thead>
-  <tbody>${keyRows || '<tr><td colspan="7" class="muted">Поки немає даних</td></tr>'}</tbody>
+  <thead><tr><th>Сервіс</th><th>Відповідей</th><th>Помилок</th><th>Пошук %</th><th>Токени (усього / запит / відповідь моделі)</th><th>Ліміт / залишок</th><th>Остання успішна</th><th>Остання помилка</th></tr></thead>
+  <tbody>${keyRows || '<tr><td colspan="8" class="muted">Поки немає даних</td></tr>'}</tbody>
   </table>
-  <div class="note"><b>Як це читати:</b> кожен рядок — один сервіс, який відповідає користувачам, а не людина і не її ключ. Порядок — як у ланцюжку: OpenRouter Muse → Kado → Packet → Vaaya → GPT-OSS, в кінці «Старий основний шлюз» (усі його колишні ключі 1–4 в одному рядку, зараз закритий) і «Службові та старі записи». «Працює» — остання подія успішна; «Вичерпано» — останнє про ліміт; «Помилки» — свіжі збої після останнього успіху.</div>
+  <div class="note"><b>Як це читати:</b> кожен рядок — один активний сервіс, у порядку ланцюжка. Закриті сервіси (старий шлюз) і службові записи з таблиці прибрано. Колонка «Ліміт / залишок» показує все, що провайдер віддає через API; де API залишок не показує — так і написано, а стан видно за останніми успіхами та помилками.</div>
   </div>
 
   <h2 id="settings">Налаштування користувачів</h2>
@@ -1178,6 +1243,7 @@ export default {
       if (gate !== 'ok') return json({ error: 'unauthorized' }, 401);
       const summary = summarize(await loadEvents(env));
       summary.accessControl = await loadAccessControl(env);
+      summary.providerLimits = await loadProviderLimits(env);
       if (path === '/api/summary') return json(summary);
       return new Response(renderDashboard(summary, url.searchParams.get('token') || ''), {
         headers: { 'Content-Type': 'text/html; charset=utf-8' }
