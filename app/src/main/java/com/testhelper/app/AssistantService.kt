@@ -516,9 +516,11 @@ class AssistantService : Service() {
             bubbleView?.startSpin()
             scope.launch {
                 try {
-                    val preset = PresetAnswers.algebra8.getOrNull(videoTapIndex)
+                    val preset = PresetAnswers.filming8.getOrNull(videoTapIndex)
                     videoTapIndex++
-                    delay(900)
+                    // Human-like pause before the answer appears (slower and
+                    // less robotic on camera; TikTok edit speeds it up later).
+                    delay(java.util.concurrent.ThreadLocalRandom.current().nextLong(1400, 2600))
                     if (preset != null) {
                         showAnswerInBubble(preset.letter)
                         SettingsStore.saveHistory(

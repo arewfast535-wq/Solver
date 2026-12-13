@@ -8,46 +8,32 @@ data class PresetAnswer(
 )
 
 /**
- * Ready-made answer[s] for the algebra test used when filming.
+ * Ready-made answers for the English test used when filming.
  * Matched against the question text transcribed by the model from the
  * screenshot (normalized), so transcription variants still hit.
+ * In scripted filming mode they are shown strictly by tap order.
  */
 object PresetAnswers {
 
-    val algebra8: List<PresetAnswer> = if (!BuildConfig.VIDEO_SECTION) {
+    val filming8: List<PresetAnswer> = if (!BuildConfig.VIDEO_SECTION) {
         emptyList()
     } else listOf(
-        // Q1: 2^4 · 2^-3 = 2
-        PresetAnswer(listOf(listOf("2^4", "2^-3")), "B", "2"),
-        // Q2: 3^-2 = 1/9
-        PresetAnswer(listOf(listOf("3^-2")), "D", "1/9"),
-        // Q3: (1/5)^-2 = 25
-        PresetAnswer(listOf(listOf("(1/5)^-2")), "F", "25"),
-        // Q4: (alpha^5)^-4 = alpha^-20
-        PresetAnswer(
-            listOf(listOf("(α^5)^-4"), listOf("(a^5)^-4")),
-            "C", "α^-20"
-        ),
-        // Q5: (alpha^-7)^-2 * alpha^2 * (alpha^5)^-3 = alpha^1
-        PresetAnswer(
-            listOf(
-                listOf("α^-7", "α^2", "α^5"),
-                listOf("a^-7", "a^2", "a^5")
-            ),
-            "D", "α"
-        ),
-        // Q6: b^5 : b^-3 = b^8
-        PresetAnswer(listOf(listOf("b^5", "b^-3")), "A", "b^8"),
-        // Q7: x^6 : x^-2 = x^8
-        PresetAnswer(listOf(listOf("x^6", "x^-2")), "A", "x^8"),
-        // Q8: 5^0 + (-2)^-3 = 1 - 1/8 = 7/8
-        PresetAnswer(
-            listOf(
-                listOf("5^0", "(-2)^-3"),
-                listOf("5^0", "2^-3")
-            ),
-            "A", "7/8"
-        )
+        // Q1: There isn't ______ crime in my neighbourhood. -> much
+        PresetAnswer(listOf(listOf("crime", "neighbourhood")), "B", "much"),
+        // Q2: My sister and I are having ______ arguments at the moment. -> many
+        PresetAnswer(listOf(listOf("sister", "arguments")), "B", "many"),
+        // Q3: We did ______ sightseeing on holiday, but we mainly relaxed... -> a little
+        PresetAnswer(listOf(listOf("sightseeing", "beach")), "C", "a little"),
+        // Q4: I'm taking out the rubbish. Have you got ______? -> any
+        PresetAnswer(listOf(listOf("rubbish")), "A", "any"),
+        // Q5: I made ______ new friends at the party. -> a few
+        PresetAnswer(listOf(listOf("new friends", "party")), "C", "a few"),
+        // Q6: How ______ boarding passes have you got in your hand? -> many
+        PresetAnswer(listOf(listOf("boarding passes")), "B", "many"),
+        // Q7: There's ______ traffic on the roads this evening. -> a lot of
+        PresetAnswer(listOf(listOf("traffic", "roads")), "A", "a lot of"),
+        // Q8: ...there's ______ vandalism. -> a little
+        PresetAnswer(listOf(listOf("vandalism")), "A", "a little")
     )
 
     fun normalize(raw: String): String {
@@ -84,7 +70,7 @@ object PresetAnswers {
         if (question.isBlank()) return null
         val q = normalize(question)
         if (q.isBlank()) return null
-        for (preset in algebra8) {
+        for (preset in filming8) {
             val hit = preset.alternatives.any { alt ->
                 alt.all { token -> q.contains(normalize(token)) }
             }
