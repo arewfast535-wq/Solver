@@ -256,14 +256,18 @@ function median(nums) {
   return s[Math.floor(s.length / 2)];
 }
 
+function providerGroup(k) {
+  if (k === 90) return { id: 'packet', label: 'Packet (free)' };
+  if (k === 91) return { id: 'vaaya', label: 'Vaaya (free)' };
+  if (k === 92) return { id: 'kado', label: 'Kado (free)' };
+  if (k === 93) return { id: 'openrouter', label: 'OpenRouter Muse (free)' };
+  if (k === 94) return { id: 'gptoss', label: 'Vaaya GPT-OSS (free)' };
+  if (typeof k === 'number' && k >= 0 && k <= 15) return { id: 'legacy', label: 'Старий основний шлюз' };
+  return { id: 'service', label: 'Службові та старі записи' };
+}
+
 function keyLabel(k) {
-  if (k === 90) return 'packet (free)';
-  if (k === 91) return 'vaaya (free)';
-  if (k === 92) return 'kado (free)';
-  if (k === 93) return 'openrouter muse (free)';
-  if (k === 94) return 'vaaya gpt-oss (free)';
-  if (typeof k === 'number' && k >= 0 && k <= 15) return 'ключ ' + (k + 1);
-  return 'інше';
+  return providerGroup(k).label;
 }
 
 function summarize(events) {
@@ -352,15 +356,16 @@ function summarize(events) {
   const keyStats = new Map();
 
   function keyStat(k) {
-    if (!keyStats.has(k)) {
-      keyStats.set(k, {
-        key: k, label: keyLabel(k), success: 0, errors: 0,
+    const group = providerGroup(typeof k === 'number' ? k : -1);
+    if (!keyStats.has(group.id)) {
+      keyStats.set(group.id, {
+        key: group.id, label: group.label, success: 0, errors: 0,
         tokens: 0, promptTokens: 0, completionTokens: 0,
         durationSum: 0, durationN: 0, confSum: 0, confN: 0, searchUsed: 0,
         lastSuccessTs: 0, lastErrorTs: 0, lastError: ''
       });
     }
-    return keyStats.get(k);
+    return keyStats.get(group.id);
   }
 
   for (const e of events) {
@@ -402,9 +407,12 @@ function summarize(events) {
   }
 
   // Key health: healthy when it answered recently without fresh errors.
+  const providerOrder = ['openrouter', 'kado', 'packet', 'vaaya', 'gptoss', 'legacy', 'service'];
   const keysHealth = Array.from(keyStats.values()).map(ks => {
     let status = 'unknown';
-    if (ks.success > 0 && ks.lastSuccessTs >= ks.lastErrorTs) status = 'healthy';
+    if (ks.key === 'legacy') status = 'closed';
+    else if (ks.key === 'service') status = 'service';
+    else if (ks.success > 0 && ks.lastSuccessTs >= ks.lastErrorTs) status = 'healthy';
     else if (ks.errors > 0 && ks.lastErrorTs > ks.lastSuccessTs) {
       status = String(ks.lastError).includes('402') || String(ks.lastError).includes('ліміт') ||
         String(ks.lastError).includes('коштів') ? 'exhausted' : 'failing';
@@ -415,7 +423,12 @@ function summarize(events) {
       avgConfidence: ks.confN ? Math.round(ks.confSum / ks.confN * 100) / 100 : 0,
       searchPct: ks.success ? Math.round(ks.searchUsed * 1000 / ks.success) / 10 : 0
     };
-  }).sort((a, b) => b.success - a.success);
+  }).sort((a, b) => {
+    const oa = providerOrder.indexOf(a.key);
+    const ob = providerOrder.indexOf(b.key);
+    if (oa !== ob) return (oa < 0 ? 99 : oa) - (ob < 0 ? 99 : ob);
+    return b.success - a.success;
+  });
 
   const funnel = {
     installs: totalInstalls,
@@ -709,24 +722,24 @@ function renderDashboard(s, token) {
       healthy: ['Працює', '#067647', '#E6F4EA'],
       exhausted: ['Вичерпано', '#B42318', '#FEF3F2'],
       failing: ['Помилки', '#93370D', '#FFFAEB'],
-      unknown: ['Немає даних', '#5B6B82', '#EEF2F7']
+      unknown: ['Немає даних', '#5B6B82', '#EEF2F7'],
+      closed: ['Закритий', '#5B6B82', '#EEF2F7'],
+      service: ['Службове', '#5B6B82', '#EEF2F7']
     };
     const [label, color, bg] = map[st] || map.unknown;
     return `<span class="badge" style="color:${color};background:${bg};border-color:${color}33">${label}</span>`;
   };
 
   const providerInfo = {
-    'openrouter muse (free)': 'Текст і картинки. Безкоштовна акція до 16 грудня — зараз основний провайдер.',
-    'kado (free)': 'Текст і картинки. Запасний провайдер із денним лімітом на кожен ключ.',
-    'packet (free)': 'Тільки текст, картинки не розуміє. Безкоштовний до 16 грудня.',
-    'vaaya (free)': 'Запасний: Gemma відповідає на картинки, DeepSeek — на текстові питання.',
-    'vaaya gpt-oss (free)': 'Запасний текстовий провайдер, спрацьовує лише при відмові Vaaya DeepSeek.'
+    'OpenRouter Muse (free)': 'Текст і картинки. Безкоштовна акція до 16 грудня — зараз основний провайдер.',
+    'Kado (free)': 'Текст і картинки. Запасний провайдер із денним лімітом на кожен ключ (ключів кілька, ходять по черзі).',
+    'Packet (free)': 'Тільки текст, картинки не розуміє. Безкоштовний до 16 грудня.',
+    'Vaaya (free)': 'Запасний: Gemma відповідає на картинки, DeepSeek — на текстові питання.',
+    'Vaaya GPT-OSS (free)': 'Запасний текстовий провайдер, спрацьовує лише при відмові Vaaya DeepSeek.',
+    'Старий основний шлюз': 'Колишній основний сервіс (zro). Сюди раніше йшли всі відповіді ключами 1–4 по черзі — це один сервіс, усі його ключі обʼєднано в цей рядок. Зараз закритий, нових відповідей не буде; рядок лишився тільки для історії.',
+    'Службові та старі записи': 'Не окремий сервіс. Сюди потрапляють сценарні відповіді відеорежиму та записи до оновлення статистики, коли провайдер ще не записувався окремо.'
   };
-  const providerDesc = label => {
-    if (providerInfo[label]) return providerInfo[label];
-    if (String(label).startsWith('ключ')) return 'Старий основний шлюз (більше не використовується).';
-    return 'Інші або службові записи.';
-  };
+  const providerDesc = label => providerInfo[label] || 'Інші або службові записи.';
 
   const keyRows = (s.keys || []).map(k => `<tr>
     <td><b>${esc(k.label)}</b> ${statusBadge(k.status)}<br><span class="muted">${esc(providerDesc(k.label))}</span></td>
@@ -964,7 +977,7 @@ input:focus,textarea:focus{outline:2px solid #A5B4FC;border-color:#4F46E5}
     <thead><tr><th>Провайдер</th><th>Відповідей</th><th>Помилок</th><th>Середній час</th><th>Впевненість</th><th>Пошук</th><th>Токени (усього / промпт / відповідь)</th><th>Остання успішна</th><th>Остання помилка</th></tr></thead>
     <tbody>${keyRows || '<tr><td colspan="9" class="muted">Поки немає даних по провайдерах</td></tr>'}</tbody>
     </table>
-    <div class="note"><b>Як це читати:</b> кожен рядок — окремий сервіс, який відповідає користувачам, а не окремий користувач і не окремий ключ людини. Статус «Працює» означає, що остання подія цього провайдера була успішною; «Вичерпано» — останнє було повідомлення про ліміт/кредити; «Помилки» — свіжі збої після останнього успіху. Залишок лімітів провайдери через API не показують, тому тут видно витрату запитів і токенів.</div>
+    <div class="note"><b>Як це читати:</b> кожен рядок — один сервіс-відповідач, а не користувач і не ключ людини. Рядки йдуть у порядку ланцюжка: OpenRouter Muse → Kado → Packet → Vaaya → GPT-OSS, а в кінці — «Старий основний шлюз» (усі його колишні ключі 1–4 разом в одному рядку, він закритий) і «Службові та старі записи». Статус «Працює» означає, що остання подія була успішною; «Вичерпано» — останнє було про ліміт/кредити; «Помилки» — свіжі збої після останнього успіху. Залишок лімітів провайдери через API не показують, тому тут видно витрату запитів і токенів.</div>
     </div>
 
     <h2 id="export">Експорт для аудиту</h2>
