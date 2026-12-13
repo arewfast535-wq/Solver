@@ -242,8 +242,23 @@ object AiClient {
         try {
             return postPrimaryWithRotation(keys, bodyJson)
         } catch (primaryError: AiException) {
-            // Fallback provider (free tier): only when the primary gateway
+            // Fallback providers (free tiers): only when the primary gateway
             // failed all attempts (e.g. every key's included credits ran out).
+            // Packet.ai is text-only and temporary (free until Dec 16), so it
+            // is tried first for text calls and skipped after its expiry.
+            if (!withImage) {
+                val packetKey = BuildConfig.PACKET_API_KEY.trim()
+                if (packetKey.isNotBlank() && packetStillFree()) {
+                    try {
+                        return postFallback(
+                            packetKey, bodyJson,
+                            "https://api.packet.ai/v1/chat/completions",
+                            "deepseek-ai-deepseek-v4-1-flash-1017"
+                        )
+                    } catch (_: Exception) {
+                    }
+                }
+            }
             val fbKey = BuildConfig.VAAYA_API_KEY.trim()
             if (fbKey.isBlank()) throw primaryError
             try {
@@ -254,13 +269,31 @@ object AiClient {
         }
     }
 
+    /** Packet.ai free period ends Dec 16, 2026 (UTC); after that it is skipped. */
+    private fun packetStillFree(): Boolean = try {
+        System.currentTimeMillis() < java.time.Instant.parse("2026-12-17T00:00:00Z").toEpochMilli()
+    } catch (_: Exception) {
+        true
+    }
+
     private fun postVaaya(key: String, bodyJson: String, withImage: Boolean): String {
-        val obj = JSONObject(bodyJson)
         // Vision-capable free model for screenshots; fast text model otherwise.
-        obj.put(
-            "model",
-            if (withImage) "google/gemma-4-26b-a4b-it:free" else "deepseek/deepseek-v4-flash:free"
-        )
+        val model = if (withImage) {
+            "google/gemma-4-26b-a4b-it:free"
+        } else {
+            "deepseek/deepseek-v4-flash:free"
+        }
+        return postFallback(key, bodyJson, "https://vaaya.ai/api/llm/v1/chat/completions", model)
+    }
+
+    private fun postFallback(
+        key: String,
+        bodyJson: String,
+        endpoint: String,
+        model: String
+    ): String {
+        val obj = JSONObject(bodyJson)
+        obj.put("model", model)
         obj.remove("reasoning_effort")
         obj.put("thinking", JSONObject().put("type", "disabled"))
         obj.put("stream", false)
@@ -268,7 +301,7 @@ object AiClient {
         var lastError: String? = null
         for (attempt in 0 until 2) {
             val request = Request.Builder()
-                .url("https://vaaya.ai/api/llm/v1/chat/completions")
+                .url(endpoint)
                 .header("Authorization", "Bearer $key")
                 .header("User-Agent", USER_AGENT)
                 .header("Content-Type", "application/json")

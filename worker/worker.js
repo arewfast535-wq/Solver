@@ -87,10 +87,59 @@ async function callVaaya(env, messages, maxTokens) {
   throw new Error(lastError);
 }
 
+// Packet.ai free period ends Dec 16, 2026 (UTC); after that it is skipped.
+const PACKET_UNTIL_MS = Date.parse('2026-12-17T00:00:00Z');
+
+async function callPacket(env, messages, maxTokens) {
+  const key = (env.PACKET_API_KEY || '').trim();
+  if (!key) throw new Error('No packet key configured');
+  const body = JSON.stringify({
+    model: 'deepseek-ai-deepseek-v4-1-flash-1017',
+    messages,
+    stream: false,
+    thinking: { type: 'disabled' },
+    temperature: 0.2,
+    max_tokens: maxTokens || 500
+  });
+  let lastError = 'Packet fallback failed';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await fetch('https://api.packet.ai/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+        body
+      });
+      const text = await resp.text();
+      if (resp.ok) {
+        const data = JSON.parse(text);
+        const content = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '';
+        const parsed = extractJson(content);
+        if (!parsed) throw new Error('Empty packet answer');
+        lastKeyIndex = -1;
+        return parsed;
+      }
+      lastError = 'Packet error ' + resp.status;
+      if (resp.status === 429 && attempt === 0) {
+        await new Promise(r => setTimeout(r, 3000));
+        continue;
+      }
+      break;
+    } catch (e) {
+      lastError = 'Packet network error';
+    }
+  }
+  throw new Error(lastError);
+}
+
 async function callModel(env, messages, maxTokens) {
   try {
     return await callPrimary(env, messages, maxTokens);
   } catch (e) {
+    if ((env.PACKET_API_KEY || '').trim() && Date.now() < PACKET_UNTIL_MS) {
+      try {
+        return await callPacket(env, messages, maxTokens);
+      } catch (_) { /* fall through to vaaya */ }
+    }
     if ((env.VAAYA_API_KEY || '').trim()) return callVaaya(env, messages, maxTokens);
     throw e;
   }

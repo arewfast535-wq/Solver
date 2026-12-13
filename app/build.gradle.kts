@@ -89,6 +89,10 @@ android {
             "String", "VAAYA_API_KEY",
             (env["VAAYA_API_KEY"] ?: "").asBuildConfigString()
         )
+        buildConfigField(
+            "String", "PACKET_API_KEY",
+            (env["PACKET_API_KEY"] ?: "").asBuildConfigString()
+        )
     }
 
     buildTypes {
