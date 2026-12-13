@@ -679,7 +679,7 @@ object AiClient {
             // Some fallback models answer with plain text (e.g. just a
             // number) instead of JSON — accept it as the answer text.
             val plain = raw.trim().trim('`', '"', '\'')
-            if (plain.isBlank() || plain.length > 300) {
+            if (plain.isBlank() || plain.length > 300 || plain.equals("null", true)) {
                 throw AiException("Не вдалося розібрати відповідь.")
             }
             return VideoResult(
@@ -690,9 +690,35 @@ object AiClient {
             )
         }
         val o = JSONObject(jsonText)
+        val answerText = o.optString("text", "").trim()
+        if (answerText.isBlank() || answerText.equals("null", true)) {
+            // Packet sometimes returns a null text field; retry once via vaaya.
+            val fbKey = BuildConfig.VAAYA_API_KEY.trim()
+            if (fbKey.isNotBlank()) {
+                try {
+                    val raw2 = postVaaya(fbKey, body.toString(), false)
+                    val j2 = extractJsonObject(raw2)
+                    if (j2 != null) {
+                        val o2 = JSONObject(j2)
+                        val t2 = o2.optString("text", "").trim()
+                        if (t2.isNotBlank() && !t2.equals("null", true)) {
+                            return VideoResult(
+                                letter = o2.optString("letter", "").trim().take(3),
+                                text = t2,
+                                confidence = o2.optDouble("confidence", 0.5),
+                                question = question,
+                                explanation = o2.optString("explanation", "").trim()
+                            )
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            throw AiException("Порожня відповідь моделі. Спробуйте ще раз.")
+        }
         return VideoResult(
             letter = o.optString("letter", "").trim().take(3),
-            text = o.optString("text", "").trim(),
+            text = answerText,
             confidence = o.optDouble("confidence", 0.0),
             question = question,
             explanation = o.optString("explanation", "").trim()
@@ -710,7 +736,7 @@ object AiClient {
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 val text = item.optString("text", "").trim()
-                if (text.isBlank()) continue
+                if (text.isBlank() || text.equals("null", true)) continue
                 val box = if (item.has("x") && item.has("y")) {
                     BoxNorm(
                         x = item.optInt("x", 0),
