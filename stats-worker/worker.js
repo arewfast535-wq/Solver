@@ -703,10 +703,10 @@ function renderDashboard(s, token) {
   const t = s.totals;
   const f = s.funnel;
   const ac = s.accessControl || { control: {}, bans: [] };
-  const maxAns = Math.max(1, ...s.series.map(x => x.answers));
+  const maxOpens = Math.max(1, ...s.series.map(x => x.opens));
   const bars = s.series.map(x => {
-    const h = Math.max(2, Math.round(x.answers * 100 / maxAns));
-    return `<div class="col" title="${esc(x.day)}: відповідей ${x.answers}, запусків ${x.opens}, помилок ${x.errors}, токенів ${x.tokens}"><div class="bar" style="height:${h}%"></div><span>${esc(x.day.slice(5))}</span></div>`;
+    const h = Math.max(2, Math.round(x.opens * 100 / maxOpens));
+    return `<div class="col" title="${esc(x.day)}: запусків ${x.opens}, відповідей ${x.answers}, помилок ${x.errors}, токенів ${x.tokens}"><div class="bar" style="height:${h}%"></div><span>${esc(x.day.slice(5))}</span></div>`;
   }).join('');
   const funnelBar = (label, n, pctv) => `
     <div class="frow"><span class="flabel">${label}</span>
@@ -719,79 +719,35 @@ function renderDashboard(s, token) {
 
   const statusBadge = st => {
     const map = {
-      healthy: ['Працює', '#067647', '#E6F4EA'],
-      exhausted: ['Вичерпано', '#B42318', '#FEF3F2'],
-      failing: ['Помилки', '#93370D', '#FFFAEB'],
-      unknown: ['Немає даних', '#5B6B82', '#EEF2F7'],
-      closed: ['Закритий', '#5B6B82', '#EEF2F7'],
-      service: ['Службове', '#5B6B82', '#EEF2F7']
+      healthy: ['Працює', '#4ADE80', 'rgba(74,222,128,.13)'],
+      exhausted: ['Вичерпано', '#F87171', 'rgba(248,113,113,.13)'],
+      failing: ['Помилки', '#FBBF24', 'rgba(251,191,36,.13)'],
+      unknown: ['Немає даних', '#94A3B8', 'rgba(148,163,184,.13)'],
+      closed: ['Закритий', '#94A3B8', 'rgba(148,163,184,.13)'],
+      service: ['Службове', '#94A3B8', 'rgba(148,163,184,.13)']
     };
     const [label, color, bg] = map[st] || map.unknown;
-    return `<span class="badge" style="color:${color};background:${bg};border-color:${color}33">${label}</span>`;
+    return `<span class="badge" style="color:${color};background:${bg};border-color:${color}44">${label}</span>`;
   };
 
   const providerInfo = {
-    'OpenRouter Muse (free)': 'Текст і картинки. Безкоштовна акція до 16 грудня — зараз основний провайдер.',
-    'Kado (free)': 'Текст і картинки. Запасний провайдер із денним лімітом на кожен ключ (ключів кілька, ходять по черзі).',
+    'OpenRouter Muse (free)': 'Текст і картинки. Безкоштовна акція до 16 грудня — зараз основний сервіс.',
+    'Kado (free)': 'Текст і картинки. Запасний сервіс, денний ліміт на кожний ключ, ключі ходять по черзі.',
     'Packet (free)': 'Тільки текст, картинки не розуміє. Безкоштовний до 16 грудня.',
-    'Vaaya (free)': 'Запасний: Gemma відповідає на картинки, DeepSeek — на текстові питання.',
-    'Vaaya GPT-OSS (free)': 'Запасний текстовий провайдер, спрацьовує лише при відмові Vaaya DeepSeek.',
-    'Старий основний шлюз': 'Колишній основний сервіс (zro). Сюди раніше йшли всі відповіді ключами 1–4 по черзі — це один сервіс, усі його ключі обʼєднано в цей рядок. Зараз закритий, нових відповідей не буде; рядок лишився тільки для історії.',
-    'Службові та старі записи': 'Не окремий сервіс. Сюди потрапляють сценарні відповіді відеорежиму та записи до оновлення статистики, коли провайдер ще не записувався окремо.'
+    'Vaaya (free)': 'Запасний: Gemma — картинки, DeepSeek — текст.',
+    'Vaaya GPT-OSS (free)': 'Запасний текстовий, спрацьовує лише при відмові Vaaya.',
+    'Старий основний шлюз': 'Колишній сервіс (zro), усі його ключі 1–4 обʼєднано в цей рядок. Закритий, лишився для історії.',
+    'Службові та старі записи': 'Не сервіс: сценарні відповіді відео та записи до розділення провайдерів в статистиці.'
   };
   const providerDesc = label => providerInfo[label] || 'Інші або службові записи.';
 
   const keyRows = (s.keys || []).map(k => `<tr>
     <td><b>${esc(k.label)}</b> ${statusBadge(k.status)}<br><span class="muted">${esc(providerDesc(k.label))}</span></td>
-    <td>${k.success}</td><td>${k.errors}</td>
-    <td>${k.avgDurationMs ? fmtDur(k.avgDurationMs) : '—'}</td>
-    <td>${k.avgConfidence ? Math.round(k.avgConfidence * 100) + '%' : '—'}</td>
-    <td>${k.searchPct ? k.searchPct + '%' : '—'}</td>
-    <td>${k.tokens.toLocaleString('uk-UA')}<br><span class="muted">${k.promptTokens.toLocaleString('uk-UA')} / ${k.completionTokens.toLocaleString('uk-UA')}</span></td>
+    <td class="num">${k.success}</td><td class="num">${k.errors}</td>
+    <td class="num">${k.searchPct ? k.searchPct + '%' : '—'}</td>
+    <td class="num">${k.tokens.toLocaleString('uk-UA')}<br><span class="muted">${k.promptTokens.toLocaleString('uk-UA')} / ${k.completionTokens.toLocaleString('uk-UA')}</span></td>
     <td>${fmtTime(k.lastSuccessTs)}</td>
     <td class="muted">${esc(k.lastError || '—')}</td>
-  </tr>`).join('');
-
-  const maxBucket = Math.max(1, ...s.durationBuckets.map(b => b.n));
-  const bucketRows = s.durationBuckets.map(b => `
-    <div class="frow"><span class="flabel">${esc(b.label)}</span>
-    <div class="ftrack"><div class="ffill teal" style="width:${Math.round(b.n * 100 / maxBucket)}%"></div></div>
-    <span class="fnum">${b.n}</span></div>`).join('');
-
-  const normTxt = v => String(v || '').trim().toLowerCase();
-  const optionsLine = q => {
-    if (!q.options || !q.options.length) return '';
-    const parts = q.options.map((o, i) => {
-      const mark = normTxt(o) === normTxt(q.answerText) ? ' ✓' : '';
-      return `${('ABCD'[i] || String(i + 1)) + ')'} ${esc(o)}${mark}`;
-    });
-    return `<br><span class="muted">Варіанти: ${parts.join(' · ')}</span>`;
-  };
-  const letterBadge = q => q.answerLetter ? ` <span class="badge" style="color:#3538CD;background:#EEF0FF;border-color:#3538CD33">${esc(q.answerLetter)}</span>` : '';
-
-  const slowRows = (s.slowAnswers || []).map(q => `<tr>
-    <td>${esc(fmtTime(q.ts))}</td>
-    <td class="q">${esc(q.question || '(без тексту)')}${optionsLine(q)}<br><span class="muted">→ ${esc(q.answerText)}</span>${letterBadge(q)}</td>
-    <td>${esc(q.mode)}</td><td>${esc(q.key)}</td>
-    <td><b>${fmtDur(q.durationMs)}</b></td><td>${q.confidence ? Math.round(q.confidence * 100) + '%' : '—'}</td>
-    <td>${q.tokens || '—'}</td><td class="muted">${esc(q.device)}</td>
-  </tr>`).join('');
-
-  const questionRows = (s.recentQuestions || []).map(q => `<tr>
-    <td>${esc(fmtTime(q.ts))}</td>
-    <td class="q">${esc(q.question || '(без тексту)')}${optionsLine(q)}${q.explanation ? `<br><span class="muted">Пояснення: ${esc(q.explanation)}</span>` : ''}<br><span class="muted">→ ${esc(q.answerText)}</span>${letterBadge(q)}</td>
-    <td>${esc(q.mode)}</td><td>${esc(q.key)}</td>
-    <td>${fmtDur(q.durationMs)}</td><td>${q.confidence ? Math.round(q.confidence * 100) + '%' : '—'}</td>
-    <td>${q.tokens || '—'}</td><td>${q.optionsCount || '—'}</td>
-    <td class="muted">${esc(q.device)}</td>
-  </tr>`).join('');
-
-  const lowConfRows = (s.lowConfidence || []).map(q => `<tr>
-    <td>${esc(fmtTime(q.ts))}</td>
-    <td class="q">${esc(q.question || '(без тексту)')}${optionsLine(q)}<br><span class="muted">→ ${esc(q.answerText)}</span>${letterBadge(q)}</td>
-    <td>${esc(q.mode)}</td><td>${esc(q.key)}</td>
-    <td>${q.confidence ? Math.round(q.confidence * 100) + '%' : '—'}</td>
-    <td class="muted">${esc(q.device)}</td>
   </tr>`).join('');
 
   const settingLabels = {
@@ -814,9 +770,9 @@ function renderDashboard(s, token) {
 
   const banRows = (ac.bans || []).map(b => `<tr>
     <td title="${esc(b.installId)}">${esc((b.installId || '').slice(0, 8))}</td>
-    <td>${b.banned ? '<span class="badge" style="color:#B42318;background:#FEF3F2;border-color:#B4231833">Забанено</span>' : '<span class="muted">Ліміт</span>'}</td>
+    <td>${b.banned ? '<span class="badge" style="color:#F87171;background:rgba(248,113,113,.13);border-color:#F8717144">Забанено</span>' : '<span class="muted">Ліміт</span>'}</td>
     <td>${esc(b.reason || '—')}</td>
-    <td>${b.dailyLimit ? b.dailyLimit + '/день' : '—'}</td>
+    <td class="num">${b.dailyLimit ? b.dailyLimit + '/день' : '—'}</td>
     <td>${esc(fmtTime(b.updatedAt))}</td>
     <td><button class="mini" onclick="postAction({action:'unban',installId:'${esc(b.installId)}'})">Зняти бан</button>
     <button class="mini" onclick="postAction({action:'clear',installId:'${esc(b.installId)}'})">Прибрати</button></td>
@@ -835,242 +791,190 @@ function renderDashboard(s, token) {
 
   const userRows = s.perUser.map(u => `<tr>
     <td>${esc(u.idShort)}<br><span class="muted">${esc(u.country)}</span><br><button class="mini" onclick="fillBan('${esc(u.idFull || '')}')">Бан / ліміт</button></td>
-    <td>${esc(u.device)}<br><span class="muted">${esc(u.manufacturer === 'Apple' ? 'iOS' : 'Android')} ${esc(u.android)} · v${esc(u.appVersion)}</span></td>
+    <td><b>${esc(u.device)}</b><br><span class="muted">${esc(u.manufacturer === 'Apple' ? 'iOS' : 'Android')} ${esc(u.android)} · Solver v${esc(u.appVersion)}</span></td>
     <td>${esc(u.firstSeen)}</td><td>${esc(u.lastSeen)}</td>
-    <td>${u.activeDays} дн.</td><td>${u.launches}</td><td><b>${u.answers}</b></td><td>${u.errors}</td>
-    <td>${u.tokens ? u.tokens.toLocaleString('uk-UA') : '—'}</td>
-    <td>${u.avgConfidence || '—'}</td>
-    <td>${esc(u.lastMode)}</td><td>${u.avgDurationMs ? fmtDur(u.avgDurationMs) : '—'}</td>
+    <td class="num">${u.activeDays}</td><td class="num">${u.launches}</td><td class="num"><b>${u.answers}</b></td><td class="num">${u.errors}</td>
+    <td class="num">${u.tokens ? u.tokens.toLocaleString('uk-UA') : '—'}</td>
     <td class="muted">${esc(userSettingsShort(u) || '—')}</td>
-    <td class="q muted">${esc((u.lastQuestion || '').slice(0, 60))}</td>
   </tr>`).join('');
 
   return `<!doctype html>
 <html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Solver — панель власника</title>
+<title>Solver — телеметрія власника</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#EDF0F5;color:#172033}
-.layout{display:flex;min-height:100vh}
-.side{width:252px;flex:0 0 252px;background:#0E1526;color:#DCE4F2;position:sticky;top:0;height:100vh;padding:22px 18px;display:flex;flex-direction:column;gap:20px}
-.brand{display:flex;align-items:center;gap:12px}
-.mark{width:42px;height:42px;border-radius:12px;background:#4F46E5;color:#fff;display:flex;align-items:center;justify-content:center;font-size:21px;flex:0 0 42px}
-.brand-name{font-size:19px;font-weight:800;color:#fff;line-height:1.1}
-.brand-sub{font-size:12px;color:#8FA0BE}
-.side nav{display:flex;flex-direction:column;gap:2px}
-.side nav a{color:#AEB9D0;text-decoration:none;padding:9px 12px;border-radius:10px;font-size:13.5px;font-weight:600}
-.side nav a:hover{background:#1B2742;color:#fff}
-.side-foot{margin-top:auto;font-size:11.5px;color:#71809E;line-height:1.6;border-top:1px solid #22304D;padding-top:14px}
-.main{flex:1;min-width:0;padding:28px 30px 64px;max-width:1240px}
-.pagehead h1{font-size:26px;margin:0 0 6px;letter-spacing:-.4px}
-.pagehead p{margin:0;color:#5B6B82;font-size:13.5px}
-h2{font-size:18px;margin:36px 0 12px;letter-spacing:-.2px}
-h3{font-size:14px;margin:0 0 8px;color:#33415C}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:12px;margin-top:18px}
-.card{background:#fff;border:1px solid #DFE5EF;border-radius:16px;padding:16px;box-shadow:0 1px 2px rgba(16,24,40,.05)}
-.card .n{font-size:26px;font-weight:800;letter-spacing:-.5px}
-.card .l{color:#5B6B82;font-size:12.5px;margin-top:3px}
-.card .s{color:#8A97AB;font-size:11.5px;margin-top:2px}
-.panel{background:#fff;border:1px solid #DFE5EF;border-radius:16px;padding:18px;box-shadow:0 1px 2px rgba(16,24,40,.05)}
-.chart{display:flex;align-items:flex-end;gap:4px;height:160px}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#05070D;color:#E6EDF7;font-variant-numeric:tabular-nums;
+background-image:linear-gradient(rgba(56,189,248,.05) 1px,transparent 1px),linear-gradient(90deg,rgba(56,189,248,.05) 1px,transparent 1px);
+background-size:44px 44px}
+.topbar{position:sticky;top:0;z-index:5;background:rgba(5,7,13,.92);backdrop-filter:blur(8px);border-bottom:1px solid #16233C}
+.topin{max-width:1240px;margin:0 auto;padding:16px 24px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.mark{width:44px;height:44px;border:1px solid #22D3EE;border-radius:12px;color:#22D3EE;display:flex;align-items:center;justify-content:center;font-size:22px;box-shadow:0 0 18px rgba(34,211,238,.28) inset}
+.brand-name{font-size:19px;font-weight:900;letter-spacing:.14em;color:#fff;text-transform:uppercase}
+.brand-sub{font-size:11px;color:#7C8DB0;letter-spacing:.18em;text-transform:uppercase}
+.topright{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
+.chip{border:1px solid #22345A;background:#0B1220;border-radius:999px;padding:7px 12px;font-size:12px;color:#AFC3E4}
+.chip b{color:#fff}
+.shell{max-width:1240px;margin:0 auto;padding:18px 24px 64px}
+.nav{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 22px}
+.nav a{color:#9FB2D4;text-decoration:none;border:1px solid #1C2A47;background:#0A101F;border-radius:10px;padding:8px 13px;font-size:12.5px;font-weight:700;letter-spacing:.04em}
+.nav a:hover{color:#67E8F9;border-color:#22D3EE}
+h1{font-size:25px;margin:6px 0 4px;letter-spacing:-.3px}
+.lede{color:#7C8DB0;font-size:13.5px;margin:0 0 18px}
+h2{font-size:13px;margin:34px 0 12px;letter-spacing:.18em;text-transform:uppercase;color:#67E8F9}
+h3{font-size:14px;margin:0 0 8px;color:#C7D5EE}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:10px}
+.card{background:linear-gradient(180deg,#0C1426,#080E1B);border:1px solid #1C2A47;border-top:3px solid #22D3EE;border-radius:14px;padding:15px}
+.card.lime{border-top-color:#A3E635}.card.violet{border-top-color:#A78BFA}.card.amber{border-top-color:#FBBF24}.card.rose{border-top-color:#FB7185}
+.card .n{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:27px;font-weight:800;color:#fff;letter-spacing:-.5px}
+.card .l{color:#8FA3C4;font-size:11px;margin-top:4px;text-transform:uppercase;letter-spacing:.12em}
+.card .s{color:#5F7396;font-size:11.5px;margin-top:2px}
+.panel{background:#090F1D;border:1px solid #1C2A47;border-radius:16px;padding:18px}
+.chart{display:flex;align-items:flex-end;gap:4px;height:150px}
 .col{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%}
-.col span{font-size:9px;color:#8A97AB;margin-top:5px}
-.bar{width:72%;background:linear-gradient(180deg,#818CF8,#4F46E5);border-radius:5px 5px 0 0;min-height:2px}
-.frow{display:flex;align-items:center;gap:10px;margin:9px 0}
-.flabel{width:190px;font-size:13px;flex-shrink:0}
-.ftrack{flex:1;height:14px;background:#E8EDF5;border-radius:7px;overflow:hidden}
-.ffill{height:100%;background:#4F46E5}
-.ffill.teal{background:#0EA5A4}
-.fnum{width:120px;font-size:13px;text-align:right;flex-shrink:0}
+.col span{font-size:9px;color:#5F7396;margin-top:5px;font-family:ui-monospace,Consolas,monospace}
+.bar{width:72%;background:linear-gradient(180deg,#67E8F9,#0891B2);border-radius:5px 5px 0 0;min-height:2px}
+.frow{display:flex;align-items:center;gap:10px;margin:10px 0}
+.flabel{width:210px;font-size:13px;flex-shrink:0;color:#C7D5EE}
+.ftrack{flex:1;height:13px;background:#101A30;border:1px solid #1C2A47;border-radius:7px;overflow:hidden}
+.ffill{height:100%;background:linear-gradient(90deg,#22D3EE,#A3E635)}
+.fnum{width:120px;font-size:13px;text-align:right;flex-shrink:0;font-family:ui-monospace,Consolas,monospace;color:#8FA3C4}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
-.lrow{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid #EEF2F7;font-size:13px}
-.muted{color:#72829B;font-size:12px}
+.grid3{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px}
+.lrow{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid #12203C;font-size:13px}
+.lrow b{font-family:ui-monospace,Consolas,monospace;color:#67E8F9}
+.muted{color:#7286A8;font-size:12px}
 .badge{display:inline-block;border:1px solid;border-radius:999px;padding:2px 9px;font-size:11px;font-weight:700;vertical-align:middle;white-space:nowrap}
 table{border-collapse:collapse;width:100%;font-size:12.5px}
-th,td{padding:9px 8px;border-bottom:1px solid #EEF2F7;text-align:left;vertical-align:top}
-th{background:#F8FAFC;color:#5B6B82;font-weight:700;white-space:nowrap}
-td.q{max-width:360px;word-break:break-word}
+th,td{padding:9px 8px;border-bottom:1px solid #12203C;text-align:left;vertical-align:top}
+th{background:#0B1226;color:#7C8DB0;font-weight:700;white-space:nowrap;font-size:11px;text-transform:uppercase;letter-spacing:.08em}
+td.num{font-family:ui-monospace,Consolas,monospace}
 .scroll{overflow-x:auto}
-.tabs{display:flex;gap:8px;flex-wrap:wrap}
-.tabs a{color:#3538CD;text-decoration:none;background:#fff;border:1px solid #C7D2FE;border-radius:999px;padding:8px 14px;font-size:13px;font-weight:700}
-.tabs a:hover{background:#EEF0FF}
-.note{background:#FFFBEB;border:1px solid #FDE68A;color:#7C5B12;border-radius:14px;padding:12px 16px;font-size:13px;line-height:1.55;margin-top:12px}
-input,textarea{background:#fff;border:1px solid #CBD5E1;border-radius:10px;color:#172033;padding:9px 11px;font-size:13px;font-family:inherit}
-input:focus,textarea:focus{outline:2px solid #A5B4FC;border-color:#4F46E5}
-.btn{background:#4F46E5;color:#fff;border:none;border-radius:999px;padding:9px 16px;font-size:13px;font-weight:700;cursor:pointer}
-.btn:hover{background:#4338CA}
-.btn.ghost{background:#fff;color:#172033;border:1px solid #CBD5E1}
-.btn.danger{background:#DC2626}
-.btn.danger:hover{background:#B91C1C}
-.mini{background:#FEF3F2;color:#B42318;border:1px solid #FECDC2;border-radius:999px;padding:3px 10px;font-size:11px;font-weight:700;cursor:pointer;margin-top:4px}
+.note{background:rgba(251,191,36,.07);border:1px solid rgba(251,191,36,.35);color:#FDE68A;border-radius:14px;padding:12px 16px;font-size:13px;line-height:1.55;margin-top:12px}
+input,textarea{background:#0B1220;border:1px solid #26334D;border-radius:10px;color:#E6EDF7;padding:9px 11px;font-size:13px;font-family:inherit}
+input:focus,textarea:focus{outline:2px solid rgba(34,211,238,.55);border-color:#22D3EE}
+.btn{background:#22D3EE;color:#04202B;border:none;border-radius:10px;padding:9px 16px;font-size:13px;font-weight:800;cursor:pointer}
+.btn:hover{background:#67E8F9}
+.btn.ghost{background:transparent;color:#C7D5EE;border:1px solid #2A3B5F}
+.btn.danger{background:#DC2626;color:#fff}
+.btn.danger:hover{background:#EF4444}
+.mini{background:rgba(248,113,113,.12);color:#FCA5A5;border:1px solid rgba(248,113,113,.4);border-radius:999px;padding:3px 10px;font-size:11px;font-weight:700;cursor:pointer;margin-top:4px}
 .acform{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0}
-.acform label{font-size:12px;color:#5B6B82;font-weight:600}
-@media(max-width:900px){
-  .layout{flex-direction:column}
-  .side{position:static;width:100%;height:auto;flex:none}
-  .side nav{flex-direction:row;flex-wrap:wrap}
-  .side-foot{margin-top:0}
-  .main{padding:20px 14px 48px}
-  .flabel{width:120px}
-}
+.acform label{font-size:12px;color:#8FA3C4;font-weight:600}
+@media(max-width:760px){.flabel{width:125px}.shell,.topin{padding-left:14px;padding-right:14px}}
 </style></head><body>
-<div class="layout">
-  <aside class="side">
-    <div class="brand">
-      <div class="mark">✦</div>
-      <div><div class="brand-name">Solver</div><div class="brand-sub">панель власника</div></div>
+<header class="topbar"><div class="topin">
+  <div class="mark">✦</div>
+  <div><div class="brand-name">Solver</div><div class="brand-sub">телеметрія власника</div></div>
+  <div class="topright">
+    <span class="chip">Android <b>${s.platform.android}</b></span>
+    <span class="chip">iOS <b>${s.platform.ios}</b></span>
+    <span class="chip">Оновлено <b>${esc(s.generatedAt.replace('T', ' ').slice(0, 16))} UTC</b></span>
+  </div>
+</div></header>
+
+<div class="shell">
+  <h1>Хто користується Solver</h1>
+  <p class="lede">Встановлення, пристрої, активність і версії. Дані про зміст питань тут не показуються.</p>
+
+  <nav class="nav">
+    <a href="#overview">Огляд</a>
+    <a href="#providers">Сервіси відповідей</a>
+    <a href="#settings">Налаштування</a>
+    <a href="#access">Керування доступом</a>
+    <a href="#users">Користувачі</a>
+    <a href="#devices">Пристрої та версії</a>
+  </nav>
+
+  <div class="cards" id="overview">
+    <div class="card"><div class="n">${t.installs}</div><div class="l">Встановлень усього</div><div class="s">нових сьогодні: ${t.newToday}</div></div>
+    <div class="card lime"><div class="n">${t.activeToday}</div><div class="l">Активних сьогодні</div><div class="s">7 днів: ${t.active7d} · 30 днів: ${t.active30d}</div></div>
+    <div class="card violet"><div class="n">${t.launches}</div><div class="l">Запусків застосунку</div><div class="s">Android ${s.platform.android} · iOS ${s.platform.ios}</div></div>
+    <div class="card"><div class="n">${t.answers}</div><div class="l">Відповідей видано</div><div class="s">${t.avgAnswersPerUser} на користувача</div></div>
+    <div class="card rose"><div class="n">${t.errors}</div><div class="l">Помилок</div><div class="s">частка від запитів: ${t.errorRatePct}%</div></div>
+    <div class="card amber"><div class="n">${t.tokensTotal.toLocaleString('uk-UA')}</div><div class="l">Токенів витрачено</div><div class="s">усі сервіси разом · пошук спрацював ${t.searchUsedPct}% разів</div></div>
+  </div>
+
+  <h2>Активність за 14 днів</h2>
+  <div class="panel"><div class="chart">${bars}</div>
+  <div class="muted" style="margin-top:8px">Стовпчик = запуски за день. Наведи курсор: запуски, відповіді, помилки, токени.</div></div>
+
+  <h2>Від встановлення до першої відповіді</h2>
+  <div class="panel">
+    ${funnelBar('Встановили', f.installs, 100)}
+    ${funnelBar('Дозволили поверх вікон (Android)', f.overlay, f.overlayPct)}
+    ${funnelBar('Запустили помічника', f.started, f.startedPct)}
+    ${funnelBar('Отримали відповідь', f.answered, f.answeredPct)}
+    <div class="muted" style="margin-top:8px">Повернення: на 2-й день лишаються ${s.retention.d1Pct}% (з ${s.retention.d1Base} установок віком від доби), на 7-й день — ${s.retention.d7Pct}% (з ${s.retention.d7Base}).</div>
+  </div>
+
+  <h2 id="providers">Сервіси відповідей</h2>
+  <div class="panel scroll"><table>
+  <thead><tr><th>Сервіс</th><th>Відповідей</th><th>Помилок</th><th>Пошук %</th><th>Токени (усього / запит / відповідь моделі)</th><th>Остання успішна</th><th>Остання помилка</th></tr></thead>
+  <tbody>${keyRows || '<tr><td colspan="7" class="muted">Поки немає даних</td></tr>'}</tbody>
+  </table>
+  <div class="note"><b>Як це читати:</b> кожен рядок — один сервіс, який відповідає користувачам, а не людина і не її ключ. Порядок — як у ланцюжку: OpenRouter Muse → Kado → Packet → Vaaya → GPT-OSS, в кінці «Старий основний шлюз» (усі його колишні ключі 1–4 в одному рядку, зараз закритий) і «Службові та старі записи». «Працює» — остання подія успішна; «Вичерпано» — останнє про ліміт; «Помилки» — свіжі збої після останнього успіху.</div>
+  </div>
+
+  <h2 id="settings">Налаштування користувачів</h2>
+  <div class="muted" style="margin-bottom:10px">Поточні значення в останніх установках. Знімок приходить при кожному запуску, зміни — одразу.</div>
+  <div class="grid2">${settingDistPanels || '<div class="panel muted">Поки немає даних</div>'}</div>
+  <h2>Останні зміни налаштувань</h2>
+  <div class="panel scroll"><table>
+  <thead><tr><th>Час</th><th>Установка</th><th>Налаштування</th><th>Нове значення</th><th>Пристрій</th></tr></thead>
+  <tbody>${settingChangeRows || '<tr><td colspan="5" class="muted">Змін поки не зафіксовано</td></tr>'}</tbody>
+  </table></div>
+
+  <h2 id="access">Керування доступом</h2>
+  <div class="panel">
+    <div class="muted" style="line-height:1.55;margin-bottom:6px">Поточний стан: мінімальна версія — <b style="color:#67E8F9">${esc(ac.control.minVersionCode || 1)}</b> (versionCode), аварійна зупинка — <b style="color:#67E8F9">${ac.control.killSwitch ? 'УВІМКНЕНО (усі заблоковані)' : 'вимкнено'}</b>, забанено установок: <b style="color:#67E8F9">${(ac.bans || []).filter(b => b.banned).length}</b>. Застосунки 1.2.2 і новіші перевіряють це при кожному вході.</div>
+    <div class="acform">
+      <label>Мін. versionCode</label>
+      <input id="acMinVersion" type="number" min="1" value="${esc(ac.control.minVersionCode || 1)}" style="width:110px">
+      <button class="btn" onclick="postAction({action:'set_min_version', minVersionCode: parseInt(document.getElementById('acMinVersion').value,10)||1})">Зберегти мінімальну версію</button>
+      <button class="btn ${ac.control.killSwitch ? 'ghost' : 'danger'}" onclick="postAction({action:'set_kill_switch', enabled:${ac.control.killSwitch ? 'false' : 'true'}})">${ac.control.killSwitch ? 'Вимкнути аварійну зупинку' : 'УВІМКНУТИ аварійну зупинку для всіх'}</button>
     </div>
-    <nav>
-      <a href="#overview">Огляд</a>
-      <a href="#providers">Провайдери</a>
-      <a href="#audit">Аудит відповідей</a>
-      <a href="#slow">Повільні відповіді</a>
-      <a href="#lowconf">Сумнівні відповіді</a>
-      <a href="#settings">Налаштування</a>
-      <a href="#access">Керування доступом</a>
-      <a href="#users">Користувачі</a>
-      <a href="#devices">Пристрої та помилки</a>
-      <a href="#export">Експорт</a>
-    </nav>
-    <div class="side-foot">Оновлено ${esc(s.generatedAt.replace('T', ' ').slice(0, 16))} UTC<br>Android: ${s.platform.android} · iOS: ${s.platform.ios}<br>Скріншоти не зберігаються</div>
-  </aside>
-
-  <main class="main">
-    <div class="pagehead">
-      <h1>Статистика Solver</h1>
-      <p>Хто користується, якою версією, що питає і як швидко відповідає модель.</p>
+    <div class="acform">
+      <label>Повідомлення користувачам</label>
+      <input id="acMessage" type="text" placeholder="Необовʼязкове повідомлення при блокуванні/оновленні" value="${esc(ac.control.message || '')}" style="flex:1;min-width:260px">
+      <button class="btn ghost" onclick="postAction({action:'set_message', message: document.getElementById('acMessage').value})">Зберегти повідомлення</button>
     </div>
-
-    <div class="cards" id="overview">
-      <div class="card"><div class="n">${t.installs}</div><div class="l">встановлень усього</div><div class="s">нових сьогодні: ${t.newToday}</div></div>
-      <div class="card"><div class="n">${t.activeToday}</div><div class="l">активних сьогодні</div><div class="s">7 днів: ${t.active7d} · 30 днів: ${t.active30d}</div></div>
-      <div class="card"><div class="n">${t.launches}</div><div class="l">запусків застосунку</div><div class="s">Android ${s.platform.android} · iOS ${s.platform.ios}</div></div>
-      <div class="card"><div class="n">${t.answers}</div><div class="l">відповідей отримано</div><div class="s">${t.avgAnswersPerUser} на користувача</div></div>
-      <div class="card"><div class="n">${t.errors} (${t.errorRatePct}%)</div><div class="l">помилок · частка від запитів</div><div class="s">пошук спрацював ${t.searchUsedPct}% разів</div></div>
-      <div class="card"><div class="n">${t.medianDurationMs ? fmtDur(t.medianDurationMs) : '—'}</div><div class="l">медіанний час відповіді</div><div class="s">середній: ${t.avgDurationMs ? fmtDur(t.avgDurationMs) : '—'}</div></div>
-      <div class="card"><div class="n">${t.tokensTotal.toLocaleString('uk-UA')}</div><div class="l">токенів витрачено</div><div class="s">за всіма провайдерами разом</div></div>
+    <div class="acform">
+      <label>Установка (ID або перші 8 символів)</label>
+      <input id="acInstall" type="text" placeholder="наприклад 1a2b3c4d" style="width:300px">
+      <label>Причина</label>
+      <input id="acReason" type="text" placeholder="причина бана (покажеться користувачу)" style="flex:1;min-width:220px">
+      <button class="btn danger" onclick="postAction({action:'ban', installId: document.getElementById('acInstall').value, reason: document.getElementById('acReason').value})">Забанити</button>
+      <button class="btn ghost" onclick="postAction({action:'unban', installId: document.getElementById('acInstall').value})">Зняти бан</button>
     </div>
-
-    <h2>Активність за 14 днів</h2>
-    <div class="panel"><div class="chart">${bars}</div>
-    <div class="muted" style="margin-top:8px">Наведи курсор на стовпчик — побачиш відповіді, запуски, помилки і токени за день.</div></div>
-
-    <div class="grid2">
-      <div><h2>Від встановлення до першої відповіді</h2><div class="panel">
-        ${funnelBar('Встановили', f.installs, 100)}
-        ${funnelBar('Дозволили поверх вікон (Android)', f.overlay, f.overlayPct)}
-        ${funnelBar('Запустили помічника', f.started, f.startedPct)}
-        ${funnelBar('Отримали відповідь', f.answered, f.answeredPct)}
-        <div class="muted" style="margin-top:8px">Повернення: на 2-й день лишаються ${s.retention.d1Pct}% (з ${s.retention.d1Base} установок віком від доби), на 7-й день — ${s.retention.d7Pct}% (з ${s.retention.d7Base}).</div>
-      </div></div>
-      <div><h2>Швидкість відповідей</h2><div class="panel">
-        ${bucketRows}
-        <div class="muted" style="margin-top:8px">Багато відповідей довше 15 секунд — це або важкі питання, або повільний провайдер. Деталі в розділі «Повільні відповіді» нижче.</div>
-      </div></div>
+    <div class="acform">
+      <label>Ліміт відповідей на день для установки</label>
+      <input id="acLimit" type="number" min="0" placeholder="0 = без ліміту" style="width:150px">
+      <button class="btn" onclick="postAction({action:'set_limit', installId: document.getElementById('acInstall').value, dailyLimit: parseInt(document.getElementById('acLimit').value,10)||0})">Зберегти ліміт</button>
+      <button class="btn ghost" onclick="fillFromUsers()">ID береться кнопкою «Бан / ліміт» у таблиці користувачів</button>
     </div>
+  </div>
+  <h3 style="margin-top:18px">Забанені та обмежені установки</h3>
+  <div class="panel scroll"><table>
+  <thead><tr><th>Установка</th><th>Статус</th><th>Причина</th><th>Ліміт</th><th>Оновлено</th><th>Дії</th></tr></thead>
+  <tbody>${banRows || '<tr><td colspan="6" class="muted">Немає забанених чи обмежених установок</td></tr>'}</tbody>
+  </table></div>
 
-    <h2>Режими роботи</h2>
-    <div class="panel">${listHtml(topList(s.byMode), 'Поки немає відповідей')}</div>
+  <h2 id="users">Користувачі</h2>
+  <div class="panel scroll"><table>
+  <thead><tr><th>Установка</th><th>Телефон</th><th>Перший візит</th><th>Останній візит</th><th>Днів активності</th><th>Запусків</th><th>Відповідей</th><th>Помилок</th><th>Токенів</th><th>Налаштування зараз</th></tr></thead>
+  <tbody>${userRows || '<tr><td colspan="10" class="muted">Поки порожньо</td></tr>'}</tbody>
+  </table></div>
 
-    <h2 id="providers">Провайдери</h2>
-    <div class="panel scroll"><table>
-    <thead><tr><th>Провайдер</th><th>Відповідей</th><th>Помилок</th><th>Середній час</th><th>Впевненість</th><th>Пошук</th><th>Токени (усього / промпт / відповідь)</th><th>Остання успішна</th><th>Остання помилка</th></tr></thead>
-    <tbody>${keyRows || '<tr><td colspan="9" class="muted">Поки немає даних по провайдерах</td></tr>'}</tbody>
-    </table>
-    <div class="note"><b>Як це читати:</b> кожен рядок — один сервіс-відповідач, а не користувач і не ключ людини. Рядки йдуть у порядку ланцюжка: OpenRouter Muse → Kado → Packet → Vaaya → GPT-OSS, а в кінці — «Старий основний шлюз» (усі його колишні ключі 1–4 разом в одному рядку, він закритий) і «Службові та старі записи». Статус «Працює» означає, що остання подія була успішною; «Вичерпано» — останнє було про ліміт/кредити; «Помилки» — свіжі збої після останнього успіху. Залишок лімітів провайдери через API не показують, тому тут видно витрату запитів і токенів.</div>
-    </div>
-
-    <h2 id="export">Експорт для аудиту</h2>
-    <div class="panel">
-      <div class="muted" style="line-height:1.55">Файл <b>«Відповіді JSON»</b> містить кожну відповідь: питання, <b>усі варіанти</b>, обрану літеру і текст, пояснення, режим, провайдера, впевненість, час і токени. Завантаж файл і віддай будь-якій моделі чи людині — вона перевірить кожну відповідь і порахує реальну точність. Інші кнопки — сирі події та історія змін налаштувань.</div>
-      <div class="tabs" style="margin-top:12px">
-        <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=json">Відповіді JSON (аудит)</a>
-        <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=json&amp;days=7">Відповіді JSON за 7 днів</a>
-        <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=csv">Відповіді CSV</a>
-        <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=events&amp;format=json">Усі події JSON</a>
-        <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=settings&amp;format=json">Налаштування JSON</a>
-      </div>
-      <div class="muted" style="margin-top:10px">Додай &amp;days=7 до посилання, щоб обмежити період останніми днями.</div>
-    </div>
-
-    <h2 id="audit">Останні питання та відповіді</h2>
-    <div class="panel scroll"><table>
-    <thead><tr><th>Час</th><th>Питання → відповідь</th><th>Режим</th><th>Провайдер</th><th>Час</th><th>Впевненість</th><th>Токени</th><th>Варіантів</th><th>Пристрій</th></tr></thead>
-    <tbody>${questionRows || '<tr><td colspan="9" class="muted">Поки немає питань із текстом (старі відповіді без тексту)</td></tr>'}</tbody>
-    </table></div>
-
-    <h2 id="lowconf">Сумнівні відповіді (впевненість &lt; 60%)</h2>
-    <div class="panel scroll"><table>
-    <thead><tr><th>Час</th><th>Питання → відповідь</th><th>Режим</th><th>Провайдер</th><th>Впевненість</th><th>Пристрій</th></tr></thead>
-    <tbody>${lowConfRows || '<tr><td colspan="6" class="muted">Сумнівних відповідей немає</td></tr>'}</tbody>
-    </table></div>
-
-    <h2 id="slow">Найповільніші відповіді</h2>
-    <div class="panel scroll"><table>
-    <thead><tr><th>Час</th><th>Питання → відповідь</th><th>Режим</th><th>Провайдер</th><th>Час</th><th>Впевненість</th><th>Токени</th><th>Пристрій</th></tr></thead>
-    <tbody>${slowRows || '<tr><td colspan="8" class="muted">Поки немає відповідей із часом</td></tr>'}</tbody>
-    </table></div>
-
-    <h2 id="settings">Налаштування користувачів</h2>
-    <div class="muted" style="margin-bottom:10px">Поточні значення (останнє відоме по кожній установці; знімок налаштувань надходить при кожному запуску, а зміни — одразу після зміни).</div>
-    <div class="grid2">${settingDistPanels || '<div class="panel muted">Поки немає даних — налаштування зʼявляться після оновлення застосунку користувачами</div>'}</div>
-    <h2>Останні зміни налаштувань</h2>
-    <div class="panel scroll"><table>
-    <thead><tr><th>Час</th><th>Установка</th><th>Налаштування</th><th>Нове значення</th><th>Пристрій</th></tr></thead>
-    <tbody>${settingChangeRows || '<tr><td colspan="5" class="muted">Змін поки не зафіксовано</td></tr>'}</tbody>
-    </table></div>
-
-    <h2 id="access">Керування доступом</h2>
-    <div class="panel">
-      <div class="muted" style="line-height:1.55;margin-bottom:6px">Поточний стан: мінімальна версія застосунку — <b>${esc(ac.control.minVersionCode || 1)}</b> (versionCode), аварійна зупинка — <b>${ac.control.killSwitch ? 'УВІМКНЕНО (усі заблоковані)' : 'вимкнено'}</b>, забанено установок: <b>${(ac.bans || []).filter(b => b.banned).length}</b>. Застосунки версії 1.2.2 і новіші перевіряють це при кожному вході; старі версії (1.2.1 і нижче) цю перевірку не мають і слухаються тільки діалогу оновлення.</div>
-      <div class="acform">
-        <label>Мін. versionCode</label>
-        <input id="acMinVersion" type="number" min="1" value="${esc(ac.control.minVersionCode || 1)}" style="width:110px">
-        <button class="btn" onclick="postAction({action:'set_min_version', minVersionCode: parseInt(document.getElementById('acMinVersion').value,10)||1})">Зберегти мінімальну версію</button>
-        <button class="btn ${ac.control.killSwitch ? 'ghost' : 'danger'}" onclick="postAction({action:'set_kill_switch', enabled:${ac.control.killSwitch ? 'false' : 'true'}})">${ac.control.killSwitch ? 'Вимкнути аварійну зупинку' : 'УВІМКНУТИ аварійну зупинку для всіх'}</button>
-      </div>
-      <div class="acform">
-        <label>Повідомлення користувачам</label>
-        <input id="acMessage" type="text" placeholder="Необовʼязкове повідомлення при блокуванні/оновленні" value="${esc(ac.control.message || '')}" style="flex:1;min-width:260px">
-        <button class="btn ghost" onclick="postAction({action:'set_message', message: document.getElementById('acMessage').value})">Зберегти повідомлення</button>
-      </div>
-      <div class="acform">
-        <label>Установка (ID або перші 8 символів)</label>
-        <input id="acInstall" type="text" placeholder="наприклад 1a2b3c4d" style="width:300px">
-        <label>Причина</label>
-        <input id="acReason" type="text" placeholder="причина бана (покажеться користувачу)" style="flex:1;min-width:220px">
-        <button class="btn danger" onclick="postAction({action:'ban', installId: document.getElementById('acInstall').value, reason: document.getElementById('acReason').value})">Забанити</button>
-        <button class="btn ghost" onclick="postAction({action:'unban', installId: document.getElementById('acInstall').value})">Зняти бан</button>
-      </div>
-      <div class="acform">
-        <label>Ліміт відповідей на день для установки</label>
-        <input id="acLimit" type="number" min="0" placeholder="0 = без ліміту" style="width:150px">
-        <button class="btn" onclick="postAction({action:'set_limit', installId: document.getElementById('acInstall').value, dailyLimit: parseInt(document.getElementById('acLimit').value,10)||0})">Зберегти ліміт</button>
-        <button class="btn ghost" onclick="fillFromUsers()">Як дізнатися ID? — кнопка «Бан / ліміт» у таблиці користувачів нижче</button>
-      </div>
-    </div>
-    <h3 style="margin-top:18px">Забанені та обмежені установки</h3>
-    <div class="panel scroll"><table>
-    <thead><tr><th>Установка</th><th>Статус</th><th>Причина</th><th>Ліміт</th><th>Оновлено</th><th>Дії</th></tr></thead>
-    <tbody>${banRows || '<tr><td colspan="6" class="muted">Немає забанених чи обмежених установок</td></tr>'}</tbody>
-    </table></div>
-
-    <h2 id="users">Користувачі</h2>
-    <div class="panel scroll"><table>
-    <thead><tr><th>Установка</th><th>Пристрій</th><th>Перший візит</th><th>Останній</th><th>Днів актив.</th><th>Запусків</th><th>Відповідей</th><th>Помилок</th><th>Токенів</th><th>Впевн.</th><th>Режим</th><th>Середній час</th><th>Налаштування зараз</th><th>Останнє питання</th></tr></thead>
-    <tbody>${userRows || '<tr><td colspan="14" class="muted">Поки порожньо</td></tr>'}</tbody>
-    </table></div>
-
-    <div class="grid2" id="devices">
-      <div><h2>Пристрої</h2><div class="panel">${listHtml(topList(s.byDevice), 'Немає даних')}</div></div>
-      <div><h2>Версії</h2><div class="panel">
-        ${listHtml(topList(s.byAndroid), 'Немає даних')}
-        <div class="muted" style="margin-top:6px">Solver:</div>
-        ${listHtml(topList(s.byVersion), '')}
-      </div></div>
-      <div><h2>Помилки</h2><div class="panel">${listHtml(topList(s.byError), 'Помилок не зафіксовано')}</div></div>
-    </div>
-  </main>
+  <div class="grid3" id="devices">
+    <div><h2>Телефони</h2><div class="panel">${listHtml(topList(s.byDevice), 'Немає даних')}</div></div>
+    <div><h2>Версії</h2><div class="panel">
+      <div class="muted">Android:</div>
+      ${listHtml(topList(s.byAndroid), 'Немає даних')}
+      <div class="muted" style="margin-top:8px">Solver:</div>
+      ${listHtml(topList(s.byVersion), '')}
+    </div></div>
+    <div><h2>Помилки</h2><div class="panel">${listHtml(topList(s.byError), 'Помилок не зафіксовано')}</div></div>
+  </div>
 </div>
 <script>
 const ADMIN_TOKEN = ${JSON.stringify(token)};
