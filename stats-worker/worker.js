@@ -82,6 +82,7 @@ function median(nums) {
 function keyLabel(k) {
   if (k === 90) return 'packet (free)';
   if (k === 91) return 'vaaya (free)';
+  if (k === 92) return 'kado (free)';
   if (typeof k === 'number' && k >= 0 && k <= 15) return 'ключ ' + (k + 1);
   return 'інше';
 }

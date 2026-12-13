@@ -93,6 +93,10 @@ android {
             "String", "PACKET_API_KEY",
             (env["PACKET_API_KEY"] ?: "").asBuildConfigString()
         )
+        buildConfigField(
+            "String", "KADO_API_KEY",
+            (env["KADO_API_KEY"] ?: "").asBuildConfigString()
+        )
     }
 
     buildTypes {

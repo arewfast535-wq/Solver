@@ -17,6 +17,7 @@ const CORS = {
 
 let keyCursor = 0;
 let lastKeyIndex = -1;
+let primaryDownUntil = 0;
 let lastUsage = { prompt: 0, completion: 0, total: 0 };
 
 function captureUsage(data) {
@@ -44,12 +45,43 @@ function keysOf(env) {
   return (env.DEEPSEEK_KEYS || '').split(',').map(s => s.trim()).filter(Boolean);
 }
 
+function balancedObject(cleaned, start) {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < cleaned.length; i++) {
+    const c = cleaned[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') inString = false;
+    } else if (c === '"') {
+      inString = true;
+    } else if (c === '{') {
+      depth++;
+    } else if (c === '}') {
+      depth--;
+      if (depth === 0) return cleaned.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
 function extractJson(raw) {
   const cleaned = String(raw || '').replace(/```json/gi, '').replace(/```/g, '').trim();
-  const start = cleaned.indexOf('{');
-  const end = cleaned.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  try { return JSON.parse(cleaned.slice(start, end + 1)); } catch { return null; }
+  const candidates = [];
+  let from = 0;
+  while (true) {
+    const start = cleaned.indexOf('{', from);
+    if (start < 0) break;
+    const candidate = balancedObject(cleaned, start);
+    if (candidate) {
+      try { candidates.push(JSON.parse(candidate)); } catch { /* keep scanning */ }
+    }
+    from = start + 1;
+  }
+  if (!candidates.length) return null;
+  return candidates.find(o => o && (typeof o.index === 'number' || o.text || o.letter)) || candidates[0];
 }
 
 async function callVaaya(env, messages, maxTokens) {
@@ -99,6 +131,52 @@ async function callVaaya(env, messages, maxTokens) {
 // Packet.ai free period ends Dec 16, 2026 (UTC); after that it is skipped.
 const PACKET_UNTIL_MS = Date.parse('2026-12-17T00:00:00Z');
 
+async function callKado(env, messages, maxTokens, installId) {
+  const key = (env.KADO_API_KEY || '').trim();
+  if (!key) throw new Error('No kado key configured');
+  const hashBuf = await crypto.subtle.digest(
+    'SHA-256', new TextEncoder().encode(String(installId || 'ios-anon'))
+  );
+  const safetyId = Array.from(new Uint8Array(hashBuf)).map(b => b.toString(16).padStart(2, '0')).join('');
+  const body = JSON.stringify({
+    model: 'kado',
+    messages,
+    stream: false,
+    temperature: 0.2,
+    max_tokens: maxTokens || 500,
+    safety_identifier: safetyId
+  });
+  let lastError = 'Kado fallback failed';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await fetch('https://api.kado.so/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+        body
+      });
+      const text = await resp.text();
+      if (resp.ok) {
+        const data = JSON.parse(text);
+        captureUsage(data);
+        const content = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '';
+        const parsed = extractJson(content);
+        if (!parsed) throw new Error('Empty kado answer');
+        lastKeyIndex = 92;
+        return parsed;
+      }
+      lastError = 'Kado error ' + resp.status;
+      if (resp.status === 429 && attempt === 0) {
+        await new Promise(r => setTimeout(r, 3000));
+        continue;
+      }
+      break;
+    } catch (e) {
+      lastError = 'Kado network error';
+    }
+  }
+  throw new Error(lastError);
+}
+
 async function callPacket(env, messages, maxTokens) {
   const key = (env.PACKET_API_KEY || '').trim();
   if (!key) throw new Error('No packet key configured');
@@ -141,10 +219,16 @@ async function callPacket(env, messages, maxTokens) {
   throw new Error(lastError);
 }
 
-async function callModel(env, messages, maxTokens) {
+async function callModel(env, messages, maxTokens, installId) {
   try {
     return await callPrimary(env, messages, maxTokens);
   } catch (e) {
+    // Kado free period ends Dec 16, same window as packet.
+    if ((env.KADO_API_KEY || '').trim() && Date.now() < PACKET_UNTIL_MS) {
+      try {
+        return await callKado(env, messages, maxTokens, installId);
+      } catch (_) { /* fall through */ }
+    }
     if ((env.PACKET_API_KEY || '').trim() && Date.now() < PACKET_UNTIL_MS) {
       try {
         return await callPacket(env, messages, maxTokens);
@@ -156,6 +240,7 @@ async function callModel(env, messages, maxTokens) {
 }
 
 async function callPrimary(env, messages, maxTokens) {
+  if (Date.now() < primaryDownUntil) throw new Error('Model error 402');
   const keys = keysOf(env);
   if (!keys.length) throw new Error('Server has no API keys configured');
   const model = (env.DEEPSEEK_MODEL || '').trim() || 'deepseek-v4.1-flash';
@@ -190,6 +275,7 @@ async function callPrimary(env, messages, maxTokens) {
         return parsed;
       }
       lastError = 'Model error ' + resp.status;
+      if (resp.status === 402) primaryDownUntil = Date.now() + 10 * 60 * 1000;
       if (![401, 402, 403, 429, 500, 502, 503, 504].includes(resp.status)) break;
     } catch (e) {
       lastError = 'Network error';
@@ -340,14 +426,14 @@ export default {
     let searchUsed = false;
 
     try {
-      let answer = await callModel(env, buildPrompt(payload, ''), 500);
+      let answer = await callModel(env, buildPrompt(payload, ''), 500, installId);
       // One optional verification round with web search, only when unsure.
       if (answer && answer.confidence < 0.75 && answer.needs_search && env.EXA_API_KEY) {
         const query = answer.search_query || payload.question || '';
         const searchText = await searchWeb(env, query);
         if (searchText) {
           searchUsed = true;
-          const refined = await callModel(env, buildPrompt(payload, searchText), 700);
+          const refined = await callModel(env, buildPrompt(payload, searchText), 700, installId);
           if (refined && (typeof refined.index === 'number' || refined.text)) answer = refined;
         }
       }
