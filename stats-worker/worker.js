@@ -91,6 +91,155 @@ async function loadEvents(env) {
   return memoryEvents.slice();
 }
 
+// ---------- Access control (bans, limits, force-update, kill switch) ----------
+const memoryAccess = {
+  control: { minVersionCode: 1, killSwitch: false, message: '', tgChannelUrl: 'https://t.me/qrewsolver' },
+  bans: new Map()
+};
+
+function controlFromRows(rows) {
+  const ctl = { minVersionCode: 1, killSwitch: false, message: '', tgChannelUrl: 'https://t.me/qrewsolver' };
+  for (const r of rows || []) {
+    if (r.key === 'min_version_code') ctl.minVersionCode = parseInt(r.value || '1', 10) || 1;
+    if (r.key === 'kill_switch') ctl.killSwitch = r.value === '1';
+    if (r.key === 'gate_message') ctl.message = r.value || '';
+    if (r.key === 'tg_channel_url') ctl.tgChannelUrl = r.value || ctl.tgChannelUrl;
+  }
+  return ctl;
+}
+
+async function loadAccessControl(env) {
+  if (env.DB) {
+    try {
+      const ctlRows = await env.DB.prepare('SELECT key, value FROM control').all();
+      const bans = await env.DB.prepare(
+        'SELECT install_id, banned, reason, daily_limit, updated_at FROM user_access ORDER BY updated_at DESC LIMIT 500'
+      ).all();
+      return {
+        control: controlFromRows(ctlRows.results || []),
+        bans: (bans.results || []).map(r => ({
+          installId: r.install_id, banned: !!r.banned, reason: r.reason || '',
+          dailyLimit: r.daily_limit || 0, updatedAt: r.updated_at || 0
+        }))
+      };
+    } catch { /* tables may not exist yet (migration3 not run) */ }
+  }
+  return {
+    control: { ...memoryAccess.control },
+    bans: Array.from(memoryAccess.bans.values()).sort((a, b) => b.updatedAt - a.updatedAt)
+  };
+}
+
+async function setControlValue(env, key, value) {
+  if (env.DB) {
+    try {
+      await env.DB.prepare(
+        'INSERT INTO control (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+      ).bind(key, value).run();
+      return;
+    } catch { /* fall through to memory */ }
+  }
+  if (key === 'min_version_code') memoryAccess.control.minVersionCode = parseInt(value, 10) || 1;
+  if (key === 'kill_switch') memoryAccess.control.killSwitch = value === '1';
+  if (key === 'gate_message') memoryAccess.control.message = value;
+  if (key === 'tg_channel_url') memoryAccess.control.tgChannelUrl = value;
+}
+
+async function upsertUserAccess(env, installId, patch) {
+  const now = Date.now();
+  if (env.DB) {
+    try {
+      const existing = await env.DB.prepare(
+        'SELECT banned, reason, daily_limit FROM user_access WHERE install_id = ?'
+      ).bind(installId).first();
+      const row = {
+        banned: patch.banned != null ? patch.banned : (existing?.banned || 0),
+        reason: patch.reason != null ? patch.reason : (existing?.reason || ''),
+        dailyLimit: patch.dailyLimit != null ? patch.dailyLimit : (existing?.daily_limit || 0)
+      };
+      await env.DB.prepare(
+        'INSERT INTO user_access (install_id, banned, reason, daily_limit, updated_at) VALUES (?, ?, ?, ?, ?) ' +
+        'ON CONFLICT(install_id) DO UPDATE SET banned = excluded.banned, reason = excluded.reason, daily_limit = excluded.daily_limit, updated_at = excluded.updated_at'
+      ).bind(installId, row.banned ? 1 : 0, row.reason, row.dailyLimit, now).run();
+      return row;
+    } catch { /* fall through to memory */ }
+  }
+  const prev = memoryAccess.bans.get(installId) || { installId, banned: false, reason: '', dailyLimit: 0, updatedAt: 0 };
+  const row = {
+    installId,
+    banned: patch.banned != null ? patch.banned : prev.banned,
+    reason: patch.reason != null ? patch.reason : prev.reason,
+    dailyLimit: patch.dailyLimit != null ? patch.dailyLimit : prev.dailyLimit,
+    updatedAt: now
+  };
+  memoryAccess.bans.set(installId, row);
+  return row;
+}
+
+async function deleteUserAccess(env, installId) {
+  memoryAccess.bans.delete(installId);
+  if (env.DB) {
+    try {
+      await env.DB.prepare('DELETE FROM user_access WHERE install_id = ?').bind(installId).run();
+    } catch { /* best effort */ }
+  }
+}
+
+async function resolveInstallId(env, token) {
+  const wanted = String(token || '').trim();
+  if (!wanted) return '';
+  if (env.DB) {
+    try {
+      const exact = await env.DB.prepare('SELECT install_id FROM user_access WHERE install_id = ?')
+        .bind(wanted).first();
+      if (exact) return wanted;
+      const rows = await env.DB.prepare(
+        'SELECT DISTINCT install_id FROM events WHERE install_id LIKE ? LIMIT 3'
+      ).bind(wanted + '%').all();
+      const found = (rows.results || []).map(r => r.install_id);
+      if (found.length === 1) return found[0];
+      if (found.length > 1) return '';
+      return wanted.length >= 36 ? wanted : '';
+    } catch { /* fall through */ }
+  }
+  for (const id of memoryAccess.bans.keys()) if (id === wanted) return wanted;
+  const fromEvents = [...new Set(memoryEvents.map(e => e.install_id).filter(id => id && id.startsWith(wanted)))];
+  if (fromEvents.length === 1) return fromEvents[0];
+  return wanted.length >= 36 ? wanted : '';
+}
+
+function accessDecision(access, installId, versionCode) {
+  const ctl = access.control || {};
+  const row = (access.bans || []).find(b => b.installId === installId) || null;
+  const tg = ctl.tgChannelUrl || 'https://t.me/qrewsolver';
+  if (ctl.killSwitch) {
+    return {
+      blocked: true, code: 'kill_switch', tgChannelUrl: tg,
+      message: ctl.message || 'Сервіс тимчасово зупинено власником. Спробуйте пізніше або слідкуйте за каналом.'
+    };
+  }
+  if (row && row.banned) {
+    return {
+      blocked: true, code: 'banned', tgChannelUrl: tg, reason: row.reason || '',
+      message: row.reason
+        ? 'Доступ до Solver для цього встановлення заблоковано. Причина: ' + row.reason
+        : 'Доступ до Solver для цього встановлення заблоковано адміністратором.'
+    };
+  }
+  const minVc = ctl.minVersionCode || 1;
+  const vc = parseInt(versionCode || '0', 10) || 0;
+  if (vc > 0 && vc < minVc) {
+    return {
+      blocked: true, code: 'outdated', minVersionCode: minVc, tgChannelUrl: tg,
+      message: ctl.message || 'Ви користуєтеся застарілою версією Solver. Оновіть застосунок, щоб продовжити користуватися.'
+    };
+  }
+  return {
+    blocked: false, code: 'ok', minVersionCode: minVc, tgChannelUrl: tg,
+    dailyLimit: row ? (row.dailyLimit || 0) : 0
+  };
+}
+
 function dayKey(ms) {
   return new Date(ms).toISOString().slice(0, 10);
 }
@@ -370,6 +519,7 @@ function summarize(events) {
   const perUser = users
     .map(u => ({
       idShort: u.id.slice(0, 8),
+      idFull: u.id,
       country: u.country,
       manufacturer: u.manufacturer,
       device: [u.manufacturer, u.model].filter(Boolean).join(' ') || 'unknown',
@@ -647,8 +797,19 @@ function renderDashboard(s, token) {
     return bits.join(' · ');
   };
 
+  const ac = s.accessControl || { control: {}, bans: [] };
+  const banRows = (ac.bans || []).map(b => `<tr>
+    <td title="${esc(b.installId)}">${esc((b.installId || '').slice(0, 8))}</td>
+    <td>${b.banned ? '<span class="badge" style="border-color:#EF4444;color:#FCA5A5">забанено</span>' : '<span class="muted">ліміт</span>'}</td>
+    <td>${esc(b.reason || '—')}</td>
+    <td>${b.dailyLimit ? b.dailyLimit + '/день' : '—'}</td>
+    <td>${esc(fmtTime(b.updatedAt))}</td>
+    <td><button class="mini" onclick="postAction({action:'unban',installId:'${esc(b.installId)}'})">Зняти</button>
+    <button class="mini" onclick="postAction({action:'clear',installId:'${esc(b.installId)}'})">Прибрати</button></td>
+  </tr>`).join('');
+
   const userRows = s.perUser.map(u => `<tr>
-    <td>${esc(u.idShort)}<br><span class="muted">${esc(u.country)}</span></td>
+    <td>${esc(u.idShort)}<br><span class="muted">${esc(u.country)}</span><br><button class="mini" onclick="fillBan('${esc(u.idFull || '')}')">Бан / ліміт</button></td>
     <td>${esc(u.device)}<br><span class="muted">${esc(u.manufacturer === 'Apple' ? 'iOS' : 'Android')} ${esc(u.android)} · v${esc(u.appVersion)}</span></td>
     <td>${esc(u.firstSeen)}</td><td>${esc(u.lastSeen)}</td>
     <td>${u.activeDays} дн.</td><td>${u.launches}</td><td><b>${u.answers}</b></td><td>${u.errors}</td>
@@ -697,6 +858,15 @@ td.q{max-width:340px;word-break:break-word}
 .tabs a{color:#FAFAF7;text-decoration:none;background:#17171C;border:1px solid #26262E;border-radius:999px;padding:8px 16px;font-size:13px;font-weight:600}
 .tabs a:hover{border-color:#FF4D2E;color:#FF8A70}
 .note{background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.35);border-radius:14px;padding:12px 16px;font-size:13px;color:#FCD9A8;margin-top:14px;line-height:1.5}
+input,textarea{background:#101116;border:1px solid #2E2E38;border-radius:10px;color:#FAFAF7;padding:9px 11px;font-size:13px;font-family:inherit}
+input:focus,textarea:focus{outline:1px solid #FF4D2E}
+.btn{background:#E8482C;color:#fff;border:none;border-radius:999px;padding:9px 16px;font-size:13px;font-weight:700;cursor:pointer}
+.btn:hover{background:#FF6A4D}
+.btn.ghost{background:#212127;color:#FAFAF7;border:1px solid #34343E}
+.btn.danger{background:#B91C1C}
+.mini{background:#212127;color:#FCA5A5;border:1px solid #7F1D1D;border-radius:999px;padding:3px 10px;font-size:11px;font-weight:700;cursor:pointer;margin-top:4px}
+.acform{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}
+.acform label{font-size:12px;color:#9B9BA4}
 </style></head><body>
 <div class="top">
   <div class="logo">✦</div>
@@ -705,7 +875,7 @@ td.q{max-width:340px;word-break:break-word}
 </div>
 <div class="wrap">
 <div class="tabs">
-  <a href="#keys">Ключі</a><a href="#slow">Повільні відповіді</a><a href="#questions">Питання</a><a href="#settings">Налаштування</a><a href="#users">Користувачі</a><a href="#devices">Пристрої</a><a href="#export">Експорт / аудит</a>
+  <a href="#keys">Ключі</a><a href="#slow">Повільні відповіді</a><a href="#questions">Питання</a><a href="#settings">Налаштування</a><a href="#access">Керування доступом</a><a href="#users">Користувачі</a><a href="#devices">Пристрої</a><a href="#export">Експорт / аудит</a>
 </div>
 <div class="cards">
   <div class="card"><div class="n">${t.installs}</div><div class="l">встановлень усього</div><div class="s">нових сьогодні: ${t.newToday}</div></div>
@@ -796,12 +966,71 @@ td.q{max-width:340px;word-break:break-word}
 <tbody>${settingChangeRows || '<tr><td colspan="5" class="muted">Змін поки не зафіксовано</td></tr>'}</tbody>
 </table></div>
 
+<h2 id="access">Керування доступом</h2>
+<div class="panel">
+  <div class="muted" style="line-height:1.55;margin-bottom:6px">Поточний стан: мінімальна версія застосунку — <b>${esc(ac.control.minVersionCode || 1)}</b> (versionCode), аварійна зупинка — <b>${ac.control.killSwitch ? 'УВІМКНЕНО (усі заблоковані)' : 'вимкнено'}</b>, забанено установок: <b>${(ac.bans || []).filter(b => b.banned).length}</b>. Застосунки з нової версії перевіряють це при кожному вході; старі версії (1.2.1 і нижче) цю перевірку не мають.</div>
+  <div class="acform">
+    <label>Мін. versionCode</label>
+    <input id="acMinVersion" type="number" min="1" value="${esc(ac.control.minVersionCode || 1)}" style="width:110px">
+    <button class="btn" onclick="postAction({action:'set_min_version', minVersionCode: parseInt(document.getElementById('acMinVersion').value,10)||1})">Зберегти мінімальну версію</button>
+    <button class="btn ${ac.control.killSwitch ? 'ghost' : 'danger'}" onclick="postAction({action:'set_kill_switch', enabled:${ac.control.killSwitch ? 'false' : 'true'}})">${ac.control.killSwitch ? 'Вимкнути аварійну зупинку' : 'УВІМКНУТИ аварійну зупинку для всіх'}</button>
+  </div>
+  <div class="acform">
+    <label>Повідомлення користувачам</label>
+    <input id="acMessage" type="text" placeholder="Необовʼязкове повідомлення при блокуванні/оновленні" value="${esc(ac.control.message || '')}" style="flex:1;min-width:260px">
+    <button class="btn ghost" onclick="postAction({action:'set_message', message: document.getElementById('acMessage').value})">Зберегти повідомлення</button>
+  </div>
+  <div class="acform">
+    <label>Установка (ID або перші 8 символів)</label>
+    <input id="acInstall" type="text" placeholder="наприклад 1a2b3c4d" style="width:300px">
+    <label>Причина</label>
+    <input id="acReason" type="text" placeholder="причина бана (покажеться користувачу)" style="flex:1;min-width:220px">
+    <button class="btn danger" onclick="postAction({action:'ban', installId: document.getElementById('acInstall').value, reason: document.getElementById('acReason').value})">Забанити</button>
+    <button class="btn ghost" onclick="postAction({action:'unban', installId: document.getElementById('acInstall').value})">Зняти бан</button>
+  </div>
+  <div class="acform">
+    <label>Ліміт відповідей на день для установки</label>
+    <input id="acLimit" type="number" min="0" placeholder="0 = без ліміту" style="width:150px">
+    <button class="btn" onclick="postAction({action:'set_limit', installId: document.getElementById('acInstall').value, dailyLimit: parseInt(document.getElementById('acLimit').value,10)||0})">Зберегти ліміт</button>
+    <button class="btn ghost" onclick="fillFromUsers()">Як дізнатися ID? — кнопка «Бан / ліміт» у таблиці користувачів нижче</button>
+  </div>
+</div>
+<h2>Забанені та обмежені установки</h2>
+<div class="panel scroll"><table>
+<thead><tr><th>Установка</th><th>Статус</th><th>Причина</th><th>Ліміт</th><th>Оновлено</th><th>Дії</th></tr></thead>
+<tbody>${banRows || '<tr><td colspan="6" class="muted">Немає забанених чи обмежених установок</td></tr>'}</tbody>
+</table></div>
+
 <h2 id="users">Користувачі</h2>
 <div class="panel scroll"><table>
 <thead><tr><th>Установка</th><th>Пристрій</th><th>Перший візит</th><th>Останній</th><th>Днів актив.</th><th>Запусків</th><th>Відповідей</th><th>Помилок</th><th>Токенів</th><th>Впевн.</th><th>Режим</th><th>Середній час</th><th>Налаштування зараз</th><th>Останнє питання</th></tr></thead>
 <tbody>${userRows || '<tr><td colspan="14" class="muted">Поки порожньо</td></tr>'}</tbody>
 </table></div>
-</div></body></html>`;
+</div>
+<script>
+const ADMIN_TOKEN = ${JSON.stringify(token)};
+async function postAction(payload) {
+  try {
+    const resp = await fetch('/api/admin/control?token=' + encodeURIComponent(ADMIN_TOKEN), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) { alert('Помилка: ' + (data.error || resp.status)); return; }
+    location.reload();
+  } catch (e) { alert('Помилка мережі: ' + e); }
+}
+function fillBan(id) {
+  const el = document.getElementById('acInstall');
+  if (el && id) { el.value = id; el.scrollIntoView({ behavior: 'smooth', block: 'center' }); el.focus(); }
+}
+function fillFromUsers() {
+  const el = document.getElementById('acInstall');
+  if (el) { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); el.focus(); }
+}
+</script>
+</body></html>`;
 }
 
 async function sendTelegram(env, text) {
@@ -898,6 +1127,51 @@ export default {
       return json({ ok: true });
     }
 
+    if (path === '/api/config') {
+      const installId = str(url.searchParams.get('installId') || url.searchParams.get('install_id'), 80);
+      const vc = url.searchParams.get('vc') || url.searchParams.get('versionCode') || '';
+      const access = await loadAccessControl(env);
+      return json(accessDecision(access, installId, vc));
+    }
+
+    if (path === '/api/admin/control' && request.method === 'POST') {
+      const gate = checkToken(request, env, 'x-admin-token', 'token');
+      if (gate !== 'ok') return json({ error: 'unauthorized' }, 401);
+      let body;
+      try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
+      const action = str(body.action, 40);
+      try {
+        if (action === 'set_min_version') {
+          const v = Math.max(1, parseInt(body.minVersionCode, 10) || 1);
+          await setControlValue(env, 'min_version_code', String(v));
+        } else if (action === 'set_kill_switch') {
+          await setControlValue(env, 'kill_switch', body.enabled ? '1' : '0');
+        } else if (action === 'set_message') {
+          await setControlValue(env, 'gate_message', str(body.message, 500));
+        } else if (action === 'set_channel') {
+          await setControlValue(env, 'tg_channel_url', str(body.tgChannelUrl, 200));
+        } else if (['ban', 'unban', 'set_limit', 'clear'].includes(action)) {
+          const installId = await resolveInstallId(env, body.installId);
+          if (!installId) return json({ error: 'install not found (use full ID or unique prefix)' }, 400);
+          if (action === 'ban') {
+            await upsertUserAccess(env, installId, { banned: true, reason: str(body.reason, 300) });
+          } else if (action === 'unban') {
+            await upsertUserAccess(env, installId, { banned: false, reason: '' });
+          } else if (action === 'set_limit') {
+            const lim = Math.max(0, parseInt(body.dailyLimit, 10) || 0);
+            await upsertUserAccess(env, installId, { dailyLimit: lim });
+          } else {
+            await deleteUserAccess(env, installId);
+          }
+        } else {
+          return json({ error: 'unknown action' }, 400);
+        }
+      } catch (e) {
+        return json({ error: 'storage unavailable' }, 503);
+      }
+      return json({ ok: true, accessControl: await loadAccessControl(env) });
+    }
+
     if (path === '/api/export') {
       const gate = checkToken(request, env, 'x-admin-token', 'token');
       if (gate === 'not-configured') {
@@ -934,6 +1208,7 @@ export default {
       }
       if (gate !== 'ok') return json({ error: 'unauthorized' }, 401);
       const summary = summarize(await loadEvents(env));
+      summary.accessControl = await loadAccessControl(env);
       if (path === '/api/summary') return json(summary);
       return new Response(renderDashboard(summary, url.searchParams.get('token') || ''), {
         headers: { 'Content-Type': 'text/html; charset=utf-8' }

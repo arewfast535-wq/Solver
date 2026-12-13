@@ -4,6 +4,9 @@ import android.content.Context
 import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 object SettingsStore {
     private const val PREFS = "assistant_settings"
@@ -404,10 +407,30 @@ object SettingsStore {
         return next
     }
 
+    /** Answers given today (local date); resets automatically. */
+    fun todayAnswerCount(): Int {
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        return if (prefsCache.getString("answers_date", "") == today) {
+            prefsCache.getInt("answers_today", 0)
+        } else {
+            0
+        }
+    }
+
     fun recordAnswer(keyIndex: Int): Int {
         val total = answerCount + 1
         answerCount = total
         lastAnswerMs = System.currentTimeMillis()
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val todayCount = if (prefsCache.getString("answers_date", "") == today) {
+            prefsCache.getInt("answers_today", 0) + 1
+        } else {
+            1
+        }
+        prefsCache.edit()
+            .putString("answers_date", today)
+            .putInt("answers_today", todayCount)
+            .apply()
         if (keyIndex in 0..7) {
             val k = "key_usage_$keyIndex"
             prefsCache.edit().putInt(k, prefsCache.getInt(k, 0) + 1).apply()

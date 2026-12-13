@@ -120,6 +120,16 @@ class AssistantService : Service() {
             }
         }
 
+        if (GateChecker.cachedBlocked(this)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        GateChecker.checkAsync(this) { decision ->
+            if (decision.blocked) {
+                android.os.Handler(android.os.Looper.getMainLooper()).post { stopSelf() }
+            }
+        }
+
         isRunning = true
         SettingsStore.serviceRunning = true
         Telemetry.trackServiceStarted(this)

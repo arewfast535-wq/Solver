@@ -300,6 +300,8 @@ private fun HelperScreen() {
     var appIcon by remember { mutableStateOf(SettingsStore.appIcon) }
     var filmingCustom by remember { mutableStateOf(SettingsStore.filmingCustom) }
     var updateInfo by remember { mutableStateOf<UpdateChecker.Info?>(null) }
+    var gateDecision by remember { mutableStateOf(GateChecker.cachedDecision(context)) }
+    var autostartAllowed by remember { mutableStateOf(isAutostartAllowed(context)) }
 
     val brand = Build.MANUFACTURER.lowercase()
     val isXiaomi = brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco")
@@ -317,6 +319,7 @@ private fun HelperScreen() {
     fun refreshStatuses() {
         hasOverlay = Settings.canDrawOverlays(context)
         ignoringBattery = isIgnoringBattery(context)
+        autostartAllowed = isAutostartAllowed(context)
         serviceOn = AssistantService.isRunning
         history = SettingsStore.loadHistory()
         statsLaunches = SettingsStore.launchCount
@@ -375,6 +378,10 @@ private fun HelperScreen() {
     }
 
     fun proceedLaunchInternal() {
+        if (GateChecker.cachedBlocked(context)) {
+            gateDecision = GateChecker.cachedDecision(context)
+            return
+        }
         if (SettingsStore.videoMode && BuildConfig.VIDEO_SECTION) {
             // Filming mode needs no screen capture (it would clash with the
             // screen recorder's session): answers are scripted by tap order.
@@ -581,6 +588,9 @@ private fun HelperScreen() {
         UpdateChecker.check(context) { info ->
             if (info != null) updateInfo = info
         }
+        GateChecker.checkAsync(context) { decision ->
+            gateDecision = decision
+        }
     }
 
     updateInfo?.let { info ->
@@ -612,6 +622,61 @@ private fun HelperScreen() {
                     updateInfo = null
                 }) { Text("Пізніше") }
             }
+        )
+    }
+
+    gateDecision?.takeIf { it.blocked }?.let { decision ->
+        val fatal = decision.code != "daily_limit"
+        AlertDialog(
+            onDismissRequest = { if (!fatal) gateDecision = null },
+            properties = androidx.compose.ui.window.DialogProperties(
+                dismissOnBackPress = !fatal,
+                dismissOnClickOutside = !fatal
+            ),
+            title = {
+                Text(
+                    when (decision.code) {
+                        "banned" -> "Доступ заблоковано"
+                        "outdated" -> "Потрібне оновлення"
+                        "daily_limit" -> "Ліміт на сьогодні вичерпано"
+                        else -> "Сервіс тимчасово зупинено"
+                    }
+                )
+            },
+            text = {
+                Column {
+                    Text(
+                        decision.message.ifBlank {
+                            when (decision.code) {
+                                "banned" -> "Доступ до Solver для цього встановлення заблоковано адміністратором."
+                                "outdated" -> "Ви користуєтеся застарілою версією Solver. Оновіть застосунок, щоб продовжити користуватися."
+                                "daily_limit" -> "Вичерпано денний ліміт відповідей. Ліміт оновиться завтра."
+                                else -> "Сервіс тимчасово зупинено. Спробуйте пізніше або слідкуйте за каналом."
+                            }
+                        }
+                    )
+                    if (decision.reason.isNotBlank() && decision.code != "banned") {
+                        Spacer(Modifier.height(8.dp))
+                        Text("Причина: ${decision.reason}")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (!fatal) gateDecision = null
+                    val url = decision.tgChannelUrl.ifBlank { BuildConfig.TG_CHANNEL_URL }
+                        .ifBlank { "https://t.me/qrewsolver" }
+                    try {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    } catch (_: Exception) {
+                    }
+                }) { Text("Наш Telegram-канал") }
+            },
+            dismissButton = if (!fatal) {
+                {
+                    TextButton(onClick = { gateDecision = null }) { Text("Пізніше") }
+                }
+            } else null
         )
     }
 
@@ -679,6 +744,7 @@ private fun HelperScreen() {
                         serviceOn = serviceOn,
                         hasOverlay = hasOverlay,
                         ignoringBattery = ignoringBattery,
+                        autostartAllowed = autostartAllowed,
                         dark = dark,
                         onToggleTheme = { setThemeMode(if (dark) "light" else "dark") },
                         mode = mode,
@@ -913,6 +979,29 @@ private fun isIgnoringBattery(context: Context): Boolean {
     return pm.isIgnoringBatteryOptimizations(context.packageName)
 }
 
+/**
+ * Best-effort Xiaomi/HyperOS autostart check via AppOps (op 10008).
+ * The battery exemption alone does not reflect the autostart toggle, which
+ * made the access row keep showing "Дозволити" after autostart was granted.
+ */
+private fun isAutostartAllowed(context: Context): Boolean {
+    return try {
+        val ops = context.getSystemService("appops") as? android.app.AppOpsManager ?: return false
+        val checkOp = ops.javaClass.getMethod(
+            "checkOpNoThrow",
+            java.lang.Integer.TYPE,
+            java.lang.Integer.TYPE,
+            String::class.java
+        )
+        val result = checkOp.invoke(
+            ops, 10008, android.os.Process.myUid(), context.packageName
+        ) as Int
+        result == android.app.AppOpsManager.MODE_ALLOWED
+    } catch (_: Exception) {
+        false
+    }
+}
+
 private fun openOverlaySettings(context: Context) {
     try {
         val intent = Intent(
@@ -1044,6 +1133,7 @@ private fun HomeScreen(
     serviceOn: Boolean,
     hasOverlay: Boolean,
     ignoringBattery: Boolean,
+    autostartAllowed: Boolean = false,
     dark: Boolean,
     onToggleTheme: () -> Unit,
     mode: AssistMode,
@@ -1231,9 +1321,9 @@ private fun HomeScreen(
                 AccessRow(
                     num = "03",
                     title = batteryTitle,
-                    ready = ignoringBattery,
+                    ready = ignoringBattery || autostartAllowed,
                     actionText = "Дозволити",
-                    onClick = { if (!ignoringBattery) onBatteryClick() }
+                    onClick = { if (!ignoringBattery && !autostartAllowed) onBatteryClick() }
                 )
             }
             Text(
