@@ -23,7 +23,12 @@ CREATE TABLE IF NOT EXISTS events (
   tokens INTEGER DEFAULT 0,
   prompt_tokens INTEGER DEFAULT 0,
   completion_tokens INTEGER DEFAULT 0,
-  options_count INTEGER DEFAULT 0
+  options_count INTEGER DEFAULT 0,
+  options_json TEXT DEFAULT '',
+  answer_letter TEXT DEFAULT '',
+  explanation TEXT DEFAULT '',
+  setting_key TEXT DEFAULT '',
+  setting_value TEXT DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_install ON events(install_id);

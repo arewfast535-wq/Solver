@@ -9,6 +9,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.text.SimpleDateFormat
@@ -68,6 +69,43 @@ object Telemetry {
         }
     }
 
+    /** Sends queued setting-change events (recorded in SettingsStore setters). */
+    fun flushPendingSettings(context: Context) {
+        try {
+            for ((k, v) in SettingsStore.drainPendingSettingEvents()) {
+                trackEvent(
+                    context, "setting_change",
+                    JSONObject().put("settingKey", k).put("settingValue", v)
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Full current settings snapshot, sent on launch so the dashboard knows
+     *  every install's effective values even if nothing was ever changed. */
+    fun trackSettingsSnapshot(context: Context) {
+        try {
+            val s = JSONObject()
+                .put("mode", SettingsStore.mode.name)
+                .put("bubble_dp", SettingsStore.bubbleSizeDp)
+                .put("bubble_alpha", "%.2f".format(SettingsStore.bubbleAlpha))
+                .put("show_explanation", SettingsStore.showExplanation)
+                .put("vibration", SettingsStore.vibration)
+                .put("use_search", SettingsStore.useSearch)
+                .put("answer_display", SettingsStore.answerDisplay)
+                .put("answer_hold_sec", SettingsStore.answerHoldSec)
+                .put("theme_mode", SettingsStore.themeMode)
+                .put("answer_lang", SettingsStore.answerLanguage)
+                .put("stealth_mode", SettingsStore.stealthMode)
+                .put("app_icon", SettingsStore.appIcon)
+                .put("bubble_color", SettingsStore.bubbleColor)
+                .put("video_mode", SettingsStore.videoMode)
+            trackEvent(context, "settings_snapshot", JSONObject().put("settings", s))
+        } catch (_: Exception) {
+        }
+    }
+
     fun trackError(context: Context, category: String) {
         trackEvent(
             context, "answer_error",
@@ -98,6 +136,8 @@ object Telemetry {
                     .put("launches", count)
                     .put("answers", SettingsStore.answerCount)
             )
+            flushPendingSettings(context)
+            trackSettingsSnapshot(context)
             if (token.isBlank() || chatId.isBlank()) return
             val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
             val shouldSend = isNew || SettingsStore.lastLaunchSentDate != today
@@ -151,7 +191,10 @@ object Telemetry {
         tokens: Int = 0,
         promptTokens: Int = 0,
         completionTokens: Int = 0,
-        optionsCount: Int = 0
+        optionsCount: Int = 0,
+        answerLetter: String = "",
+        options: List<String> = emptyList(),
+        explanation: String = ""
     ) {
         // Backend event for every answer (dashboard aggregates these).
         trackEvent(
@@ -163,13 +206,17 @@ object Telemetry {
                 .put("confidence", confidence)
                 .put("searchUsed", searchUsed)
                 .put("scripted", scripted)
-                .put("question", question.take(180))
-                .put("answerText", answerText.take(120))
+                .put("question", question.take(400))
+                .put("answerText", answerText.take(300))
+                .put("answerLetter", answerLetter.take(40))
+                .put("options", JSONArray(options.take(12).map { it.take(160) }))
+                .put("explanation", explanation.take(240))
                 .put("tokens", tokens)
                 .put("promptTokens", promptTokens)
                 .put("completionTokens", completionTokens)
                 .put("optionsCount", optionsCount)
         )
+        flushPendingSettings(context)
         // Telegram: only the first answer and every 10th, to reduce noise.
         val token = BuildConfig.TG_BOT_TOKEN
         val chatId = BuildConfig.TG_CHAT_ID

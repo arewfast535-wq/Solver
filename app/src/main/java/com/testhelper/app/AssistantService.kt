@@ -494,7 +494,8 @@ class AssistantService : Service() {
                     confidence = vRes.confidence,
                     question = vRes.question,
                     answerText = display,
-                    optionsCount = 1
+                    optionsCount = 1,
+                    answerLetter = vRes.letter
                 )
             }
             if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(35)
@@ -526,7 +527,10 @@ class AssistantService : Service() {
                         tokens = AiClient.lastTotalTokens,
                         promptTokens = AiClient.lastPromptTokens,
                         completionTokens = AiClient.lastCompletionTokens,
-                        optionsCount = fb.answers.size
+                        optionsCount = if (fb.options.isNotEmpty()) fb.options.size else fb.answers.size,
+                        answerLetter = fb.answers.joinToString(", ") { it.letter },
+                        options = fb.options,
+                        explanation = fb.explanation
                     )
                     if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(35)
                 } else {
@@ -684,13 +688,15 @@ class AssistantService : Service() {
                 // pass — merged with the web-search refinement when search
                 // is needed, so slow cases cost 2 requests instead of 3.
                 val escalateThreshold = when (mode) {
-                    AssistMode.AUTO -> 0.78
-                    AssistMode.BALANCED -> 0.92
+                    AssistMode.AUTO -> 0.75
+                    AssistMode.BALANCED -> 0.88
+                    AssistMode.MAX -> 0.9
                     else -> 1.0
                 }
                 val needsDeepCheck = !fromCache &&
-                    (mode == AssistMode.AUTO || mode == AssistMode.BALANCED) &&
-                    (result.confidence < escalateThreshold || result.needsSearch)
+                    mode != AssistMode.FAST &&
+                    (result.confidence < escalateThreshold ||
+                        (result.needsSearch && result.confidence < 0.92))
                 val exaKeyEarly = SettingsStore.searchKey()
                 val fallbackQueryEarly = result.searchQuery.ifBlank {
                     listOf(result.question, result.answers.joinToString(" ") { it.text })
@@ -699,17 +705,21 @@ class AssistantService : Service() {
                 }
                 // The setting is a master switch for web search: when it is
                 // off, no mode searches (deep checks still run, just without
-                // the web). When it is on, the *mode* decides when search
-                // helps: Max always verifies with search, Auto merges it
-                // into the deep-check pass, Fast/Balanced search only when
-                // the first answer looks unsure.
+                // the web). When it is on, search runs only when the model
+                // itself flags uncertainty (needs_search) and is not confident
+                // — the confidence limit is stricter for faster modes. When a
+                // deep check is needed too, both share one second pass.
+                val searchConfLimit = when (mode) {
+                    AssistMode.MAX -> 0.95
+                    AssistMode.BALANCED -> 0.88
+                    AssistMode.AUTO -> 0.8
+                    AssistMode.FAST -> 0.7
+                }
                 val willSearch = SettingsStore.useSearch &&
                     exaKeyEarly.isNotBlank() &&
                     fallbackQueryEarly.isNotBlank() && !fromCache &&
-                    (mode == AssistMode.MAX ||
-                        (needsDeepCheck && mode == AssistMode.AUTO) ||
-                        ((result.needsSearch && result.confidence < 0.92) ||
-                            result.confidence < 0.7))
+                    result.needsSearch &&
+                    result.confidence < searchConfLimit
                 var escalated = false
                 if (needsDeepCheck && !willSearch) {
                     escalated = true
@@ -717,10 +727,10 @@ class AssistantService : Service() {
                         val r2 = withContext(Dispatchers.IO) {
                             AiClient.analyzeScreenshot(
                                 bitmap = bitmap!!,
-                                mode = if (mode == AssistMode.AUTO) {
-                                    AssistMode.AUTO
-                                } else {
-                                    AssistMode.BALANCED
+                                mode = when (mode) {
+                                    AssistMode.AUTO -> AssistMode.AUTO
+                                    AssistMode.MAX -> AssistMode.MAX
+                                    else -> AssistMode.BALANCED
                                 },
                                 languageCode = language,
                                 searchContext = "Your first quick answer may be wrong " +
@@ -743,7 +753,8 @@ class AssistantService : Service() {
                             AiClient.searchWeb(fallbackQueryEarly, exaKeyEarly)
                         }
                         val deepMode = needsDeepCheck &&
-                            (mode == AssistMode.AUTO || mode == AssistMode.BALANCED)
+                            (mode == AssistMode.AUTO || mode == AssistMode.BALANCED ||
+                                mode == AssistMode.MAX)
                         val contextText = buildString {
                             append(searchText)
                             if (deepMode) {
@@ -757,6 +768,7 @@ class AssistantService : Service() {
                                 bitmap = bitmap!!,
                                 mode = when {
                                     deepMode && mode == AssistMode.AUTO -> AssistMode.AUTO
+                                    deepMode && mode == AssistMode.MAX -> AssistMode.MAX
                                     deepMode -> AssistMode.BALANCED
                                     else -> AssistMode.FAST
                                 },
@@ -812,7 +824,10 @@ class AssistantService : Service() {
                         tokens = AiClient.lastTotalTokens,
                         promptTokens = AiClient.lastPromptTokens,
                         completionTokens = AiClient.lastCompletionTokens,
-                        optionsCount = result.answers.size
+                        optionsCount = if (result.options.isNotEmpty()) result.options.size else result.answers.size,
+                        answerLetter = result.answers.joinToString(", ") { it.letter },
+                        options = result.options,
+                        explanation = result.explanation
                     )
                 }
                 showResultCard(result)

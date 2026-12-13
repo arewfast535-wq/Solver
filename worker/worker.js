@@ -2,11 +2,12 @@
 // Deploy free on Cloudflare Workers. Bind the stats D1 database as DB to
 // record anonymous usage events into the shared statistics table.
 // Secrets (Settings -> Variables):
-//   DEEPSEEK_KEYS      comma-separated API keys (rotation)
+//   OPENROUTER_API_KEY optional, free promo model until Dec 16 10:59 MSK
+//   KADO_API_KEY       optional free fallback (daily quota)
+//   PACKET_API_KEY     optional free text fallback (until Dec 16)
+//   VAAYA_API_KEY      optional free fallback
 //   EXA_API_KEY        optional web-search key
 //   SOLVER_TOKEN       optional shared token; the script must send it in X-Solver-Token
-//   DEEPSEEK_BASE_URL  optional, default https://zro.moonmath.ai/v1/chat/completions
-//   DEEPSEEK_MODEL     optional, default deepseek-v4.1-flash
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -15,9 +16,9 @@ const CORS = {
   'Access-Control-Max-Age': '86400'
 };
 
-let keyCursor = 0;
 let lastKeyIndex = -1;
-let primaryDownUntil = 0;
+let orDownUntil = 0;
+let kadoDownUntil = 0;
 let lastUsage = { prompt: 0, completion: 0, total: 0 };
 
 function captureUsage(data) {
@@ -34,15 +35,6 @@ function json(obj, status) {
     status: status || 200,
     headers: Object.assign({ 'Content-Type': 'application/json' }, CORS)
   });
-}
-
-function endpoint(env) {
-  const base = (env.DEEPSEEK_BASE_URL || '').trim() || 'https://zro.moonmath.ai/v1/chat/completions';
-  return base.endsWith('/chat/completions') ? base : base.replace(/\/$/, '') + '/chat/completions';
-}
-
-function keysOf(env) {
-  return (env.DEEPSEEK_KEYS || '').split(',').map(s => s.trim()).filter(Boolean);
 }
 
 function balancedObject(cleaned, start) {
@@ -84,13 +76,11 @@ function extractJson(raw) {
   return candidates.find(o => o && (typeof o.index === 'number' || o.text || o.letter)) || candidates[0];
 }
 
-async function callVaaya(env, messages, maxTokens) {
-  // Free-tier fallback provider (text only): used when the primary gateway
-  // keys are exhausted (402) or otherwise failing.
+async function callVaayaModel(env, messages, maxTokens, model, code) {
   const key = (env.VAAYA_API_KEY || '').trim();
   if (!key) throw new Error('No fallback key configured');
   const body = JSON.stringify({
-    model: 'deepseek/deepseek-v4-flash:free',
+    model,
     messages,
     stream: false,
     thinking: { type: 'disabled' },
@@ -112,14 +102,10 @@ async function callVaaya(env, messages, maxTokens) {
         const content = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '';
         const parsed = extractJson(content);
         if (!parsed) throw new Error('Empty fallback answer');
-        lastKeyIndex = -1;
+        lastKeyIndex = code;
         return parsed;
       }
       lastError = 'Fallback error ' + resp.status;
-      if (resp.status === 429 && attempt === 0) {
-        await new Promise(r => setTimeout(r, 3000));
-        continue;
-      }
       break;
     } catch (e) {
       lastError = 'Fallback network error';
@@ -128,8 +114,64 @@ async function callVaaya(env, messages, maxTokens) {
   throw new Error(lastError);
 }
 
+// Benchmark (61 school questions): DeepSeek text 60/61 @ ~1.1s median;
+// GPT-OSS-120B also 60/61 but ~2.4s and 2x tokens — failure-path retry only.
+async function callVaaya(env, messages, maxTokens) {
+  try {
+    return await callVaayaModel(env, messages, maxTokens, 'deepseek/deepseek-v4-flash:free', 91);
+  } catch (e) {
+    try {
+      return await callVaayaModel(env, messages, maxTokens, 'openai/gpt-oss-120b:free', 94);
+    } catch (_) {
+      throw e;
+    }
+  }
+}
+
 // Packet.ai free period ends Dec 16, 2026 (UTC); after that it is skipped.
 const PACKET_UNTIL_MS = Date.parse('2026-12-17T00:00:00Z');
+
+// OpenRouter free promo (Muse Ember) ends Dec 16, 2026 10:59 MSK = 07:59 UTC.
+const OR_UNTIL_MS = Date.parse('2026-12-16T07:59:00Z');
+
+async function callOpenRouter(env, messages, maxTokens) {
+  const key = (env.OPENROUTER_API_KEY || '').trim();
+  if (!key) throw new Error('No openrouter key configured');
+  if (Date.now() < orDownUntil) throw new Error('OpenRouter quota exhausted');
+  const body = JSON.stringify({
+    model: 'meta/muse-ember-1.1:free',
+    messages,
+    stream: false,
+    temperature: 0.2,
+    // Reasoning models can burn the whole budget before answering.
+    max_tokens: Math.max(maxTokens || 500, 1200)
+  });
+  const resp = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer ' + key,
+      'X-Title': 'Solver iOS'
+    },
+    body
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    if (resp.status === 429) {
+      orDownUntil = /daily|allowance|limit/i.test(text)
+        ? Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1)
+        : Date.now() + 5 * 60 * 1000;
+    }
+    throw new Error('OpenRouter error ' + resp.status);
+  }
+  const data = JSON.parse(text);
+  captureUsage(data);
+  const content = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '';
+  const parsed = extractJson(content);
+  if (!parsed) throw new Error('Empty openrouter answer');
+  lastKeyIndex = 93;
+  return parsed;
+}
 
 async function callKado(env, messages, maxTokens, installId) {
   const key = (env.KADO_API_KEY || '').trim();
@@ -165,9 +207,10 @@ async function callKado(env, messages, maxTokens, installId) {
         return parsed;
       }
       lastError = 'Kado error ' + resp.status;
-      if (resp.status === 429 && attempt === 0) {
-        await new Promise(r => setTimeout(r, 3000));
-        continue;
+      if (resp.status === 429) {
+        kadoDownUntil = /daily|allowance/i.test(text)
+          ? Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() + 1)
+          : Date.now() + 5 * 60 * 1000;
       }
       break;
     } catch (e) {
@@ -203,14 +246,10 @@ async function callPacket(env, messages, maxTokens) {
         const content = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '';
         const parsed = extractJson(content);
         if (!parsed) throw new Error('Empty packet answer');
-        lastKeyIndex = -1;
+        lastKeyIndex = 90;
         return parsed;
       }
       lastError = 'Packet error ' + resp.status;
-      if (resp.status === 429 && attempt === 0) {
-        await new Promise(r => setTimeout(r, 3000));
-        continue;
-      }
       break;
     } catch (e) {
       lastError = 'Packet network error';
@@ -220,67 +259,23 @@ async function callPacket(env, messages, maxTokens) {
 }
 
 async function callModel(env, messages, maxTokens, installId) {
-  try {
-    return await callPrimary(env, messages, maxTokens);
-  } catch (e) {
-    // Kado free period ends Dec 16, same window as packet.
-    if ((env.KADO_API_KEY || '').trim() && Date.now() < PACKET_UNTIL_MS) {
-      try {
-        return await callKado(env, messages, maxTokens, installId);
-      } catch (_) { /* fall through */ }
-    }
-    if ((env.PACKET_API_KEY || '').trim() && Date.now() < PACKET_UNTIL_MS) {
-      try {
-        return await callPacket(env, messages, maxTokens);
-      } catch (_) { /* fall through to vaaya */ }
-    }
-    if ((env.VAAYA_API_KEY || '').trim()) return callVaaya(env, messages, maxTokens);
-    throw e;
-  }
-}
-
-async function callPrimary(env, messages, maxTokens) {
-  if (Date.now() < primaryDownUntil) throw new Error('Model error 402');
-  const keys = keysOf(env);
-  if (!keys.length) throw new Error('Server has no API keys configured');
-  const model = (env.DEEPSEEK_MODEL || '').trim() || 'deepseek-v4.1-flash';
-  const body = JSON.stringify({
-    model,
-    messages,
-    stream: false,
-    thinking: { type: 'disabled' },
-    temperature: 0.2,
-    max_tokens: maxTokens || 500
-  });
-  let lastError = 'Model request failed';
-  const attempts = Math.min(keys.length, 3);
-  for (let i = 0; i < attempts; i++) {
-    const key = keys[(keyCursor + i) % keys.length];
-    lastKeyIndex = (keyCursor + i) % keys.length;
+  let lastError = 'No provider configured';
+  if ((env.OPENROUTER_API_KEY || '').trim() && Date.now() < OR_UNTIL_MS) {
     try {
-      const resp = await fetch(endpoint(env), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
-        body
-      });
-      const text = await resp.text();
-      if (resp.ok) {
-        lastKeyIndex = (keyCursor + i) % keys.length;
-        keyCursor = (keyCursor + i + 1) % keys.length;
-        const data = JSON.parse(text);
-        captureUsage(data);
-        const content = data.choices?.[0]?.message?.content || data.choices?.[0]?.message?.reasoning_content || '';
-        const parsed = extractJson(content);
-        if (!parsed) throw new Error('Empty model answer');
-        return parsed;
-      }
-      lastError = 'Model error ' + resp.status;
-      if (resp.status === 402) primaryDownUntil = Date.now() + 10 * 60 * 1000;
-      if (![401, 402, 403, 429, 500, 502, 503, 504].includes(resp.status)) break;
-    } catch (e) {
-      lastError = 'Network error';
-    }
+      return await callOpenRouter(env, messages, maxTokens);
+    } catch (e) { lastError = e.message; }
   }
+  if ((env.KADO_API_KEY || '').trim() && Date.now() > kadoDownUntil) {
+    try {
+      return await callKado(env, messages, maxTokens, installId);
+    } catch (e) { lastError = e.message; }
+  }
+  if ((env.PACKET_API_KEY || '').trim() && Date.now() < PACKET_UNTIL_MS) {
+    try {
+      return await callPacket(env, messages, maxTokens);
+    } catch (e) { lastError = e.message; }
+  }
+  if ((env.VAAYA_API_KEY || '').trim()) return callVaaya(env, messages, maxTokens);
   throw new Error(lastError);
 }
 
@@ -292,7 +287,7 @@ async function searchWeb(env, query) {
       headers: { 'x-api-key': env.EXA_API_KEY, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         query,
-        numResults: 3,
+        numResults: 2,
         type: 'auto',
         contents: { highlights: true }
       })
@@ -301,9 +296,9 @@ async function searchWeb(env, query) {
     const root = await resp.json();
     const results = root.results || [];
     return results.map(r => {
-      const hl = (r.highlights || []).slice(0, 3).join('\n');
-      return '- ' + (r.title || '') + '\n' + (hl || r.text || '').slice(0, 1000);
-    }).join('\n\n').slice(0, 4000);
+      const hl = (r.highlights || []).slice(0, 2).join('\n');
+      return '- ' + (r.title || '') + '\n' + (hl || r.text || '').slice(0, 550);
+    }).join('\n\n').slice(0, 1800);
   } catch {
     return '';
   }
@@ -327,7 +322,7 @@ function buildPrompt(payload, searchText) {
     payload.options.forEach((o, i) => userLines.push((i + 1) + ') ' + o));
   }
   if (searchText) userLines.push('\nWeb search results:\n' + searchText);
-  if (!searchText && payload.text) userLines.push('\nPage text (context):\n' + String(payload.text).slice(0, 4000));
+  if (!searchText && payload.text) userLines.push('\nPage text (context):\n' + String(payload.text).slice(0, 2500));
   userLines.push('\nReturn the final JSON only.' + (searchText ? ' needs_search=false now.' : ''));
   return [
     { role: 'system', content: system },
@@ -360,14 +355,16 @@ async function insertStatsEvent(env, e) {
   if (!env.DB) return;
   try {
     await env.DB.prepare(
-      'INSERT INTO events (install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,key_index,question,answer_text,tokens,prompt_tokens,completion_tokens,options_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+      'INSERT INTO events (install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,key_index,question,answer_text,tokens,prompt_tokens,completion_tokens,options_count,options_json,answer_letter,explanation,setting_key,setting_value) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
     ).bind(
       e.install_id, e.event, e.ts, e.country || '', e.manufacturer || '', e.model || '',
       e.android || '', e.app_version || '', e.mode || '', e.duration_ms || 0,
       (typeof e.confidence === 'number' ? e.confidence : null),
       e.search_used ? 1 : 0, e.error || '', (typeof e.key_index === 'number' ? e.key_index : -1),
       e.question || '', e.answer_text || '', e.tokens || 0, e.prompt_tokens || 0,
-      e.completion_tokens || 0, e.options_count || 0
+      e.completion_tokens || 0, e.options_count || 0,
+      e.options_json || '', e.answer_letter || '', e.explanation || '',
+      e.setting_key || '', e.setting_value || ''
     ).run();
   } catch (_) { /* stats must never break solving */ }
 }
@@ -456,10 +453,13 @@ export default {
         app_version: 'ios-script', mode: 'IOS',
         duration_ms: Date.now() - startedMs, confidence: result.confidence,
         search_used: searchUsed, key_index: lastKeyIndex,
-        question: String(payload.question || '').slice(0, 180),
-        answer_text: String(result.text || '').slice(0, 120),
+        question: String(payload.question || '').slice(0, 400),
+        answer_text: String(result.text || '').slice(0, 300),
         tokens: lastUsage.total, prompt_tokens: lastUsage.prompt,
-        completion_tokens: lastUsage.completion, options_count: options.length
+        completion_tokens: lastUsage.completion, options_count: options.length,
+        options_json: JSON.stringify(options.map(o => String(o).slice(0, 160))).slice(0, 2000),
+        answer_letter: result.letter || '',
+        explanation: String(answer.explanation || '').slice(0, 240)
       });
       return json(result);
     } catch (e) {

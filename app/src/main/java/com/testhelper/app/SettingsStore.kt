@@ -13,10 +13,61 @@ object SettingsStore {
 
     var mode: AssistMode
         get() = AssistMode.values().getOrElse(prefsCache.getInt("mode", AssistMode.AUTO.ordinal)) { AssistMode.AUTO }
-        set(value) = prefsCache.edit().putInt("mode", value.ordinal).apply()
+        set(value) {
+            prefsCache.edit().putInt("mode", value.ordinal).apply()
+            recordSettingChange("mode", value.name)
+        }
 
     // prefsCache is swapped in init(); kept simple for service/activity access.
     private lateinit var prefsCache: SharedPreferences
+
+    private var settingsReady = false
+
+    /**
+     * Queues a settings-change event for the stats backend (sent silently by
+     * Telemetry on the next launch/answer). Sliders may fire repeatedly while
+     * dragging, so consecutive duplicates for the same key are collapsed.
+     */
+    fun recordSettingChange(key: String, value: String) {
+        if (!settingsReady) return
+        try {
+            val raw = prefsCache.getString("pending_setting_events", "[]") ?: "[]"
+            val arr = org.json.JSONArray(raw)
+            for (i in arr.length() - 1 downTo 0) {
+                val o = arr.optJSONObject(i) ?: continue
+                if (o.optString("k") == key) {
+                    if (o.optString("v") == value) return
+                    break
+                }
+            }
+            arr.put(
+                org.json.JSONObject().put("k", key).put("v", value)
+                    .put("ts", System.currentTimeMillis())
+            )
+            val trimmed = org.json.JSONArray()
+            val from = maxOf(0, arr.length() - 100)
+            for (i in from until arr.length()) arr.optJSONObject(i)?.let { trimmed.put(it) }
+            prefsCache.edit().putString("pending_setting_events", trimmed.toString()).apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun drainPendingSettingEvents(): List<Pair<String, String>> {
+        return try {
+            val raw = prefsCache.getString("pending_setting_events", "[]") ?: "[]"
+            prefsCache.edit().remove("pending_setting_events").apply()
+            val arr = org.json.JSONArray(raw)
+            val out = mutableListOf<Pair<String, String>>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val k = o.optString("k"); val v = o.optString("v")
+                if (k.isNotBlank()) out.add(k to v)
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
 
     fun init(context: Context) {
         prefsCache = prefs(context)
@@ -61,28 +112,45 @@ object SettingsStore {
                 .putBoolean("card_autopos_v2", true)
                 .apply()
         }
+        settingsReady = true
     }
 
     var showExplanation: Boolean
         get() = prefsCache.getBoolean("show_explanation", false)
-        set(value) = prefsCache.edit().putBoolean("show_explanation", value).apply()
+        set(value) {
+            prefsCache.edit().putBoolean("show_explanation", value).apply()
+            recordSettingChange("show_explanation", value.toString())
+        }
 
     var vibration: Boolean
         get() = prefsCache.getBoolean("vibration", true)
-        set(value) = prefsCache.edit().putBoolean("vibration", value).apply()
+        set(value) {
+            prefsCache.edit().putBoolean("vibration", value).apply()
+            recordSettingChange("vibration", value.toString())
+        }
 
     var useSearch: Boolean
         get() = prefsCache.getBoolean("use_search", true)
-        set(value) = prefsCache.edit().putBoolean("use_search", value).apply()
+        set(value) {
+            prefsCache.edit().putBoolean("use_search", value).apply()
+            recordSettingChange("use_search", value.toString())
+        }
 
     var bubbleSizeDp: Int
         get() = prefsCache.getInt("bubble_dp", 50).coerceIn(40, 76)
-        set(value) = prefsCache.edit().putInt("bubble_dp", value.coerceIn(40, 76)).apply()
+        set(value) {
+            val v = value.coerceIn(40, 76)
+            prefsCache.edit().putInt("bubble_dp", v).apply()
+            recordSettingChange("bubble_dp", v.toString())
+        }
 
     /** "uk" or "en" */
     var answerLanguage: String
         get() = prefsCache.getString("answer_lang", "uk") ?: "uk"
-        set(value) = prefsCache.edit().putString("answer_lang", value).apply()
+        set(value) {
+            prefsCache.edit().putString("answer_lang", value).apply()
+            recordSettingChange("answer_lang", value)
+        }
 
     var serviceRunning: Boolean
         get() = prefsCache.getBoolean("service_running", false)
@@ -106,17 +174,27 @@ object SettingsStore {
 
     var bubbleAlpha: Float
         get() = prefsCache.getFloat("bubble_alpha", 1f).coerceIn(0.25f, 1f)
-        set(value) = prefsCache.edit().putFloat("bubble_alpha", value.coerceIn(0.25f, 1f)).apply()
+        set(value) {
+            val v = value.coerceIn(0.25f, 1f)
+            prefsCache.edit().putFloat("bubble_alpha", v).apply()
+            recordSettingChange("bubble_alpha", "%.2f".format(v))
+        }
 
     /** "letter" (default), "text" or "both" — what the answer card/pill shows. */
     var answerDisplay: String
         get() = prefsCache.getString("answer_display", "letter") ?: "letter"
-        set(value) = prefsCache.edit().putString("answer_display", value).apply()
+        set(value) {
+            prefsCache.edit().putString("answer_display", value).apply()
+            recordSettingChange("answer_display", value)
+        }
 
     /** Seconds to keep an answer visible; 0 = never auto-hide. */
     var answerHoldSec: Int
         get() = prefsCache.getInt("answer_hold_sec", 10)
-        set(value) = prefsCache.edit().putInt("answer_hold_sec", value).apply()
+        set(value) {
+            prefsCache.edit().putInt("answer_hold_sec", value).apply()
+            recordSettingChange("answer_hold_sec", value.toString())
+        }
 
     /** "light", "dark" or "system" (migrates from the old boolean toggle). */
     var themeMode: String
@@ -127,6 +205,7 @@ object SettingsStore {
                 .putString("theme_mode", value)
                 .putBoolean("theme_dark", value == "dark")
                 .apply()
+            recordSettingChange("theme_mode", value)
         }
 
     // --- Question cache: same question later answers instantly + stably ---
@@ -186,22 +265,36 @@ object SettingsStore {
     /** Filming mode: one fast streaming request, letter in the bubble. */
     var videoMode: Boolean
         get() = prefsCache.getBoolean("video_mode", false)
-        set(value) = prefsCache.edit().putBoolean("video_mode", value).apply()
+        set(value) {
+            prefsCache.edit().putBoolean("video_mode", value).apply()
+            recordSettingChange("video_mode", value.toString())
+        }
 
     /** Stealth: tiny faint bubble, no pill, dimmed card, no vibration. */
     var stealthMode: Boolean
         get() = prefsCache.getBoolean("stealth_mode", false)
-        set(value) = prefsCache.edit().putBoolean("stealth_mode", value).apply()
+        set(value) {
+            prefsCache.edit().putBoolean("stealth_mode", value).apply()
+            recordSettingChange("stealth_mode", value.toString())
+        }
 
     /** App icon variant 0..5 (dark/coral/blue/green/violet/white). */
     var appIcon: Int
         get() = prefsCache.getInt("app_icon", 0).coerceIn(0, 5)
-        set(value) = prefsCache.edit().putInt("app_icon", value.coerceIn(0, 5)).apply()
+        set(value) {
+            val v = value.coerceIn(0, 5)
+            prefsCache.edit().putInt("app_icon", v).apply()
+            recordSettingChange("app_icon", v.toString())
+        }
 
     /** Bubble color scheme index 0..4 (coral/blue/green/violet/mono). */
     var bubbleColor: Int
         get() = prefsCache.getInt("bubble_color", 0).coerceIn(0, 4)
-        set(value) = prefsCache.edit().putInt("bubble_color", value.coerceIn(0, 4)).apply()
+        set(value) {
+            val v = value.coerceIn(0, 4)
+            prefsCache.edit().putInt("bubble_color", v).apply()
+            recordSettingChange("bubble_color", v.toString())
+        }
 
     var installDateMs: Long
         get() {
@@ -273,12 +366,6 @@ object SettingsStore {
 
     fun parseKeys(raw: String): List<String> =
         raw.split('\n', ',', ';').map { it.trim() }.filter { it.isNotBlank() }
-
-    fun mainKeys(): List<String> {
-        val user = parseKeys(userKeysRaw)
-        if (user.isNotEmpty()) return user
-        return parseKeys(BuildConfig.KEYS_FROM_BUILD)
-    }
 
     fun searchKey(): String {
         val user = userSearchKey.trim()

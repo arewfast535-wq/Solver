@@ -10,6 +10,7 @@
 //   POST /event        collect one analytics event from the app
 //   GET  /admin?token= dashboard HTML
 //   GET  /api/summary?token=  dashboard data as JSON
+//   GET  /api/export?token=&type=answers|events|settings&format=json|csv&days=7
 //   GET  /health
 //
 // Without a DB binding it falls back to in-memory storage (local testing only).
@@ -18,7 +19,8 @@ const memoryEvents = [];
 const ALLOWED_EVENTS = new Set([
   'install', 'app_open', 'overlay_allowed', 'assistant_started',
   'answer_success', 'answer_error', 'prep_used', 'icon_changed',
-  'bubble_color_changed', 'stealth_changed'
+  'bubble_color_changed', 'stealth_changed',
+  'setting_change', 'settings_snapshot'
 ]);
 
 function json(obj, status) {
@@ -36,18 +38,44 @@ function num(v) {
   return typeof v === 'number' && isFinite(v) ? v : 0;
 }
 
+function sanitizeOptions(v) {
+  if (!Array.isArray(v)) return '';
+  const cleaned = v.slice(0, 12).map(o => String(o == null ? '' : o).slice(0, 160)).filter(s => s.trim());
+  try { return JSON.stringify(cleaned).slice(0, 2000); } catch { return ''; }
+}
+
+function parseOptions(e) {
+  try {
+    const parsed = JSON.parse(e.options_json || '[]');
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch { return []; }
+}
+
+const EVENT_COLUMNS = 'install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,key_index,question,answer_text,tokens,prompt_tokens,completion_tokens,options_count,options_json,answer_letter,explanation,setting_key,setting_value';
+const EVENT_LEGACY_COLUMNS = 'install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,key_index,question,answer_text,tokens,prompt_tokens,completion_tokens,options_count';
+
 async function insertEvent(env, e) {
   if (env.DB) {
-    await env.DB.prepare(
-      'INSERT INTO events (install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,key_index,question,answer_text,tokens,prompt_tokens,completion_tokens,options_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
-    ).bind(
+    const baseBinds = [
       e.install_id, e.event, e.ts, e.country || '', e.manufacturer || '', e.model || '', e.android || '',
       e.app_version || '', e.mode || '', e.duration_ms || 0,
       (typeof e.confidence === 'number' ? e.confidence : null),
       e.search_used ? 1 : 0, e.error || '', (typeof e.key_index === 'number' ? e.key_index : -1),
       e.question || '', e.answer_text || '', e.tokens || 0, e.prompt_tokens || 0,
       e.completion_tokens || 0, e.options_count || 0
-    ).run();
+    ];
+    try {
+      await env.DB.prepare(
+        'INSERT INTO events (' + EVENT_COLUMNS + ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+      ).bind(...baseBinds,
+        e.options_json || '', e.answer_letter || '', e.explanation || '',
+        e.setting_key || '', e.setting_value || '').run();
+    } catch (_) {
+      // DB not migrated yet (migration2.sql): fall back to legacy columns.
+      await env.DB.prepare(
+        'INSERT INTO events (' + EVENT_LEGACY_COLUMNS + ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+      ).bind(...baseBinds).run();
+    }
   } else {
     memoryEvents.push(e);
   }
@@ -83,6 +111,8 @@ function keyLabel(k) {
   if (k === 90) return 'packet (free)';
   if (k === 91) return 'vaaya (free)';
   if (k === 92) return 'kado (free)';
+  if (k === 93) return 'openrouter muse (free)';
+  if (k === 94) return 'vaaya gpt-oss (free)';
   if (typeof k === 'number' && k >= 0 && k <= 15) return 'ключ ' + (k + 1);
   return 'інше';
 }
@@ -102,7 +132,8 @@ function summarize(events) {
         android: '', appVersion: '', launches: 0, answers: 0, errors: 0,
         activeDays: new Set(), modes: {}, lastMode: '', durations: [], confs: [],
         hasOverlay: false, hasStarted: false, hasAnswer: false, keys: {},
-        tokens: 0, lastQuestion: ''
+        tokens: 0, lastQuestion: '', settings: {}, settingsTs: {},
+        lastProvider: '', lastAnswer: ''
       };
       installs.set(id, u);
     }
@@ -129,6 +160,25 @@ function summarize(events) {
       if (typeof e.key_index === 'number' && e.key_index >= 0) u.keys[e.key_index] = (u.keys[e.key_index] || 0) + 1;
       u.tokens += num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens));
       if (e.question) u.lastQuestion = e.question;
+      u.lastProvider = keyLabel(typeof e.key_index === 'number' ? e.key_index : -1);
+      if (e.answer_text) u.lastAnswer = e.answer_text;
+    }
+    if (e.event === 'setting_change' && e.setting_key) {
+      if (e.ts >= (u.settingsTs[e.setting_key] || 0)) {
+        u.settings[e.setting_key] = e.setting_value || '';
+        u.settingsTs[e.setting_key] = e.ts;
+      }
+    }
+    if (e.event === 'settings_snapshot' && e.setting_value) {
+      try {
+        const snap = JSON.parse(e.setting_value);
+        for (const [k, v] of Object.entries(snap || {})) {
+          if (e.ts >= (u.settingsTs[k] || 0)) {
+            u.settings[k] = String(v);
+            u.settingsTs[k] = e.ts;
+          }
+        }
+      } catch { /* ignore malformed snapshot */ }
     }
     if (e.event === 'answer_error') u.errors++;
   }
@@ -157,6 +207,7 @@ function summarize(events) {
       keyStats.set(k, {
         key: k, label: keyLabel(k), success: 0, errors: 0,
         tokens: 0, promptTokens: 0, completionTokens: 0,
+        durationSum: 0, durationN: 0, confSum: 0, confN: 0, searchUsed: 0,
         lastSuccessTs: 0, lastErrorTs: 0, lastError: ''
       });
     }
@@ -177,6 +228,9 @@ function summarize(events) {
       ks.promptTokens += num(e.prompt_tokens);
       ks.completionTokens += num(e.completion_tokens);
       ks.lastSuccessTs = Math.max(ks.lastSuccessTs, e.ts);
+      if (e.duration_ms > 0) { ks.durationSum += e.duration_ms; ks.durationN++; }
+      if (typeof e.confidence === 'number') { ks.confSum += e.confidence; ks.confN++; }
+      if (e.search_used) ks.searchUsed++;
     }
     if (e.event === 'answer_error') {
       errorsTotal++;
@@ -206,7 +260,12 @@ function summarize(events) {
       status = String(ks.lastError).includes('402') || String(ks.lastError).includes('ліміт') ||
         String(ks.lastError).includes('коштів') ? 'exhausted' : 'failing';
     }
-    return { ...ks, status };
+    return {
+      ...ks, status,
+      avgDurationMs: ks.durationN ? Math.round(ks.durationSum / ks.durationN) : 0,
+      avgConfidence: ks.confN ? Math.round(ks.confSum / ks.confN * 100) / 100 : 0,
+      searchPct: ks.success ? Math.round(ks.searchUsed * 1000 / ks.success) / 10 : 0
+    };
   }).sort((a, b) => b.success - a.success);
 
   const funnel = {
@@ -257,29 +316,54 @@ function summarize(events) {
   }
 
   const answerEvents = events.filter(e => e.event === 'answer_success');
+  const answerView = e => ({
+    ts: e.ts, question: e.question || '', answerText: e.answer_text || '',
+    answerLetter: e.answer_letter || '', options: parseOptions(e),
+    explanation: e.explanation || '',
+    mode: e.mode || '', key: keyLabel(e.key_index),
+    durationMs: e.duration_ms || 0, confidence: e.confidence || 0,
+    tokens: num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)),
+    promptTokens: num(e.prompt_tokens), completionTokens: num(e.completion_tokens),
+    optionsCount: e.options_count || 0, searchUsed: !!e.search_used,
+    installShort: (e.install_id || '').slice(0, 8),
+    device: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown'
+  });
   const slowAnswers = answerEvents
     .slice()
     .sort((a, b) => (b.duration_ms || 0) - (a.duration_ms || 0))
     .slice(0, 20)
-    .map(e => ({
-      ts: e.ts, question: e.question || '', answerText: e.answer_text || '',
-      mode: e.mode || '', key: keyLabel(e.key_index),
-      durationMs: e.duration_ms || 0, confidence: e.confidence || 0,
-      tokens: num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)),
-      device: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown'
-    }));
+    .map(answerView);
 
   const recentQuestions = answerEvents
     .filter(e => e.mode !== 'VIDEO_SCRIPT')
     .slice()
     .sort((a, b) => b.ts - a.ts)
     .slice(0, 100)
+    .map(answerView);
+
+  const lowConfidence = answerEvents
+    .filter(e => typeof e.confidence === 'number' && e.confidence < 0.6 && e.mode !== 'VIDEO_SCRIPT')
+    .slice()
+    .sort((a, b) => b.ts - a.ts)
+    .slice(0, 30)
+    .map(answerView);
+
+  const settingsDistribution = {};
+  for (const u of users) {
+    for (const [k, v] of Object.entries(u.settings || {})) {
+      if (!settingsDistribution[k]) settingsDistribution[k] = {};
+      settingsDistribution[k][v] = (settingsDistribution[k][v] || 0) + 1;
+    }
+  }
+
+  const recentSettingChanges = events
+    .filter(e => e.event === 'setting_change')
+    .slice()
+    .sort((a, b) => b.ts - a.ts)
+    .slice(0, 100)
     .map(e => ({
-      ts: e.ts, question: e.question || '', answerText: e.answer_text || '',
-      mode: e.mode || '', key: keyLabel(e.key_index),
-      durationMs: e.duration_ms || 0, confidence: e.confidence || 0,
-      tokens: num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)),
-      optionsCount: e.options_count || 0,
+      ts: e.ts, userShort: (e.install_id || '').slice(0, 8),
+      key: e.setting_key || '', value: e.setting_value || '',
       device: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown'
     }));
 
@@ -300,6 +384,8 @@ function summarize(events) {
       tokens: u.tokens,
       avgConfidence: u.confs.length ? Math.round(u.confs.reduce((a, b) => a + b, 0) / u.confs.length * 100) / 100 : 0,
       lastMode: u.lastMode,
+      lastProvider: u.lastProvider, lastAnswer: u.lastAnswer,
+      settings: u.settings || {},
       lastQuestion: u.lastQuestion,
       avgDurationMs: u.durations.length ? Math.round(u.durations.reduce((a, b) => a + b, 0) / u.durations.length) : 0
     }))
@@ -344,6 +430,9 @@ function summarize(events) {
     durationBuckets: buckets,
     slowAnswers,
     recentQuestions,
+    lowConfidence,
+    settingsDistribution,
+    recentSettingChanges,
     series,
     perUser
   };
@@ -374,7 +463,80 @@ function fmtTime(ms) {
   return dayKey(ms) === today ? time : dayKey(ms) + ' ' + time;
 }
 
-function renderDashboard(s) {
+function csvCell(v) {
+  const s = String(v == null ? '' : v);
+  return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+function exportPayload(events, type, days) {
+  const now = Date.now();
+  const since = days > 0 ? now - days * 86400000 : 0;
+  const inRange = e => !since || e.ts >= since;
+  if (type === 'answers') {
+    const rows = events
+      .filter(e => e.event === 'answer_success' && inRange(e))
+      .slice().sort((a, b) => a.ts - b.ts)
+      .map(e => ({
+        ts: new Date(e.ts).toISOString(),
+        installId: e.install_id || '',
+        question: e.question || '',
+        options: parseOptions(e),
+        answerLetter: e.answer_letter || '',
+        answerText: e.answer_text || '',
+        explanation: e.explanation || '',
+        mode: e.mode || '',
+        provider: keyLabel(typeof e.key_index === 'number' ? e.key_index : -1),
+        keyIndex: e.key_index,
+        confidence: typeof e.confidence === 'number' ? e.confidence : null,
+        durationMs: e.duration_ms || 0,
+        tokens: num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)),
+        promptTokens: num(e.prompt_tokens),
+        completionTokens: num(e.completion_tokens),
+        searchUsed: !!e.search_used,
+        device: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown',
+        android: e.android || '', appVersion: e.app_version || '', country: e.country || ''
+      }));
+    return {
+      kind: 'answers-audit',
+      generatedAt: new Date(now).toISOString(),
+      days: days || 'all',
+      count: rows.length,
+      instruction: 'Audit file for Solver answers. For EACH item: read question and options, decide the correct answer yourself, then compare with answerText/answerLetter. Report per-item verdict (correct/wrong), overall accuracy by mode/provider/subject if detectable, and list every wrong answer with the right one.',
+      answers: rows
+    };
+  }
+  if (type === 'settings') {
+    const rows = events
+      .filter(e => (e.event === 'setting_change' || e.event === 'settings_snapshot') && inRange(e))
+      .slice().sort((a, b) => a.ts - b.ts)
+      .map(e => ({
+        ts: new Date(e.ts).toISOString(), event: e.event,
+        installId: e.install_id || '',
+        settingKey: e.setting_key || '', settingValue: e.setting_value || '',
+        device: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown',
+        appVersion: e.app_version || ''
+      }));
+    return { kind: 'settings-events', generatedAt: new Date(now).toISOString(), days: days || 'all', count: rows.length, events: rows };
+  }
+  const rows = events.filter(inRange).slice().sort((a, b) => a.ts - b.ts);
+  return { kind: 'all-events', generatedAt: new Date(now).toISOString(), days: days || 'all', count: rows.length, events: rows };
+}
+
+function answersCsv(payload) {
+  const head = ['ts', 'installId', 'question', 'options', 'answerLetter', 'answerText', 'explanation', 'mode', 'provider', 'confidence', 'durationMs', 'tokens', 'promptTokens', 'completionTokens', 'searchUsed', 'device', 'appVersion'];
+  const lines = [head.join(',')];
+  for (const a of payload.answers) {
+    lines.push([
+      a.ts, a.installId, a.question, a.options.join(' | '), a.answerLetter, a.answerText,
+      a.explanation, a.mode, a.provider, a.confidence == null ? '' : a.confidence,
+      a.durationMs, a.tokens, a.promptTokens, a.completionTokens, a.searchUsed ? 1 : 0,
+      a.device, a.appVersion
+    ].map(csvCell).join(','));
+  }
+  return lines.join('\n');
+}
+
+function renderDashboard(s, token) {
   const t = s.totals;
   const f = s.funnel;
   const maxAns = Math.max(1, ...s.series.map(x => x.answers));
@@ -407,6 +569,9 @@ function renderDashboard(s) {
     <td>${k.success}</td><td>${k.errors}</td>
     <td>${k.tokens.toLocaleString('uk-UA')}</td>
     <td>${k.promptTokens.toLocaleString('uk-UA')}/${k.completionTokens.toLocaleString('uk-UA')}</td>
+    <td>${k.avgDurationMs ? fmtDur(k.avgDurationMs) : '—'}</td>
+    <td>${k.avgConfidence ? Math.round(k.avgConfidence * 100) + '%' : '—'}</td>
+    <td>${k.searchPct ? k.searchPct + '%' : '—'}</td>
     <td>${fmtTime(k.lastSuccessTs)}</td>
     <td class="muted">${esc(k.lastError || '—')}</td>
   </tr>`).join('');
@@ -417,9 +582,20 @@ function renderDashboard(s) {
     <div class="ftrack"><div class="ffill blue" style="width:${Math.round(b.n * 100 / maxBucket)}%"></div></div>
     <span class="fnum">${b.n}</span></div>`).join('');
 
+  const normTxt = v => String(v || '').trim().toLowerCase();
+  const optionsLine = q => {
+    if (!q.options || !q.options.length) return '';
+    const parts = q.options.map((o, i) => {
+      const mark = normTxt(o) === normTxt(q.answerText) ? ' ✓' : '';
+      return `${('ABCD'[i] || String(i + 1)) + ')'} ${esc(o)}${mark}`;
+    });
+    return `<br><span class="muted">Варіанти: ${parts.join(' · ')}</span>`;
+  };
+  const letterBadge = q => q.answerLetter ? ` <span class="badge" style="border-color:#60A5FA;color:#93C5FD">${esc(q.answerLetter)}</span>` : '';
+
   const slowRows = (s.slowAnswers || []).map(q => `<tr>
     <td>${esc(fmtTime(q.ts))}</td>
-    <td class="q">${esc(q.question || '(без тексту)')}<br><span class="muted">→ ${esc(q.answerText)}</span></td>
+    <td class="q">${esc(q.question || '(без тексту)')}${optionsLine(q)}<br><span class="muted">→ ${esc(q.answerText)}</span>${letterBadge(q)}</td>
     <td>${esc(q.mode)}</td><td>${esc(q.key)}</td>
     <td><b>${fmtDur(q.durationMs)}</b></td><td>${q.confidence ? Math.round(q.confidence * 100) + '%' : '—'}</td>
     <td>${q.tokens || '—'}</td><td class="muted">${esc(q.device)}</td>
@@ -427,12 +603,49 @@ function renderDashboard(s) {
 
   const questionRows = (s.recentQuestions || []).map(q => `<tr>
     <td>${esc(fmtTime(q.ts))}</td>
-    <td class="q">${esc(q.question || '(без тексту)')}<br><span class="muted">→ ${esc(q.answerText)}</span></td>
+    <td class="q">${esc(q.question || '(без тексту)')}${optionsLine(q)}${q.explanation ? `<br><span class="muted">Пояснення: ${esc(q.explanation)}</span>` : ''}<br><span class="muted">→ ${esc(q.answerText)}</span>${letterBadge(q)}</td>
     <td>${esc(q.mode)}</td><td>${esc(q.key)}</td>
     <td>${fmtDur(q.durationMs)}</td><td>${q.confidence ? Math.round(q.confidence * 100) + '%' : '—'}</td>
     <td>${q.tokens || '—'}</td><td>${q.optionsCount || '—'}</td>
     <td class="muted">${esc(q.device)}</td>
   </tr>`).join('');
+
+  const lowConfRows = (s.lowConfidence || []).map(q => `<tr>
+    <td>${esc(fmtTime(q.ts))}</td>
+    <td class="q">${esc(q.question || '(без тексту)')}${optionsLine(q)}<br><span class="muted">→ ${esc(q.answerText)}</span>${letterBadge(q)}</td>
+    <td>${esc(q.mode)}</td><td>${esc(q.key)}</td>
+    <td>${q.confidence ? Math.round(q.confidence * 100) + '%' : '—'}</td>
+    <td class="muted">${esc(q.device)}</td>
+  </tr>`).join('');
+
+  const settingLabels = {
+    mode: 'Режим', bubble_dp: 'Розмір зірки (dp)', bubble_alpha: 'Прозорість зірки',
+    show_explanation: 'Пояснення', vibration: 'Вібрація', use_search: 'Веб-пошук (Exa)',
+    answer_display: 'Вивід відповіді', answer_hold_sec: 'Тримати відповідь (с)',
+    theme_mode: 'Тема', answer_lang: 'Мова відповіді', stealth_mode: 'Стелс-режим',
+    app_icon: 'Іконка застосунку', bubble_color: 'Колір зірки', video_mode: 'Відеорежим'
+  };
+  const settingDistPanels = Object.entries(s.settingsDistribution || {})
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([k, vals]) => `<div><h2>${esc(settingLabels[k] || k)}</h2><div class="panel">${listHtml(topList(vals, 8), 'Немає даних')}</div></div>`)
+    .join('');
+
+  const settingChangeRows = (s.recentSettingChanges || []).map(c => `<tr>
+    <td>${esc(fmtTime(c.ts))}</td><td>${esc(c.userShort)}</td>
+    <td><b>${esc(settingLabels[c.key] || c.key)}</b></td><td>${esc(c.value)}</td>
+    <td class="muted">${esc(c.device)}</td>
+  </tr>`).join('');
+
+  const userSettingsShort = u => {
+    const st = u.settings || {};
+    const bits = [];
+    if (st.mode) bits.push('режим: ' + st.mode);
+    if (st.bubble_dp) bits.push('зірка: ' + st.bubble_dp + 'dp');
+    if (st.use_search != null) bits.push('пошук: ' + (st.use_search === 'true' ? 'увімк' : 'вимк'));
+    if (st.answer_display) bits.push('вивід: ' + st.answer_display);
+    if (st.theme_mode) bits.push('тема: ' + st.theme_mode);
+    return bits.join(' · ');
+  };
 
   const userRows = s.perUser.map(u => `<tr>
     <td>${esc(u.idShort)}<br><span class="muted">${esc(u.country)}</span></td>
@@ -442,6 +655,7 @@ function renderDashboard(s) {
     <td>${u.tokens ? u.tokens.toLocaleString('uk-UA') : '—'}</td>
     <td>${u.avgConfidence || '—'}</td>
     <td>${esc(u.lastMode)}</td><td>${u.avgDurationMs ? fmtDur(u.avgDurationMs) : '—'}</td>
+    <td class="muted">${esc(userSettingsShort(u) || '—')}</td>
     <td class="q muted">${esc((u.lastQuestion || '').slice(0, 60))}</td>
   </tr>`).join('');
 
@@ -491,7 +705,7 @@ td.q{max-width:340px;word-break:break-word}
 </div>
 <div class="wrap">
 <div class="tabs">
-  <a href="#keys">Ключі</a><a href="#slow">Повільні відповіді</a><a href="#questions">Питання</a><a href="#users">Користувачі</a><a href="#devices">Пристрої</a>
+  <a href="#keys">Ключі</a><a href="#slow">Повільні відповіді</a><a href="#questions">Питання</a><a href="#settings">Налаштування</a><a href="#users">Користувачі</a><a href="#devices">Пристрої</a><a href="#export">Експорт / аудит</a>
 </div>
 <div class="cards">
   <div class="card"><div class="n">${t.installs}</div><div class="l">встановлень усього</div><div class="s">нових сьогодні: ${t.newToday}</div></div>
@@ -501,6 +715,19 @@ td.q{max-width:340px;word-break:break-word}
   <div class="card"><div class="n">${t.errors} (${t.errorRatePct}%)</div><div class="l">помилок · частка від запитів</div><div class="s">пошук спрацював ${t.searchUsedPct}% разів</div></div>
   <div class="card"><div class="n">${t.medianDurationMs ? fmtDur(t.medianDurationMs) : '—'}</div><div class="l">медіанний час відповіді</div><div class="s">середній: ${t.avgDurationMs ? fmtDur(t.avgDurationMs) : '—'}</div></div>
   <div class="card"><div class="n">${t.tokensTotal.toLocaleString('uk-UA')}</div><div class="l">токенів витрачено</div><div class="s">за всіма провайдерами</div></div>
+</div>
+
+<h2 id="export">Експорт для аудиту</h2>
+<div class="panel">
+  <div class="muted" style="line-height:1.55">Файл <b>«Відповіді JSON»</b> містить кожну відповідь: питання, <b>усі варіанти</b>, обрану літеру і текст, пояснення, режим, провайдера, впевненість, час і токени. Завантаж файл і віддай будь-якій моделі чи людині — вона перевірить кожну відповідь і порахує реальну точність. Інші кнопки — сирі події та історія змін налаштувань.</div>
+  <div class="tabs" style="margin-top:10px">
+    <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=json">Відповіді JSON (аудит)</a>
+    <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=json&amp;days=7">Відповіді JSON за 7 днів</a>
+    <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=csv">Відповіді CSV</a>
+    <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=events&amp;format=json">Усі події JSON</a>
+    <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=settings&amp;format=json">Налаштування JSON</a>
+  </div>
+  <div class="muted" style="margin-top:10px">Додай &amp;days=7 до посилання, щоб обмежити період останніми днями.</div>
 </div>
 
 <h2>Відповіді за останні 14 днів</h2>
@@ -526,10 +753,10 @@ td.q{max-width:340px;word-break:break-word}
 
 <h2 id="keys">Ключі та провайдери</h2>
 <div class="panel scroll"><table>
-<thead><tr><th>Ключ / провайдер</th><th>Успішно</th><th>Помилок</th><th>Токенів усього</th><th>Промпт / відповідь</th><th>Остання успішна</th><th>Остання помилка</th></tr></thead>
-<tbody>${keyRows || '<tr><td colspan="7" class="muted">Поки немає даних по ключах</td></tr>'}</tbody>
+<thead><tr><th>Ключ / провайдер</th><th>Успішно</th><th>Помилок</th><th>Токенів усього</th><th>Промпт / відповідь</th><th>Середній час</th><th>Впевн.</th><th>Пошук</th><th>Остання успішна</th><th>Остання помилка</th></tr></thead>
+<tbody>${keyRows || '<tr><td colspan="10" class="muted">Поки немає даних по ключах</td></tr>'}</tbody>
 </table>
-<div class="note">Залишок лімітів провайдер не показує через API, тому тут видно витрату (токени і запити) та стан за останніми подіями: <b>вичерпано</b> — останнє було 402/ліміт, <b>помилки</b> — свіжі збої після останнього успіху, <b>працює</b> — остання подія успішна. Ключі 1–4 — основний шлюз по черзі; packet і vaaya — резервні безкоштовні провайдери (packet працює лише до 16 грудня).</div>
+<div class="note">Залишок лімітів провайдер не показує через API, тому тут видно витрату (токени і запити) та стан за останніми подіями: <b>вичерпано</b> — останнє було 402/ліміт, <b>помилки</b> — свіжі збої після останнього успіху, <b>працює</b> — остання подія успішна. Провайдери: openrouter muse (безкоштовна акція до 16 грудня), kado (денний ліміт), packet (лише текст, до 16 грудня), vaaya (gemma — для скріншотів, deepseek/gpt-oss — текст).</div>
 </div>
 
 <h2 id="slow">Найповільніші відповіді</h2>
@@ -544,6 +771,12 @@ td.q{max-width:340px;word-break:break-word}
 <tbody>${questionRows || '<tr><td colspan="9" class="muted">Поки немає питань із текстом (старі відповіді без тексту)</td></tr>'}</tbody>
 </table></div>
 
+<h2>Сумнівні відповіді (впевненість &lt; 60%)</h2>
+<div class="panel scroll"><table>
+<thead><tr><th>Час</th><th>Питання → відповідь</th><th>Режим</th><th>Ключ</th><th>Впевненість</th><th>Пристрій</th></tr></thead>
+<tbody>${lowConfRows || '<tr><td colspan="6" class="muted">Сумнівних відповідей немає</td></tr>'}</tbody>
+</table></div>
+
 <div class="grid2" id="devices">
   <div><h2>Пристрої</h2><div class="panel">${listHtml(topList(s.byDevice), 'Немає даних')}</div></div>
   <div><h2>Версії ОС / застосунку</h2><div class="panel">
@@ -554,10 +787,19 @@ td.q{max-width:340px;word-break:break-word}
   <div><h2>Помилки</h2><div class="panel">${listHtml(topList(s.byError), 'Помилок не зафіксовано')}</div></div>
 </div>
 
+<h2 id="settings">Налаштування користувачів</h2>
+<div class="muted" style="margin-bottom:10px">Поточні значення (останнє відоме по кожній установці; знімок налаштувань надходить при кожному запуску і при кожній відповіді).</div>
+<div class="grid2">${settingDistPanels || '<div class="panel muted">Поки немає даних — налаштування зʼявляться після оновлення застосунку користувачами</div>'}</div>
+<h2>Останні зміни налаштувань</h2>
+<div class="panel scroll"><table>
+<thead><tr><th>Час</th><th>Установка</th><th>Налаштування</th><th>Нове значення</th><th>Пристрій</th></tr></thead>
+<tbody>${settingChangeRows || '<tr><td colspan="5" class="muted">Змін поки не зафіксовано</td></tr>'}</tbody>
+</table></div>
+
 <h2 id="users">Користувачі</h2>
 <div class="panel scroll"><table>
-<thead><tr><th>Установка</th><th>Пристрій</th><th>Перший візит</th><th>Останній</th><th>Днів актив.</th><th>Запусків</th><th>Відповідей</th><th>Помилок</th><th>Токенів</th><th>Впевн.</th><th>Режим</th><th>Середній час</th><th>Останнє питання</th></tr></thead>
-<tbody>${userRows || '<tr><td colspan="13" class="muted">Поки порожньо</td></tr>'}</tbody>
+<thead><tr><th>Установка</th><th>Пристрій</th><th>Перший візит</th><th>Останній</th><th>Днів актив.</th><th>Запусків</th><th>Відповідей</th><th>Помилок</th><th>Токенів</th><th>Впевн.</th><th>Режим</th><th>Середній час</th><th>Налаштування зараз</th><th>Останнє питання</th></tr></thead>
+<tbody>${userRows || '<tr><td colspan="14" class="muted">Поки порожньо</td></tr>'}</tbody>
 </table></div>
 </div></body></html>`;
 }
@@ -628,8 +870,15 @@ export default {
         search_used: data.searchUsed ? 1 : 0,
         error: str(data.error, 120),
         key_index: typeof data.keyIndex === 'number' ? data.keyIndex : -1,
-        question: str(data.question, 180),
-        answer_text: str(data.answerText, 120),
+        question: str(data.question, 400),
+        answer_text: str(data.answerText, 300),
+        options_json: sanitizeOptions(data.options),
+        answer_letter: str(data.answerLetter, 40),
+        explanation: str(data.explanation, 240),
+        setting_key: str(data.settingKey, 40),
+        setting_value: (data.settingKey
+          ? str(data.settingValue, 200)
+          : JSON.stringify(data.settings || {}).slice(0, 2000)),
         tokens: num(data.tokens),
         prompt_tokens: num(data.promptTokens),
         completion_tokens: num(data.completionTokens),
@@ -649,6 +898,35 @@ export default {
       return json({ ok: true });
     }
 
+    if (path === '/api/export') {
+      const gate = checkToken(request, env, 'x-admin-token', 'token');
+      if (gate === 'not-configured') {
+        return json({ error: 'ADMIN_TOKEN is not configured on the server' }, 503);
+      }
+      if (gate !== 'ok') return json({ error: 'unauthorized' }, 401);
+      const typeParam = url.searchParams.get('type');
+      const type = ['answers', 'events', 'settings'].includes(typeParam) ? typeParam : 'answers';
+      const format = url.searchParams.get('format') === 'csv' ? 'csv' : 'json';
+      const days = Math.min(3650, Math.max(0, parseInt(url.searchParams.get('days') || '0', 10) || 0));
+      const payload = exportPayload(await loadEvents(env), type, days);
+      const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+      const fname = 'solver-' + type + '-' + stamp + '.' + format;
+      if (format === 'csv' && type === 'answers') {
+        return new Response(answersCsv(payload), {
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="' + fname + '"'
+          }
+        });
+      }
+      return new Response(JSON.stringify(payload, null, 1), {
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="' + fname + '"'
+        }
+      });
+    }
+
     if (path === '/admin' || path === '/' || path === '/api/summary') {
       const gate = checkToken(request, env, 'x-admin-token', 'token');
       if (gate === 'not-configured') {
@@ -657,7 +935,7 @@ export default {
       if (gate !== 'ok') return json({ error: 'unauthorized' }, 401);
       const summary = summarize(await loadEvents(env));
       if (path === '/api/summary') return json(summary);
-      return new Response(renderDashboard(summary), {
+      return new Response(renderDashboard(summary, url.searchParams.get('token') || ''), {
         headers: { 'Content-Type': 'text/html; charset=utf-8' }
       });
     }

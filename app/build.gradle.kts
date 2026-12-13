@@ -20,15 +20,6 @@ fun loadEnvFile(): Map<String, String> {
 }
 
 val env = loadEnvFile()
-val deepSeekKeysFromBuild = (1..16)
-    .mapNotNull { i ->
-        env.filterKeys {
-            it.equals("DeepSeek$i", ignoreCase = true) ||
-                it.equals("DEEPSEEK_API_KEY_$i", ignoreCase = true)
-        }.values.firstOrNull()
-    }
-    .filter { it.isNotBlank() }
-    .joinToString(",")
 val exaKeyFromBuild = env.entries.firstOrNull {
     it.key.equals("EXA_API_KEY", ignoreCase = true) || it.key.equals("Exa", ignoreCase = true)
 }?.value?.trim().orEmpty()
@@ -46,7 +37,6 @@ android {
         versionCode = 3
         versionName = "1.2"
 
-        buildConfigField("String", "KEYS_FROM_BUILD", deepSeekKeysFromBuild.asBuildConfigString())
         buildConfigField("String", "SEARCH_KEY_FROM_BUILD", exaKeyFromBuild.asBuildConfigString())
         buildConfigField("boolean", "VIDEO_SECTION", "true")
         buildConfigField(
@@ -58,12 +48,8 @@ android {
             (env["TG_CHAT_ID"] ?: "").asBuildConfigString()
         )
         buildConfigField(
-            "String", "MODEL_API_BASE_URL",
-            (env["DEEPSEEK_BASE_URL"] ?: "").asBuildConfigString()
-        )
-        buildConfigField(
-            "String", "MODEL_NAME",
-            (env["DEEPSEEK_MODEL"] ?: "").asBuildConfigString()
+            "String", "OPENROUTER_API_KEY",
+            (env["OPENROUTER_API_KEY"] ?: "").asBuildConfigString()
         )
         buildConfigField(
             "String", "UPDATE_URL",

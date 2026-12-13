@@ -34,6 +34,8 @@ data class CorrectAnswer(
 data class AnalysisResult(
     val question: String = "",
     val answers: List<CorrectAnswer> = emptyList(),
+    /** Every visible option text in order (for answer auditing in stats). */
+    val options: List<String> = emptyList(),
     val explanation: String = "",
     val confidence: Double = 0.0,
     val needsSearch: Boolean = false,

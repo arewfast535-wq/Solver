@@ -18,16 +18,11 @@ class AiException(message: String) : Exception(message)
  */
 object AiClient {
 
-    // Provider endpoint/model are configurable via .env (DEEPSEEK_BASE_URL /
-    // DEEPSEEK_MODEL); defaults point at the zro.moonmath.ai gateway.
-    private val MODEL: String =
-        BuildConfig.MODEL_NAME.trim().ifBlank { "deepseek-v4.1-flash" }
-    private val ENDPOINT: String =
-        BuildConfig.MODEL_API_BASE_URL.trim()
-            .ifBlank { "https://zro.moonmath.ai/v1/chat/completions" }
-            .let {
-                if (it.endsWith("/chat/completions")) it else it.trimEnd('/') + "/chat/completions"
-            }
+    // The former primary gateway (zro.moonmath.ai) removed its free tier and
+    // was dropped entirely. Requests now go through the free-provider chain
+    // in postChain(); the "model" in request bodies is only a placeholder
+    // overwritten per provider.
+    private const val MODEL = "solver"
     private const val USER_AGENT = "Solver/1.0 (Android)"
 
     private val http = OkHttpClient.Builder()
@@ -49,7 +44,8 @@ object AiClient {
 
     /**
      * Provider code of the last successful request for statistics:
-     * 0..3 primary gateway keys, 90 packet, 91 vaaya, -1 unknown/scripted.
+     * 90 packet, 91 vaaya, 92 kado, 93 openrouter, 94 vaaya gpt-oss,
+     * -1 unknown/scripted.
      */
     @Volatile
     var lastProviderCode: Int = -1
@@ -103,8 +99,7 @@ object AiClient {
         previousJson: String? = null,
         includeImage: Boolean? = null
     ): AnalysisResult {
-        val keys = SettingsStore.mainKeys()
-        if (keys.isEmpty()) {
+        if (!hasProviderKey()) {
             throw AiException("Немає ключа доступу.")
         }
         val langName = if (languageCode == "en") "English" else "Ukrainian"
@@ -131,7 +126,8 @@ object AiClient {
         val system = buildString {
             append("You are a precise visual assistant for a quiz or test shown on a phone screenshot. ")
             append("Reply with ONE JSON object only, no markdown, no extra text. ")
-            append("Schema: {\"question\":string,\"answers\":[{\"text\":string,\"letter\":string,\"x\":int,\"y\":int,\"w\":int,\"h\":int,\"input\":boolean}],\"explanation\":string,\"confidence\":number,\"needs_search\":boolean,\"search_query\":string}. ")
+            append("Schema: {\"question\":string,\"options\":[string],\"answers\":[{\"text\":string,\"letter\":string,\"x\":int,\"y\":int,\"w\":int,\"h\":int,\"input\":boolean}],\"explanation\":string,\"confidence\":number,\"needs_search\":boolean,\"search_query\":string}. ")
+            append("options: EVERY visible answer option text in order, exactly as shown (for typed-input tasks an empty list). ")
             append("Coordinates x,y,w,h are normalized 0..1000 relative to the whole image; x,y is the top-left corner of the correct option. ")
             append("The box must enclose the entire visible answer option row (its text and radio/checkbox area), with a small margin. ")
             append("Estimate coordinates by dividing the image into tenths: x=0 is the left edge, x=1000 the right edge; same for y (0 top, 1000 bottom). ")
@@ -148,6 +144,7 @@ object AiClient {
             append("explanation: at most 25 words, in $langName, simple and clear. ")
             append("confidence: honest 0..1. ")
             append("needs_search: true only if you are genuinely unsure about a factual detail and a web search could decide it; then search_query is one short self-contained query. Otherwise false. ")
+            append("Ukrainian-language traps: word stress, apostrophe placement, и vs і, soft sign, -ться/-шся endings — if any of these is the point of the question and you are not fully certain, lower confidence and set needs_search=true. ")
             append("Think carefully before choosing coordinates.")
         }
 
@@ -191,32 +188,20 @@ object AiClient {
             .put("messages", messages)
             .put("stream", false)
 
-        when (mode) {
-            AssistMode.FAST -> {
-                body.put("thinking", JSONObject().put("type", "disabled"))
-                body.put("temperature", 0.2)
-                body.put("max_tokens", 700)
+        // Modes differ by token budget (and by how AssistantService escalates);
+        // all free providers run non-thinking, so no thinking fields are sent.
+        body.put("temperature", 0.2)
+        body.put(
+            "max_tokens", when (mode) {
+                AssistMode.FAST -> 700
+                AssistMode.BALANCED -> 900
+                AssistMode.AUTO -> 1200
+                AssistMode.MAX -> 1600
             }
-            AssistMode.BALANCED -> {
-                body.put("thinking", JSONObject().put("type", "enabled"))
-                body.put("reasoning_effort", "low")
-                body.put("max_tokens", 1500)
-            }
-            AssistMode.AUTO -> {
-                // Used for the escalated second pass in Auto mode.
-                body.put("thinking", JSONObject().put("type", "enabled"))
-                body.put("reasoning_effort", "high")
-                body.put("max_tokens", 3000)
-            }
-            AssistMode.MAX -> {
-                body.put("thinking", JSONObject().put("type", "enabled"))
-                body.put("reasoning_effort", "max")
-                body.put("max_tokens", 4500)
-            }
-        }
+        )
 
-        val raw = postWithRotation(
-            keys, body.toString(), withImage,
+        val raw = postChain(
+            body.toString(), withImage,
             accept = { rawText ->
                 try {
                     parseResult(rawText)
@@ -231,9 +216,11 @@ object AiClient {
 
     fun searchWeb(query: String, apiKey: String): String {
         if (apiKey.isBlank()) throw AiException("Пошук недоступний: немає ключа пошуку.")
+        // Token economy: 2 short results are enough to settle a disputed
+        // fact; the text is fed into a second model call, so keep it tight.
         val payload = JSONObject()
             .put("query", query)
-            .put("numResults", 3)
+            .put("numResults", 2)
             .put("type", "auto")
             .put("contents", JSONObject().put("highlights", true))
 
@@ -253,12 +240,12 @@ object AiClient {
             val root = JSONObject(text)
             val results = root.optJSONArray("results") ?: return@use "No results."
             val sb = StringBuilder()
-            for (i in 0 until results.length()) {
+            for (i in 0 until minOf(results.length(), 2)) {
                 val r = results.optJSONObject(i) ?: continue
                 sb.append("- ").append(r.optString("title", "")).append('\n')
                 val highlights = r.optJSONArray("highlights")
                 val hlText = if (highlights != null) {
-                    (0 until minOf(highlights.length(), 3))
+                    (0 until minOf(highlights.length(), 2))
                         .joinToString("\n") { highlights.optString(it, "") }
                 } else {
                     ""
@@ -266,55 +253,73 @@ object AiClient {
                 val snippet = hlText.ifBlank {
                     r.optString("text", "").ifBlank { r.optString("snippet", "") }
                 }
-                if (snippet.isNotBlank()) sb.append(snippet.take(1000)).append('\n')
-                val url = r.optString("url", "")
-                if (url.isNotBlank()) sb.append(url).append('\n')
+                if (snippet.isNotBlank()) sb.append(snippet.take(550)).append('\n')
                 sb.append('\n')
             }
-            sb.toString().ifBlank { "No results." }
+            sb.toString().take(1800).ifBlank { "No results." }
         }
     }
 
-    // When the primary gateway reports 402 (credits exhausted on all keys),
-    // skip it for a while instead of burning seconds on dead attempts.
-    @Volatile
-    private var primaryDownUntilMs: Long = 0
+    // Providers that reported a daily/quota limit in this process are skipped
+    // until their reset instead of burning seconds on every request.
+    private val providerDownUntil = mutableMapOf<Int, Long>()
 
-    // Keys that reported 402 in this process: skipped without an HTTP attempt
-    // so repeated questions go straight to the fallback instead of re-trying
-    // dead keys every time.
-    private val primaryDeadKeys = mutableSetOf<Int>()
-
-    private fun isPrimaryKeyDead(idx: Int): Boolean =
-        synchronized(primaryDeadKeys) { primaryDeadKeys.contains(idx) }
-
-    private fun markPrimaryKeyDead(idx: Int, total: Int) {
-        val allDead = synchronized(primaryDeadKeys) {
-            primaryDeadKeys.add(idx)
-            total > 0 && primaryDeadKeys.size >= total
-        }
-        if (allDead) {
-            primaryDownUntilMs = System.currentTimeMillis() + 30 * 60 * 1000L
-        }
+    private fun providerDown(code: Int): Boolean = synchronized(providerDownUntil) {
+        (providerDownUntil[code] ?: 0L) > System.currentTimeMillis()
     }
 
-    private fun postWithRotation(
-        keys: List<String>,
+    private fun markProviderDown(code: Int, untilMs: Long) {
+        synchronized(providerDownUntil) { providerDownUntil[code] = untilMs }
+    }
+
+    private fun hasProviderKey(): Boolean =
+        BuildConfig.OPENROUTER_API_KEY.isNotBlank() ||
+            BuildConfig.KADO_API_KEY.isNotBlank() ||
+            BuildConfig.PACKET_API_KEY.isNotBlank() ||
+            BuildConfig.VAAYA_API_KEY.isNotBlank()
+
+    /** OpenRouter free promo for Muse Ember ends Dec 16, 2026 10:59 MSK (07:59 UTC). */
+    private fun openRouterStillFree(): Boolean = try {
+        System.currentTimeMillis() < java.time.Instant.parse("2026-12-16T07:59:00Z").toEpochMilli()
+    } catch (_: Exception) {
+        true
+    }
+
+    private fun nextUtcMidnightMs(): Long =
+        java.time.LocalDate.now(java.time.ZoneOffset.UTC).plusDays(1)
+            .atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
+
+    /**
+     * Free-provider chain. Order: OpenRouter Muse (temporary promo, vision),
+     * Kado (vision+text, daily quota), Packet (text only, temporary),
+     * Vaaya (Gemma vision / fast text). First usable answer wins.
+     */
+    private fun postChain(
         bodyJson: String,
         withImage: Boolean = false,
         accept: (String) -> Boolean = { true }
     ): String {
-        try {
-            if (System.currentTimeMillis() < primaryDownUntilMs) {
-                throw AiException("Основний сервіс тимчасово недоступний (ліміт ключів).")
+        var lastError: AiException? = null
+
+        val orKey = BuildConfig.OPENROUTER_API_KEY.trim()
+        if (orKey.isNotBlank() && openRouterStillFree() && !providerDown(93)) {
+            try {
+                return postFallback(
+                    orKey, bodyJson,
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    "meta/muse-ember-1.1:free",
+                    93,
+                    omitThinking = true,
+                    accept = accept,
+                    minMaxTokens = 1200
+                )
+            } catch (e: AiException) {
+                lastError = e
             }
-            return postPrimaryWithRotation(keys, bodyJson, accept)
-        } catch (primaryError: AiException) {
-            // Fallback providers (free tiers), in order: Kado (text+vision,
-            // temporary until Dec 16), Packet (text only, temporary until
-            // Dec 16), Vaaya (Gemma vision / DeepSeek text).
-            val kadoKey = BuildConfig.KADO_API_KEY.trim()
-            if (kadoKey.isNotBlank() && packetStillFree()) {
+        }
+
+        val kadoKey = BuildConfig.KADO_API_KEY.trim()
+        if (kadoKey.isNotBlank() && !providerDown(92)) {
                 try {
                     return postFallback(
                         kadoKey, bodyJson,
@@ -325,12 +330,14 @@ object AiClient {
                         omitThinking = true,
                         accept = accept
                     )
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    lastError = e as? AiException
+                        ?: AiException(e.message ?: "Резервний сервіс недоступний.")
                 }
             }
-            if (!withImage) {
-                val packetKey = BuildConfig.PACKET_API_KEY.trim()
-                if (packetKey.isNotBlank() && packetStillFree()) {
+        if (!withImage) {
+            val packetKey = BuildConfig.PACKET_API_KEY.trim()
+            if (packetKey.isNotBlank() && packetStillFree() && !providerDown(90)) {
                     try {
                         return postFallback(
                             packetKey, bodyJson,
@@ -339,18 +346,22 @@ object AiClient {
                             90,
                             accept = accept
                         )
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        lastError = e as? AiException
+                            ?: AiException(e.message ?: "Резервний сервіс недоступний.")
                     }
                 }
             }
-            val fbKey = BuildConfig.VAAYA_API_KEY.trim()
-            if (fbKey.isBlank()) throw primaryError
+        val fbKey = BuildConfig.VAAYA_API_KEY.trim()
+        if (fbKey.isNotBlank() && !providerDown(91)) {
             try {
                 return postVaaya(fbKey, bodyJson, withImage, accept)
-            } catch (_: Exception) {
-                throw primaryError
+            } catch (e: Exception) {
+                lastError = e as? AiException
+                    ?: AiException(e.message ?: "Резервний сервіс недоступний.")
             }
         }
+        throw lastError ?: AiException("Не вдалося отримати відповідь. Спробуйте ще раз.")
     }
 
     private fun sha256Hex(s: String): String {
@@ -372,20 +383,41 @@ object AiClient {
         withImage: Boolean,
         accept: (String) -> Boolean = { true }
     ): String {
-        // Vision-capable free model for screenshots; fast text model otherwise.
+        // Benchmarked on 61 school questions (grades 7-11): DeepSeek text
+        // 60/61 at ~1.1s median beat GPT-OSS-120B (60/61 but ~2.4s and 2x
+        // tokens), so GPT-OSS is only a failure-path retry. Gemma is the
+        // vision model despite weaker text accuracy (55/61).
         val model = if (withImage) {
             "google/gemma-4-26b-a4b-it:free"
         } else {
             "deepseek/deepseek-v4-flash:free"
         }
-        return postFallback(
-            key, bodyJson, "https://vaaya.ai/api/llm/v1/chat/completions", model, 91,
-            accept = accept
-        )
+        try {
+            return postFallback(
+                key, bodyJson, "https://vaaya.ai/api/llm/v1/chat/completions", model, 91,
+                accept = accept
+            )
+        } catch (e: AiException) {
+            if (!withImage) {
+                try {
+                    return postFallback(
+                        key, bodyJson, "https://vaaya.ai/api/llm/v1/chat/completions",
+                        "openai/gpt-oss-120b:free", 94,
+                        accept = accept
+                    )
+                } catch (_: Exception) {
+                }
+            }
+            throw e
+        }
     }
 
-    // Free-tier fallbacks rate-limit concurrent requests; serialize them.
-    private val fallbackLock = Any()
+    // Free-tier providers rate-limit concurrent requests; serialize per
+    // provider (different providers may still run in parallel).
+    private val providerLocks = mutableMapOf<Int, Any>()
+
+    private fun providerLock(code: Int): Any =
+        synchronized(providerLocks) { providerLocks.getOrPut(code) { Any() } }
 
     private fun postFallback(
         key: String,
@@ -395,9 +427,10 @@ object AiClient {
         providerCode: Int,
         safetyId: String? = null,
         omitThinking: Boolean = false,
-        accept: (String) -> Boolean = { true }
-    ): String = synchronized(fallbackLock) {
-        postFallbackInner(key, bodyJson, endpoint, model, providerCode, safetyId, omitThinking, accept)
+        accept: (String) -> Boolean = { true },
+        minMaxTokens: Int = 0
+    ): String = synchronized(providerLock(providerCode)) {
+        postFallbackInner(key, bodyJson, endpoint, model, providerCode, safetyId, omitThinking, accept, minMaxTokens)
     }
 
     private fun postFallbackInner(
@@ -408,7 +441,8 @@ object AiClient {
         providerCode: Int,
         safetyId: String? = null,
         omitThinking: Boolean = false,
-        accept: (String) -> Boolean = { true }
+        accept: (String) -> Boolean = { true },
+        minMaxTokens: Int = 0
     ): String {
         val obj = JSONObject(bodyJson)
         obj.put("model", model)
@@ -423,6 +457,10 @@ object AiClient {
             obj.put("thinking", JSONObject().put("type", "disabled"))
         }
         obj.put("stream", false)
+        if (minMaxTokens > 0 && obj.optInt("max_tokens", 0) < minMaxTokens) {
+            // Reasoning models can burn the whole budget before answering.
+            obj.put("max_tokens", minMaxTokens)
+        }
         val vaayaBody = obj.toString()
         var lastError: String? = null
         for (attempt in 0 until 2) {
@@ -451,11 +489,22 @@ object AiClient {
                         return content
                     }
                     lastError = errorDetail(text, response.code)
-                    if (response.code == 429 && attempt == 0) {
-                        try { Thread.sleep(3000) } catch (_: InterruptedException) {}
-                    } else {
-                        throw AiException(lastError ?: "Резервний сервіс відповів з помилкою ${response.code}.")
+                    if (response.code == 429) {
+                        // Fail fast to the next provider instead of sleeping and
+                        // retrying a quota-exhausted one; remember the quota
+                        // reset so later requests skip this provider entirely.
+                        val daily = text.contains("daily", ignoreCase = true) ||
+                            text.contains("allowance", ignoreCase = true)
+                        val now = System.currentTimeMillis()
+                        val until = when {
+                            daily -> nextUtcMidnightMs()
+                            providerCode == 91 -> now + 70_000L
+                            else -> now + 5 * 60_000L
+                        }
+                        markProviderDown(providerCode, until)
+                        throw AiException(lastError ?: "Забагато запитів. Зачекайте кілька секунд і натисніть ще раз.")
                     }
+                    throw AiException(lastError ?: "Резервний сервіс відповів з помилкою ${response.code}.")
                 }
             } catch (e: AiException) {
                 throw e
@@ -463,100 +512,6 @@ object AiClient {
                 lastError = "Немає з'єднання. Перевірте інтернет і спробуйте ще раз."
                 if (attempt == 1) throw AiException(lastError!!)
                 try { Thread.sleep(800) } catch (_: InterruptedException) {}
-            }
-        }
-        throw AiException(lastError ?: "Не вдалося отримати відповідь. Спробуйте ще раз.")
-    }
-
-    private fun postPrimaryWithRotation(
-        keys: List<String>,
-        bodyJson: String,
-        accept: (String) -> Boolean = { true }
-    ): String {
-        var lastError: String? = null
-        val start = SettingsStore.keyIndex.mod(keys.size.coerceAtLeast(1))
-        // With several keys: rotate to the next key on 401/402/403/429 (max 3 tries).
-        // With a single key: up to 3 attempts on 5xx/network errors, with pauses.
-        val maxAttempts = if (keys.size == 1) 3 else minOf(keys.size, 3)
-        var attempt = 0
-        var scanned = 0
-        while (attempt < maxAttempts && scanned < keys.size) {
-            val idx = (start + scanned) % keys.size
-            scanned++
-            if (isPrimaryKeyDead(idx)) {
-                if (lastError == null) {
-                    lastError = "Недостатньо коштів або ліміт ключа вичерпано. Спробуйте інший ключ."
-                }
-                continue
-            }
-            val isLast = attempt == maxAttempts - 1
-            attempt++
-            val key = keys[idx]
-            val request = Request.Builder()
-                .url(ENDPOINT)
-                .header("Authorization", "Bearer $key")
-                .header("User-Agent", USER_AGENT)
-                .header("Content-Type", "application/json")
-                .post(bodyJson.toRequestBody(jsonMedia))
-                .build()
-            try {
-                // Pace only the first attempt of a request; retries already
-                // back off on 429/5xx, and 402 rotations should be immediate.
-                if (attempt == 1) paceRequests()
-                http.newCall(request).execute().use { response ->
-                    val text = response.body?.string().orEmpty()
-                    if (response.isSuccessful) {
-                        val content = extractContent(text)
-                        if (!accept(content)) {
-                            lastError = "Не вдалося розібрати відповідь. Спробуйте ще раз."
-                            if (isLast) throw AiException(lastError!!)
-                            return@use
-                        }
-                        // Round-robin: the next request starts from the next key,
-                        // so load (and rate limits) spread across all keys.
-                        captureUsage(text)
-                        lastProviderCode = idx
-                        lastUsedKeyIndex = idx
-                        SettingsStore.keyIndex = (idx + 1) % keys.size
-                        return content
-                    }
-                    lastError = errorDetail(text, response.code)
-                    if (response.code == 402) {
-                        markPrimaryKeyDead(idx, keys.size)
-                    }
-                    val rotate = response.code == 401 || response.code == 402 ||
-                        response.code == 403 || response.code == 429
-                    when {
-                        rotate -> {
-                            if (isLast) {
-                                throw AiException(lastError ?: "Ключ не підходить.")
-                            }
-                            if (response.code == 429) {
-                                val retryAfter = response.header("Retry-After")
-                                    ?.toIntOrNull()?.coerceIn(1, 30)
-                                val waitSec = retryAfter ?: if (attempt == 1) 3 else 8
-                                try {
-                                    Thread.sleep(waitSec * 1000L)
-                                } catch (_: InterruptedException) {
-                                }
-                            }
-                            // fall through: next attempt uses the next key
-                        }
-                        response.code >= 500 -> {
-                            if (isLast) {
-                                throw AiException(lastError ?: "Сервіс відповів з помилкою ${response.code}.")
-                            }
-                            Thread.sleep(600L * (attempt + 1))
-                        }
-                        else -> throw AiException(lastError ?: "Сервіс відповів з помилкою ${response.code}.")
-                    }
-                }
-            } catch (e: AiException) {
-                throw e
-            } catch (e: Exception) {
-                lastError = "Немає з'єднання. Перевірте інтернет і спробуйте ще раз."
-                if (isLast) throw AiException(lastError!!)
-                Thread.sleep(600L * (attempt + 1))
             }
         }
         throw AiException(lastError ?: "Не вдалося отримати відповідь. Спробуйте ще раз.")
@@ -594,16 +549,15 @@ object AiClient {
     }
 
     /**
-     * Filming mode: a single fast streaming request. [onLetter] fires as
-     * soon as the answer letter arrives in the stream.
+     * Filming-mode prep: one fast non-streaming vision call. [onUpdate]
+     * fires once with the parsed letter/question before returning.
      */
     fun analyzeVideo(
         bitmap: Bitmap,
         languageCode: String,
         onUpdate: (letter: String, question: String) -> Unit
     ): VideoResult {
-        val keys = SettingsStore.mainKeys()
-        if (keys.isEmpty()) throw AiException("Немає ключа доступу.")
+        if (!hasProviderKey()) throw AiException("Немає ключа доступу.")
         val langName = if (languageCode == "en") "English" else "Ukrainian"
 
         val out = ByteArrayOutputStream()
@@ -638,105 +592,32 @@ object AiClient {
         val body = JSONObject()
             .put("model", MODEL)
             .put("messages", messages)
-            .put("stream", true)
-            .put("thinking", JSONObject().put("type", "disabled"))
+            .put("stream", false)
             .put("temperature", 0.2)
-            .put("max_tokens", 220)
+            .put("max_tokens", 400)
             .toString()
 
-        var lastError: String? = null
-        val start = SettingsStore.keyIndex.mod(keys.size.coerceAtLeast(1))
-        val maxAttempts = if (keys.size == 1) 2 else minOf(keys.size, 3)
-        val letterRegex = Regex("\"letter\"\\s*:\\s*\"([^\"]*)\"")
-        val questionRegex = Regex("\"q\"\\s*:\\s*\"([^\"]*)\"")
-
-        for (attempt in 0 until maxAttempts) {
-            val isLast = attempt == maxAttempts - 1
-            val idx = (start + attempt) % keys.size
-            val request = Request.Builder()
-                .url(ENDPOINT)
-                .header("Authorization", "Bearer ${keys[idx]}")
-                .header("User-Agent", USER_AGENT)
-                .header("Content-Type", "application/json")
-                .post(body.toRequestBody(jsonMedia))
-                .build()
-            var streamed: VideoResult? = null
-            try {
-                paceRequests(300)
-                http.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        lastError = errorDetail(response.body?.string().orEmpty(), response.code)
-                        val rotate = response.code == 401 || response.code == 402 ||
-                            response.code == 403 || response.code == 429
-                        if (isLast || (!rotate && response.code < 500)) {
-                            throw AiException(lastError ?: "Сервіс відповів з помилкою ${response.code}.")
-                        }
-                        if (response.code == 429) {
-                            val retryAfter = response.header("Retry-After")
-                                ?.toIntOrNull()?.coerceIn(1, 30)
-                            Thread.sleep(((retryAfter ?: 3) * 1000).toLong())
-                        }
-                    } else {
-                        val acc = StringBuilder()
-                        var sentLetter = ""
-                        var sentQuestion = ""
-                        val reader = response.body?.byteStream()?.bufferedReader()
-                        if (reader != null) {
-                            while (true) {
-                                val line = reader.readLine() ?: break
-                                val data = line.removePrefix("data:").trim()
-                                if (data.isEmpty() || data == "[DONE]") continue
-                                try {
-                                    val delta = JSONObject(data)
-                                        .optJSONArray("choices")
-                                        ?.optJSONObject(0)
-                                        ?.optJSONObject("delta")
-                                        ?.optString("content", "")
-                                        .orEmpty()
-                                    acc.append(delta)
-                                } catch (_: Exception) {
-                                }
-                                val lNow = letterRegex.find(acc)
-                                    ?.groupValues?.get(1)?.trim().orEmpty()
-                                val qNow = questionRegex.find(acc)
-                                    ?.groupValues?.get(1)?.trim().orEmpty()
-                                if ((lNow.isNotBlank() && lNow != sentLetter) ||
-                                    (qNow.isNotBlank() && qNow != sentQuestion)
-                                ) {
-                                    sentLetter = lNow.ifBlank { sentLetter }
-                                    sentQuestion = qNow.ifBlank { sentQuestion }
-                                    onUpdate(sentLetter, sentQuestion)
-                                }
-                            }
-                        }
-                        val full = extractJsonObject(acc.toString())
-                        streamed = if (full != null) {
-                            val o = JSONObject(full)
-                            VideoResult(
-                                letter = o.optString("letter", "").trim().take(3),
-                                text = o.optString("text", "").trim(),
-                                confidence = o.optDouble("confidence", 0.0),
-                                question = o.optString("q", "").trim()
-                            )
-                        } else {
-                            VideoResult()
-                        }
-                    }
+        val raw = postChain(
+            body, withImage = true,
+            accept = { rawText ->
+                try {
+                    extractJsonObject(rawText) != null
+                } catch (_: Exception) {
+                    false
                 }
-                if (streamed != null) {
-                    lastProviderCode = idx
-                    lastUsedKeyIndex = idx
-                    SettingsStore.keyIndex = (idx + 1) % keys.size
-                    return streamed!!
-                }
-            } catch (e: AiException) {
-                throw e
-            } catch (e: Exception) {
-                lastError = "Немає з'єднання. Перевірте інтернет і спробуйте ще раз."
-                if (isLast) throw AiException(lastError!!)
             }
-        }
-        throw AiException(lastError ?: "Не вдалося отримати відповідь")
+        )
+        val o = jsonObjectCandidates(raw).firstOrNull {
+            it.optString("text", "").isNotBlank() || it.has("letter")
+        } ?: throw AiException("Не вдалося розібрати відповідь. Спробуйте ще раз.")
+        val result = VideoResult(
+            letter = o.optString("letter", "").trim().take(3),
+            text = o.optString("text", "").trim(),
+            confidence = o.optDouble("confidence", 0.0),
+            question = o.optString("q", "").trim()
+        )
+        onUpdate(result.letter, result.question)
+        return result
     }
 
     /** Text-only question (knowledge-test mode): one non-streaming call. */
@@ -745,14 +626,14 @@ object AiClient {
         languageCode: String,
         mode: AssistMode = AssistMode.FAST
     ): VideoResult {
-        val keys = SettingsStore.mainKeys()
-        if (keys.isEmpty()) throw AiException("Немає ключа доступу.")
+        if (!hasProviderKey()) throw AiException("Немає ключа доступу.")
         val langName = if (languageCode == "en") "English" else "Ukrainian"
         val system = "You are a fast quiz solver. The user gives you a quiz question as text. " +
             "Output ONLY compact JSON, no markdown: " +
             "{\"letter\":\"Б\",\"text\":\"...\",\"explanation\":\"one short sentence in $langName\",\"confidence\":0.95}. " +
             "letter is the correct option label (А/Б/В/Г or A/B/C/D by order), " +
             "text is the exact correct answer. If the question lists options, letter matches them. " +
+            "Ukrainian traps (stress, apostrophe, и/і, soft sign) often hinge on one letter — double-check them. " +
             "The question is in $langName."
         val messages = JSONArray()
         messages.put(JSONObject().put("role", "system").put("content", system))
@@ -764,28 +645,15 @@ object AiClient {
             .put("messages", messages)
             .put("stream", false)
             .put("temperature", 0.2)
-        when (mode) {
-            AssistMode.FAST -> {
-                body.put("thinking", JSONObject().put("type", "disabled"))
-                body.put("max_tokens", 300)
+        body.put(
+            "max_tokens", when (mode) {
+                AssistMode.FAST -> 300
+                AssistMode.BALANCED -> 500
+                AssistMode.AUTO -> 800
+                AssistMode.MAX -> 1200
             }
-            AssistMode.BALANCED -> {
-                body.put("thinking", JSONObject().put("type", "enabled"))
-                body.put("reasoning_effort", "low")
-                body.put("max_tokens", 800)
-            }
-            AssistMode.AUTO -> {
-                body.put("thinking", JSONObject().put("type", "enabled"))
-                body.put("reasoning_effort", "high")
-                body.put("max_tokens", 1500)
-            }
-            AssistMode.MAX -> {
-                body.put("thinking", JSONObject().put("type", "enabled"))
-                body.put("reasoning_effort", "max")
-                body.put("max_tokens", 2200)
-            }
-        }
-        val raw = postWithRotation(keys, body.toString())
+        )
+        val raw = postChain(body.toString(), withImage = false)
 
         fun parsePrep(rawText: String): VideoResult? {
             val oo = jsonObjectCandidates(rawText).firstOrNull {
@@ -891,9 +759,18 @@ object AiClient {
             if (!duplicate) dedupedAnswers.add(a)
         }
 
+        val allOptions = mutableListOf<String>()
+        obj.optJSONArray("options")?.let { opts ->
+            for (i in 0 until minOf(opts.length(), 12)) {
+                val t = opts.optString(i, "").trim().take(160)
+                if (t.isNotBlank()) allOptions.add(t)
+            }
+        }
+
         return AnalysisResult(
             question = obj.optString("question", "").trim(),
             answers = dedupedAnswers,
+            options = allOptions,
             explanation = obj.optString("explanation", "").trim(),
             confidence = obj.optDouble("confidence", 0.0),
             needsSearch = obj.optBoolean("needs_search", false),
@@ -912,6 +789,7 @@ object AiClient {
         }
         return JSONObject()
             .put("question", result.question)
+            .put("options", JSONArray(result.options))
             .put("answers", arr)
             .put("explanation", result.explanation)
             .put("confidence", result.confidence)
