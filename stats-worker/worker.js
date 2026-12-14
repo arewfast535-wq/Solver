@@ -593,6 +593,69 @@ function summarize(events) {
     .sort((a, b) => b.lastSeen.localeCompare(a.lastSeen))
     .slice(0, 300);
 
+  const timelineItem = e => {
+    const base = { ts: e.ts, kind: '', title: '', detail: '', provider: '', confidence: null, ansText: '', ansLetter: '' };
+    if (e.event === 'settings_snapshot') return null;
+    if (e.event === 'install') return { ...base, kind: 'Запуск', title: 'Перший запуск (встановлення)' };
+    if (e.event === 'app_open') return { ...base, kind: 'Запуск', title: 'Запуск застосунку' };
+    if (e.event === 'assistant_started') return { ...base, kind: 'Помічник', title: 'Помічника запущено' };
+    if (e.event === 'overlay_allowed') return { ...base, kind: 'Дозвіл', title: 'Дозволено показ поверх вікон' };
+    if (e.event === 'prep_used') return { ...base, kind: 'Перевірка себе', title: 'Використано «Перевір себе»' };
+    if (e.event === 'setting_change') {
+      return { ...base, kind: 'Налаштування', title: e.setting_key || '', detail: e.setting_value || '' };
+    }
+    if (e.event === 'answer_error') {
+      return { ...base, kind: 'Помилка', title: e.error || 'Помилка відповіді' };
+    }
+    if (e.event === 'answer_success') {
+      const opts = parseOptions(e);
+      const detail = opts.length
+        ? 'Варіанти: ' + opts.map((o, i) => ('ABCD'[i] || (i + 1)) + ') ' + o).join(' · ').slice(0, 280)
+        : '';
+      return {
+        ...base, kind: 'Відповідь',
+        title: e.question || '(питання без тексту)',
+        detail,
+        provider: keyLabel(typeof e.key_index === 'number' ? e.key_index : -1),
+        confidence: typeof e.confidence === 'number' ? e.confidence : null,
+        ansText: e.answer_text || '', ansLetter: e.answer_letter || ''
+      };
+    }
+    return { ...base, kind: e.event, title: e.event };
+  };
+
+  const timelineByInstall = new Map();
+  for (const e of events) {
+    if (!installs.has(e.install_id)) continue;
+    const item = timelineItem(e);
+    if (!item) continue;
+    if (!timelineByInstall.has(e.install_id)) timelineByInstall.set(e.install_id, []);
+    timelineByInstall.get(e.install_id).push(item);
+  }
+
+  const deviceDetails = users
+    .slice()
+    .sort((a, b) => b.lastTs - a.lastTs)
+    .slice(0, 60)
+    .map(u => ({
+      installId: u.id,
+      idShort: u.id.slice(0, 8),
+      device: normalizeDevice(u.manufacturer, u.model),
+      country: u.country,
+      android: u.android,
+      appVersion: u.appVersion,
+      firstSeen: dayKey(u.firstTs),
+      lastSeen: dayKey(u.lastTs),
+      launches: u.launches,
+      answers: u.answers,
+      errors: u.errors,
+      tokens: u.tokens,
+      settings: u.settings || {},
+      timeline: (timelineByInstall.get(u.id) || [])
+        .sort((a, b) => b.ts - a.ts)
+        .slice(0, 120)
+    }));
+
   const newInstallsToday = users.filter(u => dayKey(u.firstTs) === today).length;
 
   return {
@@ -634,6 +697,7 @@ function summarize(events) {
     lowConfidence,
     settingsDistribution,
     recentSettingChanges,
+    deviceDetails,
     series,
     perUser
   };
@@ -854,8 +918,66 @@ function renderDashboard(s, token) {
     return bits.join(' · ');
   };
 
+  const normTxt = v => String(v || '').trim().toLowerCase();
+  const letterBadge = q => q.answerLetter ? ` <span class="badge" style="color:#67E8F9;background:rgba(34,211,238,.13);border-color:rgba(34,211,238,.4)">${esc(q.answerLetter)}</span>` : '';
+
+  const qaRows = (s.recentQuestions || []).map(q => `<tr data-dev="${esc((q.device || '') + ' ' + (q.installShort || ''))}">
+    <td>${esc(fmtTime(q.ts))}</td>
+    <td class="muted">${esc(q.device)}<br><a class="devlink" href="#dev-${esc(q.installShort || '')}">дії пристрою ↓</a></td>
+    <td class="q">${esc(q.question || '(без тексту)')}</td>
+    <td class="q">${(q.options && q.options.length)
+      ? q.options.map((o, i) => {
+          const chosen = normTxt(o) === normTxt(q.answerText);
+          return `<div${chosen ? ' class="tl-answer"' : ''}>${('ABCD'[i] || String(i + 1)) + ')'} ${esc(o)}${chosen ? ' ✓' : ''}</div>`;
+        }).join('')
+      : '<span class="muted">без варіантів (письмова)</span>'}</td>
+    <td class="q">${esc(q.answerText)}${letterBadge(q)}${q.explanation ? `<br><span class="muted">${esc(q.explanation)}</span>` : ''}</td>
+    <td>${esc(q.key)}<br><span class="muted">${esc(q.mode)}</span></td>
+    <td class="num">${q.confidence ? Math.round(q.confidence * 100) + '%' : '—'}</td>
+    <td class="num">${q.tokens || '—'}</td>
+  </tr>`).join('');
+
+  const kindColors = {
+    'Запуск': '#22D3EE', 'Помічник': '#A3E635', 'Дозвіл': '#A78BFA',
+    'Відповідь': '#4ADE80', 'Помилка': '#F87171', 'Налаштування': '#FBBF24',
+    'Перевір себе': '#F472B6'
+  };
+  const deviceDetailBlocks = (s.deviceDetails || []).map(d => {
+    const settingsBits = Object.entries(d.settings || {})
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([k, v]) => `<span class="chip">${esc(settingLabels[k] || k)}: <b>${esc(v)}</b></span>`)
+      .join(' ') || '<span class="muted">налаштувань ще немає</span>';
+    const rows = (d.timeline || []).map(ev => {
+      const color = kindColors[ev.kind] || '#94A3B8';
+      const main = ev.kind === 'Налаштування'
+        ? `<b>${esc(settingLabels[ev.title] || ev.title)}</b> → ${esc(ev.detail)}`
+        : `<b>${esc(ev.title)}</b>`;
+      const answerLine = ev.kind === 'Відповідь' && ev.ansText
+        ? `<br><span class="tl-answer">→ ${esc(ev.ansLetter ? ev.ansLetter + ' · ' : '')}${esc(ev.ansText)} ✓</span>`
+        : '';
+      const meta = [
+        ev.provider ? 'сервіс: ' + ev.provider : '',
+        ev.confidence != null ? 'впевненість: ' + Math.round(ev.confidence * 100) + '%' : ''
+      ].filter(Boolean).join(' · ');
+      return `<tr>
+        <td>${esc(fmtTime(ev.ts))}</td>
+        <td><span class="badge" style="color:${color};background:${color}1F;border-color:${color}44">${esc(ev.kind)}</span></td>
+        <td class="q">${main}${answerLine}${ev.detail && ev.kind !== 'Налаштування' ? `<br><span class="muted">${esc(ev.detail)}</span>` : ''}${meta ? `<br><span class="muted">${esc(meta)}</span>` : ''}</td>
+      </tr>`;
+    }).join('');
+    return `<details class="panel" id="dev-${esc(d.idShort)}" style="margin-bottom:10px">
+      <summary>${esc(d.device)} · ${esc(d.idShort)} · ${esc(d.country || '—')} · Android ${esc(d.android || '—')} · Solver v${esc(d.appVersion || '—')}</summary>
+      <div class="muted" style="margin:10px 0">Перший візит: ${esc(d.firstSeen)} · Останній: ${esc(d.lastSeen)} · Запусків: ${d.launches} · Відповідей: ${d.answers} · Помилок: ${d.errors} · Токенів: ${d.tokens ? d.tokens.toLocaleString('uk-UA') : '—'}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">${settingsBits}</div>
+      <div class="scroll"><table>
+      <thead><tr><th>Час</th><th>Тип</th><th>Що відбулося</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="3" class="muted">Подій ще немає</td></tr>'}</tbody>
+      </table></div>
+    </details>`;
+  }).join('');
+
   const userRows = s.perUser.map(u => `<tr>
-    <td>${esc(u.idShort)}<br><span class="muted">${esc(u.country)}</span><br><button class="mini" onclick="fillBan('${esc(u.idFull || '')}')">Бан / ліміт</button></td>
+    <td>${esc(u.idShort)}<br><span class="muted">${esc(u.country)}</span><br><button class="mini" onclick="fillBan('${esc(u.idFull || '')}')">Бан / ліміт</button><br><a class="devlink" href="#dev-${esc(u.idShort)}">дії пристрою ↓</a></td>
     <td><b>${esc(u.device)}</b><br><span class="muted">${esc(u.manufacturer === 'Apple' ? 'iOS' : 'Android')} ${esc(u.android)} · Solver v${esc(u.appVersion)}</span></td>
     <td>${esc(u.firstSeen)}</td><td>${esc(u.lastSeen)}</td>
     <td class="num">${u.activeDays}</td><td class="num">${u.launches}</td><td class="num"><b>${u.answers}</b></td><td class="num">${u.errors}</td>
@@ -924,6 +1046,11 @@ input:focus,textarea:focus{outline:2px solid rgba(34,211,238,.55);border-color:#
 .btn.danger:hover{background:#EF4444}
 .mini{background:rgba(248,113,113,.12);color:#FCA5A5;border:1px solid rgba(248,113,113,.4);border-radius:999px;padding:3px 10px;font-size:11px;font-weight:700;cursor:pointer;margin-top:4px}
 .acform{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0}
+.devlink{color:#67E8F9;font-size:12px;font-weight:700;text-decoration:none}
+.devlink:hover{text-decoration:underline}
+details.panel summary{cursor:pointer;font-weight:700;color:#E6EDF7;font-size:13.5px}
+details.panel{margin-bottom:10px}
+.tl-answer{color:#E6EDF7;font-weight:600}
 .acform label{font-size:12px;color:#8FA3C4;font-weight:600}
 @media(max-width:760px){.flabel{width:125px}.shell,.topin{padding-left:14px;padding-right:14px}}
 </style></head><body>
@@ -944,9 +1071,11 @@ input:focus,textarea:focus{outline:2px solid rgba(34,211,238,.55);border-color:#
   <nav class="nav">
     <a href="#overview">Огляд</a>
     <a href="#providers">Сервіси відповідей</a>
+    <a href="#qa">Питання та відповіді</a>
     <a href="#settings">Налаштування</a>
     <a href="#access">Керування доступом</a>
     <a href="#users">Користувачі</a>
+    <a href="#devicedetails">Дії пристроїв</a>
     <a href="#devices">Пристрої та версії</a>
   </nav>
 
@@ -979,6 +1108,16 @@ input:focus,textarea:focus{outline:2px solid rgba(34,211,238,.55);border-color:#
   </table>
   <div class="note"><b>Як це читати:</b> кожен рядок — один активний сервіс, у порядку ланцюжка. Закриті сервіси (старий шлюз) і службові записи з таблиці прибрано. Колонка «Ліміт / залишок» показує все, що провайдер віддає через API; де API залишок не показує — так і написано, а стан видно за останніми успіхами та помилками.</div>
   </div>
+
+  <h2 id="qa">Питання та відповіді</h2>
+  <div class="panel" style="margin-bottom:12px">
+    <div class="muted" style="line-height:1.55">Кожне питання окремим рядком: текст питання, усі варіанти (обраний позначено ✓), відповідь моделі з літерою і пояснення. Файл для перевірки моделлю-аудитором: <span class="tabs" style="display:inline-flex;vertical-align:middle"><a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=json">JSON</a> <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=json&amp;days=7">JSON за 7 днів</a> <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=csv">CSV</a></span></div>
+    <div style="margin-top:12px"><input id="qaFilter" type="text" placeholder="Фільтр: текст питання, відповіді або пристрою…" style="width:min(520px,100%)"></div>
+  </div>
+  <div class="panel scroll"><table id="qaTable">
+  <thead><tr><th>Час</th><th>Пристрій</th><th>Питання</th><th>Варіанти</th><th>Відповідь</th><th>Сервіс / режим</th><th>Впевненість</th><th>Токени</th></tr></thead>
+  <tbody>${qaRows || '<tr><td colspan="8" class="muted">Поки немає питань із текстом</td></tr>'}</tbody>
+  </table></div>
 
   <h2 id="settings">Налаштування користувачів</h2>
   <div class="muted" style="margin-bottom:10px">Поточні значення в останніх установках. Знімок приходить при кожному запуску, зміни — одразу.</div>
@@ -1030,6 +1169,10 @@ input:focus,textarea:focus{outline:2px solid rgba(34,211,238,.55);border-color:#
   <tbody>${userRows || '<tr><td colspan="10" class="muted">Поки порожньо</td></tr>'}</tbody>
   </table></div>
 
+  <h2 id="devicedetails">Дії по пристроях</h2>
+  <div class="muted" style="margin-bottom:10px">По кожному встановленню окремо: запуски, відповіді з питаннями та варіантами, зміни налаштувань і помилки — хронологією згори донизу. Відкривається також за посиланням «дії пристрою» у таблицях вище.</div>
+  ${deviceDetailBlocks || '<div class="panel muted">Поки немає пристроїв</div>'}
+
   <div class="grid3" id="devices">
     <div><h2>Телефони</h2><div class="panel">${listHtml(topList(s.byDevice), 'Немає даних')}</div></div>
     <div><h2>Версії</h2><div class="panel">
@@ -1054,6 +1197,15 @@ async function postAction(payload) {
     if (!resp.ok) { alert('Помилка: ' + (data.error || resp.status)); return; }
     location.reload();
   } catch (e) { alert('Помилка мережі: ' + e); }
+}
+const qaInput = document.getElementById('qaFilter');
+if (qaInput) {
+  qaInput.addEventListener('input', () => {
+    const q = qaInput.value.trim().toLowerCase();
+    document.querySelectorAll('#qaTable tbody tr').forEach(r => {
+      r.style.display = !q || r.textContent.toLowerCase().includes(q) ? '' : 'none';
+    });
+  });
 }
 function fillBan(id) {
   const el = document.getElementById('acInstall');
