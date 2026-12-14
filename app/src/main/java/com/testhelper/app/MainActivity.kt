@@ -470,7 +470,7 @@ private fun HelperScreen() {
                                 .put("question", qText.take(400))
                                 .put("answerText", r.text.take(300))
                                 .put("answerLetter", r.letter.take(40))
-                                .put("options", org.json.JSONArray())
+                                .put("options", org.json.JSONArray(extractOptionsFromText(qText)))
                                 .put("explanation", r.explanation.take(240))
                                 .put("durationMs", System.currentTimeMillis() - startedMs)
                                 .put("confidence", r.confidence)
@@ -524,25 +524,6 @@ private fun HelperScreen() {
                 }
                 bmp.recycle()
                 val first = r?.answers?.firstOrNull()
-                if (r != null && first != null) {
-                    Telemetry.trackEvent(
-                        context, "answer_success",
-                        JSONObject()
-                            .put("mode", "PREP_PHOTO_" + prepMode.name)
-                            .put("question", r.question.take(400))
-                            .put("answerText", first.text.take(300))
-                            .put("answerLetter", first.letter.take(40))
-                            .put("options", org.json.JSONArray(r.options.take(12)))
-                            .put("explanation", r.explanation.take(240))
-                            .put("durationMs", System.currentTimeMillis() - startedMs)
-                            .put("confidence", r.confidence)
-                            .put("keyIndex", AiClient.lastProviderCode)
-                            .put("tokens", AiClient.lastTotalTokens)
-                            .put("promptTokens", AiClient.lastPromptTokens)
-                            .put("completionTokens", AiClient.lastCompletionTokens)
-                            .put("optionsCount", if (r.options.isNotEmpty()) r.options.size else r.answers.size)
-                    )
-                }
                 val joinedLetters = if (r != null && r.answers.isNotEmpty() &&
                     r.answers.all { it.letter.isNotBlank() }
                 ) {
@@ -557,6 +538,25 @@ private fun HelperScreen() {
                         r.answers.joinToString(if (pairs) "\n" else " • ") { it.text }
                     }
                     else -> first.text
+                }
+                if (r != null && first != null) {
+                    Telemetry.trackEvent(
+                        context, "answer_success",
+                        JSONObject()
+                            .put("mode", "PREP_PHOTO_" + prepMode.name)
+                            .put("question", r.question.take(400))
+                            .put("answerText", joinedText.take(300))
+                            .put("answerLetter", joinedLetters.take(40))
+                            .put("options", org.json.JSONArray(r.options.take(12)))
+                            .put("explanation", r.explanation.take(240))
+                            .put("durationMs", System.currentTimeMillis() - startedMs)
+                            .put("confidence", r.confidence)
+                            .put("keyIndex", AiClient.lastProviderCode)
+                            .put("tokens", AiClient.lastTotalTokens)
+                            .put("promptTokens", AiClient.lastPromptTokens)
+                            .put("completionTokens", AiClient.lastCompletionTokens)
+                            .put("optionsCount", if (r.options.isNotEmpty()) r.options.size else r.answers.size)
+                    )
                 }
                 out.add(
                     PrepItem(
@@ -987,6 +987,19 @@ private fun HelperScreen() {
         }
         }
     }
+}
+
+/** Options typed after a text question ("А) ...", "1. ...") for stats audit. */
+private fun extractOptionsFromText(text: String): List<String> {
+    val out = mutableListOf<String>()
+    val marker = Regex("""^(?:[А-ЯҐЄІЇа-яґєіїA-Za-z]|\d+)[\.\)]\s+(.+)$""")
+    for (rawLine in text.lines()) {
+        val m = marker.find(rawLine.trim()) ?: continue
+        val opt = m.groupValues[1].trim()
+        if (opt.isNotBlank()) out.add(opt.take(160))
+        if (out.size >= 12) break
+    }
+    return out
 }
 
 private fun isIgnoringBattery(context: Context): Boolean {

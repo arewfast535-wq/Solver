@@ -328,11 +328,13 @@ function buildPrompt(payload, searchText) {
   const system =
     'You are a precise quiz solver. The user sends a question extracted from a test web page, ' +
     'plus the list of visible options in order. Reply with ONE JSON object only, no markdown: ' +
-    '{"index":0,"letter":"A","text":"exact correct answer text","confidence":0.9,"needs_search":false,"search_query":""}. ' +
-    'index is the 0-based position of the correct option in the options list, or -1 if there are no options / a typed answer is needed. ' +
+    '{"index":0,"indexes":[0],"letters":["A"],"letter":"A","text":"exact correct answer text","confidence":0.9,"needs_search":false,"search_query":""}. ' +
+    'index is the 0-based position of the first correct option, or -1 if there are no options / a typed answer is needed. ' +
     'letter is A for index 0, B for 1, C for 2, D for 3 (continue E,F,G,H). ' +
     'text is the exact correct answer text as shown in the options, or the text to type for open questions. ' +
-    'Copy option texts EXACTLY. If several options are correct, choose the most complete one and mention others in text. ' +
+    'Copy option texts EXACTLY. If SEVERAL options are correct, return indexes with ALL correct positions, letters with ALL their letters, and text with ALL correct texts joined by " • " — never only the first correct option. The question may say "кілька правильних відповідей". ' +
+    'For matching tasks return every pair in text like "1-В. Листя • 2-А. Море" and letters like ["1-В","2-А"]. ' +
+    'For any other task type do your best instead of refusing. ' +
     'needs_search: true only if you are genuinely unsure about a factual detail; then search_query is one short query. ' +
     'Use the page text only to identify the current question.';
   const userLines = [];
@@ -455,16 +457,34 @@ export default {
         }
       }
       const options = Array.isArray(payload.options) ? payload.options : [];
-      let index = typeof answer.index === 'number' ? answer.index : -1;
-      if (index < 0 || index >= options.length) {
-        const byText = options.findIndex(o => String(o).trim().toLowerCase() === String(answer.text || '').trim().toLowerCase());
-        index = byText;
-      }
       const letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+      let indexes = [];
+      if (Array.isArray(answer.indexes)) {
+        indexes = answer.indexes.filter(i => Number.isInteger(i) && i >= 0 && i < options.length);
+      }
+      if (!indexes.length && typeof answer.index === 'number' && answer.index >= 0 && answer.index < options.length) {
+        indexes = [answer.index];
+      }
+      if (!indexes.length && answer.text) {
+        const byText = options.findIndex(o => String(o).trim().toLowerCase() === String(answer.text || '').trim().toLowerCase());
+        if (byText >= 0) indexes = [byText];
+      }
+      let letterOut = '';
+      let textOut = '';
+      if (indexes.length) {
+        letterOut = indexes.map(i => letters[i]).join(', ');
+        textOut = indexes.map(i => options[i]).join(' • ');
+      } else {
+        letterOut = Array.isArray(answer.letters) && answer.letters.length
+          ? answer.letters.join(', ')
+          : (answer.letter || '');
+        textOut = answer.text || '';
+      }
       const result = {
-        index: index >= 0 ? index : -1,
-        letter: index >= 0 ? letters[index] : (answer.letter || ''),
-        text: answer.text || (index >= 0 ? options[index] : ''),
+        index: indexes.length ? indexes[0] : -1,
+        indexes,
+        letter: letterOut,
+        text: textOut,
         confidence: typeof answer.confidence === 'number' ? answer.confidence : 0
       };
       await insertStatsEvent(env, {

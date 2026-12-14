@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.1.0
+// @version      0.2.0
 // @description  Плаваюча кнопка на сторінці тесту: читає питання і варіанти зі сторінки та показує літеру правильної відповіді.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -93,18 +93,42 @@
   function extractOptions() {
     var inputs = Array.prototype.slice.call(
       document.querySelectorAll('input[type="radio"], input[type="checkbox"]')
-    ).filter(isVisible);
+    );
     var seen = new Set();
     var out = [];
     inputs.forEach(function (input) {
       var box = optionContainer(input);
       if (!box || seen.has(box)) return;
+      // The input itself is often visually hidden (custom-styled radio);
+      // its label/container is what must be visible.
+      if (!isVisible(box)) return;
       seen.add(box);
       var text = normalize(box.innerText || box.textContent || '');
       if (!text) return;
       out.push({ el: box, text: text });
     });
-    return out;
+    if (out.length) return out;
+
+    // Fallback for tests built from clickable divs/buttons without inputs.
+    var candidates = document.querySelectorAll(
+      '[role="radio"],[role="checkbox"],[class*="option" i],[class*="answer" i],[class*="variant" i],button'
+    );
+    var seenText = new Set();
+    Array.prototype.forEach.call(candidates, function (el) {
+      if (!isVisible(el) || el === btn) return;
+      if (el.closest && el.closest('#solver-star-btn')) return;
+      var text = normalize(el.innerText || el.textContent || '');
+      if (!text || text.length > 300) return;
+      var rect = el.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      var key = Math.round(rect.top) + '|' + text;
+      if (seenText.has(key)) return;
+      seenText.add(key);
+      out.push({ el: el, text: text });
+    });
+    // Keep only the first cluster of similarly-positioned options if the
+    // fallback picked up page chrome mixed with real options.
+    return out.slice(0, 12);
   }
 
   function extractQuestion(options) {
@@ -168,30 +192,35 @@
 
   function markOption(options, answer) {
     if (!answer) return;
-    var target = null;
-    if (typeof answer.index === 'number' && options[answer.index]) {
-      target = options[answer.index].el;
+    var targets = [];
+    if (Array.isArray(answer.indexes) && answer.indexes.length) {
+      answer.indexes.forEach(function (i) {
+        if (options[i]) targets.push(options[i].el);
+      });
+    } else if (typeof answer.index === 'number' && options[answer.index]) {
+      targets.push(options[answer.index].el);
     }
-    if (!target && answer.text) {
-      var want = normalize(answer.text).toLowerCase();
-      var found = options.filter(function (o) {
-        return normalize(o.text).toLowerCase() === want;
-      })[0];
-      if (found) target = found.el;
+    if (!targets.length && answer.text) {
+      var parts = String(answer.text).split(' • ').map(function (s) { return normalize(s).toLowerCase(); });
+      options.forEach(function (o) {
+        var t = normalize(o.text).toLowerCase();
+        if (parts.indexOf(t) >= 0) targets.push(o.el);
+      });
     }
-    if (!target) return;
-    target.style.outline = '3px solid #22C55E';
-    target.style.outlineOffset = '2px';
-    target.style.background = 'rgba(34,197,94,.14)';
-    target.style.borderRadius = '12px';
-    if (target.scrollIntoView) target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    targets.forEach(function (target, i) {
+      target.style.outline = '3px solid #22C55E';
+      target.style.outlineOffset = '2px';
+      target.style.background = 'rgba(34,197,94,.14)';
+      target.style.borderRadius = '12px';
+      if (i === 0 && target.scrollIntoView) target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    });
   }
 
   function solve() {
     if (busy) return;
     var options = extractOptions();
     var question = extractQuestion(options);
-    if (!question && !options.length) {
+    if ((!question || question.length < 15) && !options.length) {
       showToast('Не знайдено питання на сторінці');
       return;
     }

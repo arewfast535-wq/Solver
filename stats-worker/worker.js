@@ -761,13 +761,25 @@ function exportPayload(events, type, days) {
         device: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown',
         android: e.android || '', appVersion: e.app_version || '', country: e.country || ''
       }));
+    // Collapse consecutive duplicates (same user re-asking the same screen
+    // within 2 minutes) so audits do not double-count one task.
+    const deduped = [];
+    for (const r of rows) {
+      const prev = deduped[deduped.length - 1];
+      if (prev && prev.installId === r.installId && prev.question === r.question &&
+          prev.answerText === r.answerText &&
+          Math.abs(Date.parse(r.ts) - Date.parse(prev.ts)) < 120000) {
+        continue;
+      }
+      deduped.push(r);
+    }
     return {
       kind: 'answers-audit',
       generatedAt: new Date(now).toISOString(),
       days: days || 'all',
-      count: rows.length,
+      count: deduped.length,
       instruction: 'Audit file for Solver answers. For EACH item: read question and options, decide the correct answer yourself, then compare with answerText/answerLetter. Report per-item verdict (correct/wrong), overall accuracy by mode/provider/subject if detectable, and list every wrong answer with the right one.',
-      answers: rows
+      answers: deduped
     };
   }
   if (type === 'settings') {

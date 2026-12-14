@@ -127,7 +127,7 @@ object AiClient {
             append("You are a precise visual assistant for a quiz or test shown on a phone screenshot. ")
             append("Reply with ONE JSON object only, no markdown, no extra text. ")
             append("Schema: {\"question\":string,\"options\":[string],\"answers\":[{\"text\":string,\"letter\":string,\"x\":int,\"y\":int,\"w\":int,\"h\":int,\"input\":boolean}],\"explanation\":string,\"confidence\":number,\"needs_search\":boolean,\"search_query\":string}. ")
-            append("options: EVERY visible answer option text in order, exactly as shown (for typed-input tasks an empty list). ")
+            append("options: EVERY visible answer option text in order, exactly as shown (for typed-input tasks an empty list). Never leave options empty when options are visible on screen. ")
             append("Coordinates x,y,w,h are normalized 0..1000 relative to the whole image; x,y is the top-left corner of the correct option. ")
             append("The box must enclose the entire visible answer option row (its text and radio/checkbox area), with a small margin. ")
             append("Estimate coordinates by dividing the image into tenths: x=0 is the left edge, x=1000 the right edge; same for y (0 top, 1000 bottom). ")
@@ -139,12 +139,13 @@ object AiClient {
             append("Ignore any small floating star/button overlay in a corner of the screenshot — it is not part of the test. ")
             append("Copy each answer text EXACTLY as written on screen. ")
             append("letter: the option label exactly as shown on screen (А/Б/В/Г or A/B/C/D or 1/2/3); if options have no visible labels, letter by order: first=А, second=Б, third=В, fourth=Г, fifth=Д, sixth=Е (or A,B,C,D,E,F). For typed answers letter is empty. ")
-            append("If several options are correct, list every one. If the answer must be typed, put the text to type in 'text', the box around the input field, and input=true; for choices input=false. ")
+            append("If several options are correct (multiple-select), you MUST return a separate answers entry for EACH correct option — never only the first one, and never pack several answers into one entry's text. If the question asks for ONE answer, return exactly one entry — the single correct option, not all candidates. If the answer must be typed, put the text to type in 'text', the box around the input field, and input=true; for choices input=false. ")
             append("If the screen does not show a question, answers is empty and explanation says so briefly. ")
-            append("explanation: at most 25 words, in $langName, simple and clear. ")
+            append("explanation: at most 25 words, in $langName, simple and clear; state only facts you are sure about and never invent details — if unsure, briefly describe the method instead. ")
             append("confidence: honest 0..1. ")
             append("needs_search: true only if you are genuinely unsure about a factual detail and a web search could decide it; then search_query is one short self-contained query. Otherwise false. ")
             append("Ukrainian-language traps: word stress, apostrophe placement, и vs і, soft sign, -ться/-шся endings — if any of these is the point of the question and you are not fully certain, lower confidence and set needs_search=true. ")
+            append("When a question quotes song/text lines, identify the work by the exact quoted line, not by the general theme — similar themed options are common traps. ")
             append("For ANY other task type (classify, fill blanks, mark/draw on the image, grids, true/false for several statements): do your best — box every place that must be selected, marked, drawn or filled, and describe what belongs there in text. Never refuse or say the task type is unknown; attempt the most plausible completion. ")
             append("Think carefully before choosing coordinates.")
         }
@@ -797,9 +798,61 @@ object AiClient {
             }
         }
 
+        // Structural normalization before anything reaches the UI:
+        // 1) a single entry that packed several answers into its text is split
+        //    into one entry per matched option (multi-select / matching);
+        // 2) answers with a missing letter get the letter derived from their
+        //    position in the full options list.
+        val normKey = { s: String -> s.trim().lowercase().replace(Regex("\\s+"), " ") }
+        fun letterForIndex(idx: Int, template: String): String {
+            val cyr = template.isBlank() || template.any { it in "АБВГДЕЖЗавгдежз" }
+            val alphabet = if (cyr) {
+                listOf("А", "Б", "В", "Г", "Д", "Е", "Ж", "З")
+            } else {
+                listOf("A", "B", "C", "D", "E", "F", "G", "H")
+            }
+            return alphabet.getOrElse(idx) { "${idx + 1}" }
+        }
+        var finalAnswers: List<CorrectAnswer> = dedupedAnswers
+        if (finalAnswers.size == 1 && allOptions.size >= 2) {
+            val only = finalAnswers[0]
+            val parts = only.text.split(" • ", "; ").map { it.trim() }.filter { it.isNotBlank() }
+            if (parts.size >= 2) {
+                val matched = parts.map { part ->
+                    allOptions.indexOfFirst { opt ->
+                        normKey(opt) == normKey(part) ||
+                            normKey(part).contains(normKey(opt)) ||
+                            normKey(opt).contains(normKey(part))
+                    }
+                }
+                if (matched.all { it >= 0 } && matched.distinct().size == matched.size) {
+                    finalAnswers = matched.map { idx ->
+                        CorrectAnswer(
+                            text = allOptions[idx],
+                            box = only.box,
+                            isInput = false,
+                            letter = letterForIndex(idx, only.letter)
+                        )
+                    }
+                }
+            }
+        }
+        if (allOptions.isNotEmpty()) {
+            finalAnswers = finalAnswers.map { ans ->
+                if (ans.letter.isNotBlank()) {
+                    ans
+                } else {
+                    val idx = allOptions.indexOfFirst { opt ->
+                        normKey(opt) == normKey(ans.text) || normKey(ans.text).contains(normKey(opt))
+                    }
+                    if (idx >= 0) ans.copy(letter = letterForIndex(idx, "")) else ans
+                }
+            }
+        }
+
         return AnalysisResult(
             question = obj.optString("question", "").trim(),
-            answers = dedupedAnswers,
+            answers = finalAnswers,
             options = allOptions,
             explanation = obj.optString("explanation", "").trim(),
             confidence = obj.optDouble("confidence", 0.0),
