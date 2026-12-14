@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.2.0
+// @version      0.3.0
 // @description  Плаваюча кнопка на сторінці тесту: читає питання і варіанти зі сторінки та показує літеру правильної відповіді.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -216,6 +216,135 @@
     });
   }
 
+  // ---- Optional own OpenRouter key (direct calls, bypasses our worker) ----
+  function ownKey() {
+    try { return (localStorage.getItem('solver_or_key') || '').trim(); } catch (e) { return ''; }
+  }
+  function useOwnKey() {
+    try { return localStorage.getItem('solver_use_own') === '1' && !!ownKey(); } catch (e) { return false; }
+  }
+
+  var OR_FREE_UNTIL = Date.parse('2026-12-16T07:59:00Z');
+
+  function buildMessages(question, optionTexts, text) {
+    var system =
+      'You are a precise quiz solver. The user sends a question extracted from a test web page, ' +
+      'plus the list of visible options in order. Reply with ONE JSON object only, no markdown: ' +
+      '{"index":0,"indexes":[0],"letters":["A"],"letter":"A","text":"exact correct answer text","confidence":0.9,"needs_search":false,"search_query":""}. ' +
+      'index is the 0-based position of the first correct option, or -1 if there are no options / a typed answer is needed. ' +
+      'letter is A for index 0, B for 1, C for 2, D for 3 (continue E,F,G,H). ' +
+      'text is the exact correct answer text as shown in the options, or the text to type for open questions. ' +
+      'Copy option texts EXACTLY. If SEVERAL options are correct, return indexes with ALL correct positions, letters with ALL their letters, and text with ALL correct texts joined by " • ". ' +
+      'For matching tasks return every pair in text like "1-В. Листя • 2-А. Море". ' +
+      'For any other task type do your best instead of refusing.';
+    var userLines = [];
+    if (question) userLines.push('Question: ' + question);
+    if (optionTexts.length) {
+      userLines.push('Options in order:');
+      optionTexts.forEach(function (o, i) { userLines.push((i + 1) + ') ' + o); });
+    }
+    if (text) userLines.push('\nPage text (context):\n' + String(text).slice(0, 2500));
+    userLines.push('\nReturn the final JSON only.');
+    return [
+      { role: 'system', content: system },
+      { role: 'user', content: userLines.join('\n') }
+    ];
+  }
+
+  function parseModelJson(raw) {
+    var cleaned = String(raw || '').replace(/```json/gi, '').replace(/```/g, '').trim();
+    var start = cleaned.indexOf('{');
+    var end = cleaned.lastIndexOf('}');
+    if (start < 0 || end <= start) return null;
+    try { return JSON.parse(cleaned.slice(start, end + 1)); } catch (e) { return null; }
+  }
+
+  function normalizeAnswer(answer, optionTexts) {
+    if (!answer) return null;
+    var indexes = [];
+    if (Array.isArray(answer.indexes)) {
+      indexes = answer.indexes.filter(function (i) {
+        return Number.isInteger(i) && i >= 0 && i < optionTexts.length;
+      });
+    }
+    if (!indexes.length && typeof answer.index === 'number' && answer.index >= 0 && answer.index < optionTexts.length) {
+      indexes = [answer.index];
+    }
+    if (!indexes.length && answer.text) {
+      var want = normalize(answer.text).toLowerCase();
+      var byText = -1;
+      optionTexts.forEach(function (o, i) {
+        if (normalize(o).toLowerCase() === want && byText < 0) byText = i;
+      });
+      if (byText >= 0) indexes = [byText];
+    }
+    var letterOut = '';
+    var textOut = '';
+    if (indexes.length) {
+      letterOut = indexes.map(function (i) { return LETTERS[i]; }).join(', ');
+      textOut = indexes.map(function (i) { return optionTexts[i]; }).join(' • ');
+    } else {
+      letterOut = Array.isArray(answer.letters) && answer.letters.length
+        ? answer.letters.join(', ')
+        : (answer.letter || '');
+      textOut = answer.text || '';
+    }
+    return {
+      index: indexes.length ? indexes[0] : -1,
+      indexes: indexes,
+      letter: letterOut,
+      text: textOut,
+      confidence: typeof answer.confidence === 'number' ? answer.confidence : 0
+    };
+  }
+
+  function solveViaOwnKey(question, optionTexts, text) {
+    var model = (Date.now() < OR_FREE_UNTIL) ? 'meta/muse-ember-1.1:free' : 'meta/muse-ember';
+    return fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + ownKey()
+      },
+      body: JSON.stringify({
+        model: model,
+        messages: buildMessages(question, optionTexts, text),
+        stream: false,
+        temperature: 0.2,
+        max_tokens: 1200
+      })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) throw new Error('own key failed (' + r.status + ')');
+        var content = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
+        var parsed = parseModelJson(content);
+        var normalized = normalizeAnswer(parsed, optionTexts);
+        if (!normalized || (!normalized.letter && !normalized.text)) throw new Error('empty own-key answer');
+        return normalized;
+      });
+    });
+  }
+
+  function solveViaWorker(question, optionTexts, text) {
+    var headers = { 'Content-Type': 'application/json' };
+    if (SOLVER_TOKEN) headers['X-Solver-Token'] = SOLVER_TOKEN;
+    return fetch(WORKER_URL, {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify({
+        installId: installId(),
+        question: question,
+        options: optionTexts,
+        text: text
+      })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) throw new Error(j.error || ('Помилка сервера (' + r.status + ')'));
+        return j;
+      });
+    });
+  }
+
   function solve() {
     if (busy) return;
     var options = extractOptions();
@@ -229,25 +358,15 @@
     revertPill();
     label.textContent = '…';
 
-    var headers = { 'Content-Type': 'application/json' };
-    if (SOLVER_TOKEN) headers['X-Solver-Token'] = SOLVER_TOKEN;
+    var optionTexts = options.map(function (o) { return o.text; });
+    var page = pageText();
+    var promise = useOwnKey()
+      ? solveViaOwnKey(question, optionTexts, page).catch(function () {
+          return solveViaWorker(question, optionTexts, page);
+        })
+      : solveViaWorker(question, optionTexts, page);
 
-    fetch(WORKER_URL, {
-      method: 'POST',
-      headers: headers,
-      body: JSON.stringify({
-        installId: installId(),
-        question: question,
-        options: options.map(function (o) { return o.text; }),
-        text: pageText()
-      })
-    })
-      .then(function (r) {
-        return r.json().catch(function () { return {}; }).then(function (j) {
-          if (!r.ok) throw new Error(j.error || ('Помилка сервера (' + r.status + ')'));
-          return j;
-        });
-      })
+    promise
       .then(function (ans) {
         var letter = ans.letter || '';
         if (!letter && typeof ans.index === 'number' && LETTERS[ans.index]) letter = LETTERS[ans.index];
@@ -283,6 +402,8 @@
       'box-shadow:0 6px 18px rgba(0,0,0,.35);touch-action:manipulation;user-select:none;-webkit-user-select:none;}' +
       '#solver-star-btn.solver-pill{font-size:16px;}' +
       '#solver-star-btn.solver-busy{animation:solverPulse .8s ease-in-out infinite alternate;}' +
+      '#solver-gear-btn{position:fixed;right:16px;bottom:calc(96px + env(safe-area-inset-bottom));width:44px;height:44px;border-radius:999px;border:2px solid #3a3a44;background:rgba(20,20,24,.92);color:#fff;font-size:18px;display:flex;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;touch-action:manipulation;}' +
+      '#solver-settings-panel{position:fixed;right:16px;bottom:calc(152px + env(safe-area-inset-bottom));width:min(340px,88vw);background:#17171c;color:#fff;border:2px solid #FF4D2E;border-radius:18px;padding:16px;z-index:2147483647;box-shadow:0 12px 32px rgba(0,0,0,.45);}' +
       '@keyframes solverPulse{from{transform:scale(1)}to{transform:scale(.9);opacity:.75}}';
     document.head.appendChild(style);
 
@@ -302,6 +423,68 @@
       solve();
     });
     document.body.appendChild(btn);
+
+    var gear = document.createElement('button');
+    gear.id = 'solver-gear-btn';
+    gear.type = 'button';
+    gear.textContent = '⚙';
+    gear.setAttribute('aria-label', 'Solver: настройки');
+    document.body.appendChild(gear);
+
+    var panel = document.createElement('div');
+    panel.id = 'solver-settings-panel';
+    panel.style.display = 'none';
+    panel.innerHTML =
+      '<div style="font:700 16px system-ui,sans-serif;margin-bottom:8px">Solver — настройки</div>' +
+      '<label style="display:block;font:600 13px system-ui,sans-serif;margin-bottom:6px">Свой ключ OpenRouter (необязательно)</label>' +
+      '<input id="solver-or-key-input" type="password" placeholder="sk-or-v1-..." style="width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid #3a3a44;background:#1c1c22;color:#fff;font:14px system-ui,sans-serif">' +
+      '<label style="display:flex;gap:8px;align-items:center;margin:10px 0;font:14px system-ui,sans-serif"><input id="solver-use-own" type="checkbox" style="width:18px;height:18px"> Использовать свой ключ напрямую</label>' +
+      '<div style="font:12px system-ui,sans-serif;color:#9a9aa5;line-height:1.45;margin-bottom:12px">Ключ хранится только на этом устройстве. Получить ключ: openrouter.ai/keys. Без своего ключа запросы идут через сервер Solver.</div>' +
+      '<div style="display:flex;gap:8px"><button id="solver-save-key" type="button" style="flex:1;padding:10px;border-radius:999px;border:none;background:#FF4D2E;color:#fff;font:700 14px system-ui,sans-serif">Сохранить</button><button id="solver-delete-key" type="button" style="flex:1;padding:10px;border-radius:999px;border:1px solid #3a3a44;background:transparent;color:#fff;font:700 14px system-ui,sans-serif">Удалить ключ</button></div>';
+    document.body.appendChild(panel);
+
+    ['pointerdown', 'mousedown', 'touchstart'].forEach(function (ev) {
+      gear.addEventListener(ev, function (e) { e.stopPropagation(); }, { passive: true });
+      panel.addEventListener(ev, function (e) { e.stopPropagation(); }, { passive: true });
+    });
+    gear.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var open = panel.style.display !== 'none';
+      if (!open) {
+        var input = panel.querySelector('#solver-or-key-input');
+        var checkbox = panel.querySelector('#solver-use-own');
+        if (input) input.value = ownKey();
+        if (checkbox) {
+          try { checkbox.checked = localStorage.getItem('solver_use_own') === '1'; } catch (err) {}
+        }
+      }
+      panel.style.display = open ? 'none' : 'block';
+    });
+    var saveBtn = panel.querySelector('#solver-save-key');
+    var deleteBtn = panel.querySelector('#solver-delete-key');
+    if (saveBtn) saveBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      try {
+        var input2 = panel.querySelector('#solver-or-key-input');
+        var checkbox2 = panel.querySelector('#solver-use-own');
+        localStorage.setItem('solver_or_key', input2 ? input2.value.trim() : '');
+        localStorage.setItem('solver_use_own', checkbox2 && checkbox2.checked ? '1' : '0');
+      } catch (err) {}
+      panel.style.display = 'none';
+      showToast(useOwnKey() ? 'Свой ключ сохранён и включён' : 'Настройки сохранены (используется сервер Solver)', 3500);
+    });
+    if (deleteBtn) deleteBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      try {
+        localStorage.removeItem('solver_or_key');
+        localStorage.removeItem('solver_use_own');
+      } catch (err) {}
+      var input3 = panel.querySelector('#solver-or-key-input');
+      var checkbox3 = panel.querySelector('#solver-use-own');
+      if (input3) input3.value = '';
+      if (checkbox3) checkbox3.checked = false;
+      showToast('Ключ удалён', 3000);
+    });
   }
 
   statsPing();
