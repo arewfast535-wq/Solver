@@ -359,12 +359,14 @@
       temperature: 0.2,
       max_tokens: 1200
     };
+    var headers = {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + key
+    };
+    if (prov === 'anthropic') headers['anthropic-dangerous-direct-browser-access'] = 'true';
     return fetch(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer ' + key
-      },
+      headers: headers,
       body: JSON.stringify(body)
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
