@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -95,6 +96,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -127,6 +129,8 @@ import java.util.Date
 import java.util.Locale
 
 private val Coral = Color(0xFFFF4D2E)
+private val Coral2 = Color(0xFFFF8A3D)
+private val CoralBrush = Brush.linearGradient(listOf(Color(0xFFFF4D2E), Color(0xFFFF8A3D)))
 private val ReadyGreen = Color(0xFF22B57F)
 private val PauseAmber = Color(0xFFFFB224)
 private val HeroDark1 = Color(0xFF1E1E24)
@@ -147,10 +151,10 @@ private data class AppPalette(
 )
 
 private val LightPalette = AppPalette(
-    bg = Color(0xFFF6F5F1),
+    bg = Color(0xFFF7F5F0),
     card = Color(0xFFFFFFFF),
-    soft = Color(0xFFF1EEE7),
-    stroke = Color(0xFFE8E3D8),
+    soft = Color(0xFFF2EEE6),
+    stroke = Color(0xFFEAE4D9),
     ink = Color(0xFF1B1A17),
     body = Color(0xFF45423C),
     muted = Color(0xFF7D7970),
@@ -160,10 +164,10 @@ private val LightPalette = AppPalette(
 )
 
 private val DarkPalette = AppPalette(
-    bg = Color(0xFF0E0E11),
-    card = Color(0xFF17171C),
-    soft = Color(0xFF212127),
-    stroke = Color(0xFF26262E),
+    bg = Color(0xFF0C0C0F),
+    card = Color(0xFF18181F),
+    soft = Color(0xFF22222B),
+    stroke = Color(0xFF2A2A34),
     ink = Color(0xFFFAFAF7),
     body = Color(0xFFD9D9DF),
     muted = Color(0xFF9B9BA4),
@@ -1111,7 +1115,7 @@ private fun androidx.compose.foundation.layout.RowScope.NavItem(
         selected = current == target,
         onClick = { onSelect(target) },
         icon = { Icon(icon, contentDescription = target.title, modifier = Modifier.size(22.dp)) },
-        label = { Text(target.title, fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
+        label = { Text(target.title, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) },
         colors = NavigationBarItemDefaults.colors(
             selectedIconColor = Coral,
             selectedTextColor = Coral,
@@ -1125,16 +1129,37 @@ private fun androidx.compose.foundation.layout.RowScope.NavItem(
 @Composable
 private fun ScreenColumn(content: @Composable () -> Unit) {
     val p = LocalPalette.current
-    Column(
-        modifier = Modifier
+    Box(
+        Modifier
             .fillMaxSize()
             .background(p.bg)
-            .verticalScroll(rememberScrollState())
-            .statusBarsPadding()
-            .padding(horizontal = 18.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        content()
+        Box(
+            Modifier
+                .size(340.dp)
+                .align(Alignment.TopEnd)
+                .offset(x = 130.dp, y = (-120).dp)
+                .clip(CircleShape)
+                .background(Coral.copy(alpha = 0.07f))
+        )
+        Box(
+            Modifier
+                .size(260.dp)
+                .align(Alignment.BottomStart)
+                .offset(x = (-120).dp, y = 110.dp)
+                .clip(CircleShape)
+                .background(Coral.copy(alpha = 0.05f))
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .statusBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp)
+        ) {
+            content()
+        }
     }
 }
 
@@ -1149,11 +1174,14 @@ private fun LogoBox(size: Int) {
         5 -> R.drawable.app_logo_white
         else -> R.drawable.app_logo_dark
     }
+    val p = LocalPalette.current
     Box(
         Modifier
             .size(size.dp)
+            .shadow(8.dp, RoundedCornerShape((size * 0.28f).dp), spotColor = Color.Black.copy(alpha = 0.25f), ambientColor = Color.Black.copy(alpha = 0.12f))
             .clip(RoundedCornerShape((size * 0.28f).dp))
             .background(LogoBox)
+            .border(1.dp, p.stroke, RoundedCornerShape((size * 0.28f).dp))
     ) {
         Image(
             painter = painterResource(logoRes),
@@ -1191,16 +1219,16 @@ private fun HomeScreen(
                     append("Solver")
                     withStyle(SpanStyle(color = Coral)) { append(".") }
                 },
-                fontSize = 19.sp,
+                fontSize = 21.sp,
                 fontWeight = FontWeight.ExtraBold,
                 color = p.ink,
                 modifier = Modifier.weight(1f)
             )
             Box(
                 Modifier
-                    .size(36.dp)
+                    .size(38.dp)
                     .clip(CircleShape)
-                    .background(p.card)
+                    .background(p.soft)
                     .border(1.dp, p.stroke, CircleShape)
                     .clickable(onClick = onToggleTheme),
                 contentAlignment = Alignment.Center
@@ -1229,7 +1257,7 @@ private fun HomeScreen(
         Box(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(22.dp))
+                .clip(RoundedCornerShape(28.dp))
                 .background(
                     if (dark) {
                         Brush.linearGradient(listOf(HeroDark1, HeroDark2))
@@ -1237,18 +1265,18 @@ private fun HomeScreen(
                         Brush.linearGradient(listOf(Color.White, Color(0xFFFFF1EA)))
                     }
                 )
-                .then(if (dark) Modifier else Modifier.border(1.dp, p.stroke, RoundedCornerShape(22.dp)))
+                .then(if (dark) Modifier else Modifier.border(1.dp, p.stroke, RoundedCornerShape(28.dp)))
         ) {
             Box(
                 Modifier
-                    .size(180.dp)
+                    .size(230.dp)
                     .align(Alignment.TopEnd)
                     .clip(CircleShape)
-                    .background(Coral.copy(alpha = if (dark) 0.16f else 0.10f))
+                    .background(Coral.copy(alpha = if (dark) 0.20f else 0.12f))
             )
             Column(
-                Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(11.dp)
+                Modifier.padding(22.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Row(
                     Modifier
@@ -1275,20 +1303,20 @@ private fun HomeScreen(
                 }
                 Text(
                     if (serviceOn) "Працює" else "На паузі",
-                    fontSize = 20.sp,
+                    fontSize = 26.sp,
                     fontWeight = FontWeight.ExtraBold,
                     color = heroHeading
                 )
                 Text(
                     if (serviceOn) "Торкнися зірки на екрані тесту." else "Натисни «Запустити», щоб почати.",
-                    fontSize = 12.5.sp,
+                    fontSize = 13.5.sp,
                     color = heroSub
                 )
                 Spacer(Modifier.height(2.dp))
                 if (!serviceOn) {
                     Button(
                         onClick = onStart,
-                        modifier = Modifier.fillMaxWidth().height(50.dp),
+                        modifier = Modifier.fillMaxWidth().height(54.dp).shadow(14.dp, RoundedCornerShape(50), spotColor = Coral.copy(alpha = 0.35f), ambientColor = Coral.copy(alpha = 0.20f)),
                         shape = RoundedCornerShape(50),
                         colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
                     ) {
@@ -1303,7 +1331,7 @@ private fun HomeScreen(
                 } else {
                     OutlinedButton(
                         onClick = onStop,
-                        modifier = Modifier.fillMaxWidth().height(50.dp),
+                        modifier = Modifier.fillMaxWidth().height(54.dp),
                         shape = RoundedCornerShape(50),
                         colors = ButtonDefaults.outlinedButtonColors(
                             contentColor = if (dark) Color.White else p.ink
@@ -1333,10 +1361,10 @@ private fun HomeScreen(
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
+                    .clip(RoundedCornerShape(24.dp))
                     .background(p.card)
-                    .border(1.dp, p.stroke, RoundedCornerShape(20.dp))
-                    .padding(vertical = 5.dp)
+                    .border(1.dp, p.stroke, RoundedCornerShape(24.dp))
+                    .padding(vertical = 8.dp)
             ) {
                 AccessRow(
                     num = "01",
@@ -1629,14 +1657,14 @@ private fun PrepScreen(
                     unfocusedLabelColor = p.muted,
                     cursorColor = Coral
                 ),
-                shape = RoundedCornerShape(13.dp)
+                shape = RoundedCornerShape(16.dp)
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = onAnalyze,
                     enabled = !loading,
-                    modifier = Modifier.weight(1f).height(48.dp),
-                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f).height(52.dp).shadow(10.dp, RoundedCornerShape(18.dp), spotColor = Coral.copy(alpha = 0.32f), ambientColor = Coral.copy(alpha = 0.18f)),
+                    shape = RoundedCornerShape(18.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
                 ) {
                     Text(
@@ -1648,8 +1676,8 @@ private fun PrepScreen(
                 OutlinedButton(
                     onClick = onPickPhotos,
                     enabled = !loading,
-                    modifier = Modifier.height(48.dp),
-                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.height(52.dp),
+                    shape = RoundedCornerShape(18.dp),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Coral)
                 ) {
                     Text("З фото", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
@@ -1683,10 +1711,11 @@ private fun PrepScreen(
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
+                            .shadow(6.dp, RoundedCornerShape(22.dp), ambientColor = Color.Black.copy(alpha = 0.05f), spotColor = Color.Black.copy(alpha = 0.10f))
+                            .clip(RoundedCornerShape(22.dp))
                             .background(p.card)
-                            .border(1.dp, p.stroke, RoundedCornerShape(18.dp))
-                            .padding(15.dp),
+                            .border(1.dp, p.stroke, RoundedCornerShape(22.dp))
+                            .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(item.question, fontSize = 12.5.sp, color = p.muted, lineHeight = 17.sp)
@@ -1752,12 +1781,20 @@ private fun AccessRow(
         Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 13.dp),
+            .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(num, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = p.faint)
-        Spacer(Modifier.width(14.dp))
-        Text(title, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = p.ink, modifier = Modifier.weight(1f))
+        Box(
+            Modifier
+                .size(27.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(if (ready) ReadyGreen.copy(alpha = 0.13f) else p.soft),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(num, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, color = if (ready) ReadyGreen else p.muted)
+        }
+        Spacer(Modifier.width(13.dp))
+        Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.ink, modifier = Modifier.weight(1f))
         Text(
             if (ready) "Готово" else actionText,
             fontSize = 12.5.sp,
@@ -1775,7 +1812,7 @@ private fun RowDivider() {
     Box(
         Modifier
             .fillMaxWidth()
-            .padding(start = 52.dp, end = 16.dp)
+            .padding(start = 56.dp, end = 16.dp)
             .height(1.dp)
             .background(p.stroke)
     )
@@ -1786,22 +1823,23 @@ private fun ModeCard(item: AssistMode, selected: Boolean, modifier: Modifier, on
     val p = LocalPalette.current
     Column(
         modifier
-            .clip(RoundedCornerShape(18.dp))
-            .background(if (selected) p.coralSoft.copy(alpha = 0.55f) else p.card)
+            .shadow(if (selected) 10.dp else 4.dp, RoundedCornerShape(22.dp), spotColor = if (selected) Coral.copy(alpha = 0.28f) else Color.Black.copy(alpha = 0.10f), ambientColor = Color.Black.copy(alpha = 0.06f))
+            .clip(RoundedCornerShape(22.dp))
+            .background(if (selected) Brush.linearGradient(listOf(p.coralSoft, p.card)) else Brush.linearGradient(listOf(p.card, p.card)))
             .border(
-                if (selected) 1.8.dp else 1.dp,
+                if (selected) 2.dp else 1.dp,
                 if (selected) Coral else p.stroke,
-                RoundedCornerShape(18.dp)
+                RoundedCornerShape(22.dp)
             )
             .clickable(onClick = onClick)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Box(
             Modifier
-                .size(34.dp)
+                .size(38.dp)
                 .clip(CircleShape)
-                .background(if (selected) Coral else p.coralSoft),
+                .background(if (selected) CoralBrush else Brush.linearGradient(listOf(p.coralSoft, p.coralSoft))),
             contentAlignment = Alignment.Center
         ) {
             val tint = if (selected) Color.White else Coral
@@ -1818,11 +1856,11 @@ private fun ModeCard(item: AssistMode, selected: Boolean, modifier: Modifier, on
             }
         }
         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(item.title, fontSize = 14.sp, lineHeight = 17.sp, fontWeight = FontWeight.Bold, color = p.ink)
+            Text(item.title, fontSize = 15.sp, lineHeight = 18.sp, fontWeight = FontWeight.Bold, color = p.ink)
             Text(
                 item.description,
-                fontSize = 11.5.sp,
-                lineHeight = 15.sp,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
                 color = p.muted,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
@@ -1898,7 +1936,8 @@ private fun SettingsScreen(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Box(
                             Modifier
-                                .size(34.dp)
+                                .size(38.dp)
+                                .shadow(if (bubbleColor == idx) 8.dp else 0.dp, CircleShape, spotColor = Coral.copy(alpha = 0.30f), ambientColor = Coral.copy(alpha = 0.10f))
                                 .clip(CircleShape)
                                 .background(entry.first)
                                 .border(
@@ -1944,12 +1983,13 @@ private fun SettingsScreen(
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Box(
                                 Modifier
-                                    .size(54.dp)
-                                    .clip(RoundedCornerShape(14.dp))
+                                    .size(58.dp)
+                                    .shadow(if (selected) 8.dp else 0.dp, RoundedCornerShape(17.dp), spotColor = Coral.copy(alpha = 0.25f), ambientColor = Coral.copy(alpha = 0.08f))
+                                    .clip(RoundedCornerShape(17.dp))
                                     .border(
                                         if (selected) 2.5.dp else 1.dp,
                                         if (selected) Coral else p.stroke,
-                                        RoundedCornerShape(14.dp)
+                                        RoundedCornerShape(17.dp)
                                     )
                                     .clickable { onAppIcon(idx) }
                             ) {
@@ -2035,8 +2075,8 @@ private fun SettingsScreen(
             )
             Button(
                 onClick = onOpenPrepTest,
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth().height(52.dp).shadow(10.dp, RoundedCornerShape(18.dp), spotColor = Coral.copy(alpha = 0.32f), ambientColor = Coral.copy(alpha = 0.18f)),
+                shape = RoundedCornerShape(18.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
             ) {
                 Text("Почати перевірку", fontSize = 14.sp, fontWeight = FontWeight.Bold)
@@ -2080,10 +2120,10 @@ private fun HistoryScreen(history: List<HistoryItem>, onClear: () -> Unit, onGoH
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp))
+                    .clip(RoundedCornerShape(26.dp))
                     .background(p.card)
-                    .border(1.dp, p.stroke, RoundedCornerShape(22.dp))
-                    .padding(22.dp),
+                    .border(1.dp, p.stroke, RoundedCornerShape(26.dp))
+                    .padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -2109,10 +2149,11 @@ private fun HistoryScreen(history: List<HistoryItem>, onClear: () -> Unit, onGoH
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
+                            .shadow(6.dp, RoundedCornerShape(22.dp), ambientColor = Color.Black.copy(alpha = 0.05f), spotColor = Color.Black.copy(alpha = 0.10f))
+                            .clip(RoundedCornerShape(22.dp))
                             .background(p.card)
-                            .border(1.dp, p.stroke, RoundedCornerShape(18.dp))
-                            .padding(15.dp),
+                            .border(1.dp, p.stroke, RoundedCornerShape(22.dp))
+                            .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         if (item.question.isNotBlank()) {
@@ -2143,11 +2184,12 @@ private fun InfoCard(content: @Composable () -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
+            .shadow(8.dp, RoundedCornerShape(24.dp), ambientColor = Color.Black.copy(alpha = 0.05f), spotColor = Color.Black.copy(alpha = 0.10f))
+            .clip(RoundedCornerShape(24.dp))
             .background(p.card)
-            .border(1.dp, p.stroke, RoundedCornerShape(20.dp))
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .border(1.dp, p.stroke, RoundedCornerShape(24.dp))
+            .padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         content()
     }
@@ -2225,7 +2267,7 @@ private fun StepRow(number: Int, text: String) {
 private fun SettingToggle(title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     val p = LocalPalette.current
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(title, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = p.ink, modifier = Modifier.weight(1f))
+        Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.ink, modifier = Modifier.weight(1f))
         Switch(
             checked = checked,
             onCheckedChange = onChange,
@@ -2246,15 +2288,16 @@ private fun PositionChip(label: String, selected: Boolean, onClick: () -> Unit) 
     val p = LocalPalette.current
     Box(
         Modifier
+            .shadow(if (selected) 6.dp else 0.dp, RoundedCornerShape(50), spotColor = Coral.copy(alpha = 0.35f), ambientColor = Coral.copy(alpha = 0.15f))
             .clip(RoundedCornerShape(50))
             .background(if (selected) Coral else p.soft)
             .border(1.dp, if (selected) Coral else p.stroke, RoundedCornerShape(50))
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 8.dp)
+            .padding(horizontal = 16.dp, vertical = 9.dp)
     ) {
         Text(
             label,
-            fontSize = 12.5.sp,
+            fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             color = if (selected) Color.White else p.body
         )

@@ -90,13 +90,14 @@ class BubbleView(context: Context) : View(context) {
         val radius = minOf(width, height) / 2f
         val cx = width / 2f
         val cy = height / 2f
-        discPaint.shader = android.graphics.LinearGradient(
-            cx - radius, cy - radius, cx + radius, cy + radius,
+        discPaint.shader = android.graphics.RadialGradient(
+            cx - radius * 0.35f, cy - radius * 0.45f, radius * 1.9f,
             c1, c2,
             android.graphics.Shader.TileMode.CLAMP
         )
     }
     private val discPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -108,7 +109,7 @@ class BubbleView(context: Context) : View(context) {
     }
     private val glossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0x24FFFFFF
+        color = 0x30FFFFFF
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
@@ -155,11 +156,26 @@ class BubbleView(context: Context) : View(context) {
         }
         val outer = RectF(cx - rectW / 2f, cy - rectH / 2f, cx + rectW / 2f, cy + rectH / 2f)
 
-        // soft shadow below the shape
-        val shadowRect = RectF(outer.left, outer.top + 3f, outer.right, outer.bottom + 3f)
-        canvas.drawRoundRect(shadowRect, corner, corner, shadowPaint)
+        // soft layered shadow below the shape
+        val shadowA = shadowPaint.alpha
+        listOf(9f to 26, 5f to 42, 2.5f to 64).forEach { (off, a) ->
+            shadowPaint.alpha = a
+            val shadowRect = RectF(outer.left, outer.top + off, outer.right, outer.bottom + off)
+            canvas.drawRoundRect(shadowRect, corner, corner, shadowPaint)
+        }
+        shadowPaint.alpha = shadowA
 
-        canvas.drawRoundRect(outer, corner, corner, discPaint)
+        if (answerText != null && scheme != 4) {
+            // Answer pill: signature coral gradient instead of the scheme disc.
+            pillPaint.shader = android.graphics.LinearGradient(
+                outer.left, outer.top, outer.right, outer.bottom,
+                Color.parseColor("#FF5A2E"), Color.parseColor("#FF8A3D"),
+                android.graphics.Shader.TileMode.CLAMP
+            )
+            canvas.drawRoundRect(outer, corner, corner, pillPaint)
+        } else {
+            canvas.drawRoundRect(outer, corner, corner, discPaint)
+        }
 
         // gloss highlight clipped to the shape
         val clipPath = Path().apply { addRoundRect(outer, corner, corner, Path.Direction.CW) }
@@ -179,9 +195,9 @@ class BubbleView(context: Context) : View(context) {
             outer.right - rimInset, outer.bottom - rimInset
         )
         val rimCorner = (corner - rimInset).coerceAtLeast(2f)
-        ringPaint.alpha = 120
+        ringPaint.alpha = 150
         ringPaint.color = rimColorInt
-        ringPaint.strokeWidth = 1.8f * density
+        ringPaint.strokeWidth = 1.5f * density
         canvas.drawRoundRect(rim, rimCorner, rimCorner, ringPaint)
 
         // Loading progress travels along the rounded-rect contour (the rim).

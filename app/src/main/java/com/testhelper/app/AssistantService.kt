@@ -983,23 +983,28 @@ class AssistantService : Service() {
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pd(14f), pd(11f), pd(14f), pd(12f))
+            setPadding(pd(17f), pd(13f), pd(17f), pd(15f))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = pd(18f).toFloat()
+                cornerRadius = pd(22f).toFloat()
                 // Stealth: dim translucent card with no colored rim.
                 if (SettingsStore.stealthMode && !isError) {
                     setColor(0xD91A1A1E.toInt())
                     setStroke(pd(1f), Color.parseColor("#3A3A42"))
                 } else {
-                    setColor(0xF217171B.toInt())
+                    gradientType = GradientDrawable.LINEAR_GRADIENT
+                    orientation = GradientDrawable.Orientation.TOP_BOTTOM
+                    colors = intArrayOf(
+                        Color.parseColor("#23232F"),
+                        Color.parseColor("#14141A")
+                    )
                     setStroke(
                         pd(1f),
                         if (isError) Color.parseColor("#F59E0B") else Color.parseColor("#FF4D2E")
                     )
                 }
             }
-            elevation = pd(6f).toFloat()
+            elevation = pd(10f).toFloat()
         }
 
         // Drag handle pill
@@ -1008,13 +1013,13 @@ class AssistantService : Service() {
             gravity = Gravity.CENTER_HORIZONTAL
         }
         val handle = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(pd(36f), pd(4f)).apply {
+            layoutParams = LinearLayout.LayoutParams(pd(40f), pd(5f)).apply {
                 bottomMargin = pd(9f)
             }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = pd(2f).toFloat()
-                setColor(Color.parseColor("#44444E"))
+                cornerRadius = pd(2.5f).toFloat()
+                setColor(Color.parseColor("#555560"))
             }
         }
         handleBox.addView(handle)
@@ -1034,7 +1039,7 @@ class AssistantService : Service() {
             typeface = fontBold
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(pd(28f), pd(28f))
+            layoutParams = LinearLayout.LayoutParams(pd(30f), pd(30f))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#2E2E36"))
@@ -1047,7 +1052,7 @@ class AssistantService : Service() {
 
         val answerTextView = TextView(this).apply {
             text = letterText.ifBlank { answer }
-            textSize = 15.5f
+            textSize = 17f
             typeface = ResourcesCompat.getFont(this@AssistantService, R.font.inter_extrabold)
             setTextColor(Color.WHITE)
             setLineSpacing(0f, 1.12f)
@@ -1062,7 +1067,7 @@ class AssistantService : Service() {
                 text = body
                 textSize = 12f
                 typeface = fontRegular
-                setTextColor(Color.parseColor("#C6C6CD"))
+                setTextColor(Color.parseColor("#C9C9D1"))
                 setLineSpacing(0f, 1.25f)
                 setPadding(0, pd(4f), 0, 0)
                 maxLines = 2
@@ -1084,7 +1089,7 @@ class AssistantService : Service() {
         // The card hugs its content: short answers get a narrow card.
         val maxW = minOf(dp(300f), (screenW - dp(28f)).coerceAtLeast(dp(200f)))
         val minW = minOf(dp(if (letterText.isNotBlank()) 150f else 176f), maxW)
-        val desiredW = (answerTextView.paint.measureText(letterText.ifBlank { answer }) + pd(30f)).toInt()
+        val desiredW = (answerTextView.paint.measureText(letterText.ifBlank { answer }) + pd(38f)).toInt()
         val widthPx = desiredW.coerceIn(minW, maxW)
 
         val params = WindowManager.LayoutParams(

@@ -325,6 +325,11 @@ async function searchWeb(env, query) {
 }
 
 function buildPrompt(payload, searchText) {
+  const thinkLine = payload.thinking === 'deep'
+    ? ' Think through the question carefully step by step before answering; verify each option. '
+    : payload.thinking === 'fast'
+      ? ' Answer directly and concisely. '
+      : '';
   const system =
     'You are a precise quiz solver. The user sends a question extracted from a test web page, ' +
     'plus the list of visible options in order. Reply with ONE JSON object only, no markdown: ' +
@@ -334,7 +339,7 @@ function buildPrompt(payload, searchText) {
     'text is the exact correct answer text as shown in the options, or the text to type for open questions. ' +
     'Copy option texts EXACTLY. If SEVERAL options are correct, return indexes with ALL correct positions, letters with ALL their letters, and text with ALL correct texts joined by " • " — never only the first correct option. The question may say "кілька правильних відповідей". ' +
     'For matching tasks return every pair in text like "1-В. Листя • 2-А. Море" and letters like ["1-В","2-А"]. ' +
-    'For any other task type do your best instead of refusing. ' +
+    'For any other task type do your best instead of refusing. ' + thinkLine +
     'needs_search: true only if you are genuinely unsure about a factual detail; then search_query is one short query. ' +
     'Use the page text only to identify the current question.';
   const userLines = [];
@@ -445,14 +450,16 @@ export default {
     let searchUsed = false;
 
     try {
-      let answer = await callModel(env, buildPrompt(payload, ''), 500, installId);
+      const thinkBudgets = { fast: [350, 500], standard: [500, 700], deep: [1500, 1800] };
+      const budget = thinkBudgets[payload.thinking] || thinkBudgets.standard;
+      let answer = await callModel(env, buildPrompt(payload, ''), budget[0], installId);
       // One optional verification round with web search, only when unsure.
       if (answer && answer.confidence < 0.75 && answer.needs_search && env.EXA_API_KEY) {
         const query = answer.search_query || payload.question || '';
         const searchText = await searchWeb(env, query);
         if (searchText) {
           searchUsed = true;
-          const refined = await callModel(env, buildPrompt(payload, searchText), 700, installId);
+          const refined = await callModel(env, buildPrompt(payload, searchText), budget[1], installId);
           if (refined && (typeof refined.index === 'number' || refined.text)) answer = refined;
         }
       }
