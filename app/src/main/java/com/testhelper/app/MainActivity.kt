@@ -197,7 +197,7 @@ private fun interTypography() = Typography(
 private enum class AppScreen(val title: String) {
     HOME("Головна"),
     VIDEO("Відео"),
-    PREP("Тест знань"),
+    PREP("Перевір себе"),
     SETTINGS("Налаштування"),
     HISTORY("Історія")
 }
@@ -482,7 +482,7 @@ private fun HelperScreen() {
                     }
                     PrepItem(
                         qText,
-                        r?.letter?.ifBlank { "?" } ?: "?",
+                        r?.letter ?: "?",
                         r?.text?.ifBlank { "Помилка" } ?: "Помилка",
                         r?.explanation ?: ""
                     )
@@ -543,11 +543,26 @@ private fun HelperScreen() {
                             .put("optionsCount", if (r.options.isNotEmpty()) r.options.size else r.answers.size)
                     )
                 }
+                val joinedLetters = if (r != null && r.answers.isNotEmpty() &&
+                    r.answers.all { it.letter.isNotBlank() }
+                ) {
+                    r.answers.joinToString(", ") { it.letter }.take(48)
+                } else {
+                    ""
+                }
+                val joinedText = when {
+                    r == null || first == null -> "Помилка розпізнавання"
+                    r.answers.size > 1 -> {
+                        val pairs = r.answers.any { it.text.contains("—") || it.text.contains("–") }
+                        r.answers.joinToString(if (pairs) "\n" else " • ") { it.text }
+                    }
+                    else -> first.text
+                }
                 out.add(
                     PrepItem(
                         r?.question?.ifBlank { "Фото питання" } ?: "Фото питання",
-                        first?.letter?.ifBlank { "?" } ?: "?",
-                        first?.text ?: "Помилка розпізнавання",
+                        if (r == null || first == null) "?" else joinedLetters,
+                        joinedText,
                         r?.explanation ?: ""
                     )
                 )
@@ -1547,7 +1562,7 @@ private fun PrepScreen(
             }
             Spacer(Modifier.width(11.dp))
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("Тест знань", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
+                Text("Перевір себе", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
                 Text(
                     "Перевір, як помічник відповідає — без запуску на самому тесті",
                     fontSize = 12.sp,
@@ -1655,20 +1670,22 @@ private fun PrepScreen(
                     ) {
                         Text(item.question, fontSize = 12.5.sp, color = p.muted, lineHeight = 17.sp)
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(p.coralSoft)
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    item.letter.ifBlank { "?" },
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    color = p.coralDeep
-                                )
+                            if (item.letter.isNotBlank()) {
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(p.coralSoft)
+                                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        item.letter,
+                                        fontSize = if (item.letter.length <= 6) 16.sp else 12.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = p.coralDeep
+                                    )
+                                }
+                                Spacer(Modifier.width(12.dp))
                             }
-                            Spacer(Modifier.width(12.dp))
                             Text(
                                 item.text,
                                 fontSize = 15.sp,
@@ -1988,7 +2005,7 @@ private fun SettingsScreen(
         }
 
         InfoCard {
-            Text("Тест знань", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
+            Text("Перевір себе", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
             Text(
                 "Встав питання або прикріпи фото — і побачиш, як помічник відповідає, прямо тут.",
                 fontSize = 12.5.sp,
@@ -2001,7 +2018,7 @@ private fun SettingsScreen(
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
             ) {
-                Text("Відкрити тест знань", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text("Почати перевірку", fontSize = 14.sp, fontWeight = FontWeight.Bold)
             }
         }
 

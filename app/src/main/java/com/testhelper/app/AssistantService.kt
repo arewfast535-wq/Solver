@@ -884,24 +884,27 @@ class AssistantService : Service() {
     // ---------- answer card overlay ----------
 
     private fun showResultCard(result: AnalysisResult) {
-        // Single short answer can be shown right inside the bubble.
-        val single = result.answers.singleOrNull()
-        if (SettingsStore.answerOutput == "button" &&
-            single != null &&
-            single.text.length <= 26 &&
-            !single.text.contains("\n")
-        ) {
+        // Short answers (including several correct options / matching pairs /
+        // several typed blanks) can be shown right inside the bubble.
+        if (SettingsStore.answerOutput == "button" && result.answers.isNotEmpty()) {
+            val allHaveLetters = result.answers.all { it.letter.isNotBlank() }
             val pillText = when (SettingsStore.answerDisplay) {
-                "text" -> single.text
-                "both" -> if (single.letter.isNotBlank()) {
-                    "${single.letter} · ${single.text}"
+                "text" -> result.answers.joinToString(" • ") { it.text }
+                "both" -> if (allHaveLetters) {
+                    result.answers.joinToString(" • ") { "${it.letter} · ${it.text}" }
                 } else {
-                    single.text
+                    result.answers.joinToString(" • ") { it.text }
                 }
-                else -> single.letter.ifBlank { single.text }
+                else -> if (allHaveLetters) {
+                    result.answers.joinToString(", ") { it.letter }
+                } else {
+                    result.answers.joinToString(" • ") { it.text }
+                }
             }
-            showAnswerInBubble(pillText)
-            return
+            if (pillText.length <= 26 && !pillText.contains("\n")) {
+                showAnswerInBubble(pillText)
+                return
+            }
         }
         removeAnswerCard()
         val answerText = if (result.answers.isEmpty()) {
@@ -931,7 +934,7 @@ class AssistantService : Service() {
             title = if (result.answers.isEmpty()) "Підказка" else "Правильна відповідь",
             answer = answerText,
             body = bodyText,
-            copyText = result.answers.firstOrNull()?.text,
+            copyText = result.answers.joinToString("\n") { it.text }.takeIf { it.isNotBlank() },
             autoDismissMs = if (SettingsStore.answerHoldSec <= 0) {
                 Long.MAX_VALUE
             } else {

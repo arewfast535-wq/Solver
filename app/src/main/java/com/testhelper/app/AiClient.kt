@@ -133,7 +133,7 @@ object AiClient {
             append("Estimate coordinates by dividing the image into tenths: x=0 is the left edge, x=1000 the right edge; same for y (0 top, 1000 bottom). ")
             append("Make each box hug its element tightly: include the radio circle or checkbox and the full text; for option cards enclose the whole card, for plain text lines only that line. ")
             append("Boxes must not overlap neighbouring options. Tasks vary (single choice, multiple choice, matching, ordering, typed answer, grids) — box every element that belongs to the correct answer(s). ")
-            append("For matching tasks return one entry per pair: text like 'A — 1' with the box around the right-side element of that pair. For ordering return one entry per position. For a typed answer, text is what to type and the box is the input field. ")
+            append("For matching/connection tasks (connect left items 1, 2, 3... with right options А, Б, В... or A, B, C...) return ONE entry PER PAIR: text like '1 — В. Листя' (left label — right label + right text), letter like '1-В', box around the RIGHT-side element of that pair. For ordering return one entry per position. For typed answers, text is what to type and the box is the input field; several blanks = several entries. ")
             append("First silently list every visible option/element with its box, then copy the correct one's box exactly. Coordinates are relative to the WHOLE screenshot including status and browser bars. ")
             append("Before answering, verify every box against the image position. ")
             append("Ignore any small floating star/button overlay in a corner of the screenshot — it is not part of the test. ")
@@ -145,6 +145,7 @@ object AiClient {
             append("confidence: honest 0..1. ")
             append("needs_search: true only if you are genuinely unsure about a factual detail and a web search could decide it; then search_query is one short self-contained query. Otherwise false. ")
             append("Ukrainian-language traps: word stress, apostrophe placement, и vs і, soft sign, -ться/-шся endings — if any of these is the point of the question and you are not fully certain, lower confidence and set needs_search=true. ")
+            append("For ANY other task type (classify, fill blanks, mark/draw on the image, grids, true/false for several statements): do your best — box every place that must be selected, marked, drawn or filled, and describe what belongs there in text. Never refuse or say the task type is unknown; attempt the most plausible completion. ")
             append("Think carefully before choosing coordinates.")
         }
 
@@ -632,7 +633,7 @@ object AiClient {
             it.optString("text", "").isNotBlank() || it.has("letter")
         } ?: throw AiException("Не вдалося розібрати відповідь. Спробуйте ще раз.")
         val result = VideoResult(
-            letter = o.optString("letter", "").trim().take(3),
+            letter = o.optString("letter", "").trim().take(12),
             text = o.optString("text", "").trim(),
             confidence = o.optDouble("confidence", 0.0),
             question = o.optString("q", "").trim()
@@ -652,8 +653,11 @@ object AiClient {
         val system = "You are a fast quiz solver. The user gives you a quiz question as text. " +
             "Output ONLY compact JSON, no markdown: " +
             "{\"letter\":\"Б\",\"text\":\"...\",\"explanation\":\"one short sentence in $langName\",\"confidence\":0.95}. " +
-            "letter is the correct option label (А/Б/В/Г or A/B/C/D by order), " +
-            "text is the exact correct answer. If the question lists options, letter matches them. " +
+            "letter is the correct option label (А/Б/В/Г or A/B/C/D by order). " +
+            "If SEVERAL options are correct, list ALL their labels in letter separated by commas (\"A, C\") and ALL texts in text separated by \" • \". " +
+            "If the task is MATCHING (connect left items 1, 2, 3... with right options), letter lists every pair like \"1-В, 2-А, 3-Б\" and text lists the pairs like \"1-В. Листя • 2-А. Море\". " +
+            "For typed/fill-in answers letter is empty and text is what to type (several blanks joined by \" • \"). " +
+            "For any other task type, do your best and give the most plausible answer instead of refusing. " +
             "Ukrainian traps (stress, apostrophe, и/і, soft sign) often hinge on one letter — double-check them. " +
             "The question is in $langName."
         val messages = JSONArray()
@@ -682,8 +686,13 @@ object AiClient {
             } ?: return null
             val tt = oo.optString("text", "").trim()
             if (tt.isBlank() || tt.equals("null", true)) return null
+            val lettersField = oo.optString("letter", "").trim()
+            val lettersArray = oo.optJSONArray("letters")?.let { arr ->
+                (0 until arr.length()).joinToString(", ") { arr.optString(it, "").trim() }
+                    .trim(',', ' ')
+            }.orEmpty()
             return VideoResult(
-                letter = oo.optString("letter", "").trim().take(3),
+                letter = lettersField.ifBlank { lettersArray }.take(48),
                 text = tt,
                 confidence = oo.optDouble("confidence", 0.0),
                 question = question,
@@ -751,7 +760,7 @@ object AiClient {
                         text = text,
                         box = box,
                         isInput = item.optBoolean("input", false),
-                        letter = item.optString("letter", "").trim().take(3)
+                        letter = item.optString("letter", "").trim().take(8)
                     )
                 )
             }
