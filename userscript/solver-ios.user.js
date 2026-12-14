@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.3.0
+// @version      0.4.0
 // @description  Плаваюча кнопка на сторінці тесту: читає питання і варіанти зі сторінки та показує літеру правильної відповіді.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -217,11 +217,57 @@
   }
 
   // ---- Optional own OpenRouter key (direct calls, bypasses our worker) ----
-  function ownKey() {
-    try { return (localStorage.getItem('solver_or_key') || '').trim(); } catch (e) { return ''; }
+  var PRESETS = {
+    openai: { url: 'https://api.openai.com/v1', model: 'gpt-4o-mini', label: 'Свой ключ OpenAI' },
+    anthropic: { url: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-5', label: 'Свой ключ Anthropic' },
+    gemini: { url: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash', label: 'Свой ключ Google Gemini' },
+    deepseek: { url: 'https://api.deepseek.com/v1', model: 'deepseek-chat', label: 'Свой ключ DeepSeek' },
+    openrouter: { url: 'https://api.openrouter.ai/api/v1', model: '', label: 'Свой ключ OpenRouter' }
+  };
+
+  function apiKeysMap() {
+    try { return JSON.parse(localStorage.getItem('solver_keys') || '{}') || {}; } catch (e) { return {}; }
   }
-  function useOwnKey() {
-    try { return localStorage.getItem('solver_use_own') === '1' && !!ownKey(); } catch (e) { return false; }
+  function selectedProvider() {
+    try { return localStorage.getItem('solver_provider') || 'server'; } catch (e) { return 'server'; }
+  }
+  function providerKey(prov) {
+    var map = apiKeysMap();
+    if (map[prov]) return String(map[prov]).trim();
+    if (prov === 'custom') {
+      try { return (localStorage.getItem('solver_custom_key') || '').trim(); } catch (e) {}
+    }
+    if (prov === 'openrouter') {
+      try { return (localStorage.getItem('solver_or_key') || '').trim(); } catch (e) {}
+    }
+    return '';
+  }
+  function providerConfig(prov) {
+    if (prov === 'custom') {
+      var cu = '';
+      var cm = '';
+      try { cu = (localStorage.getItem('solver_custom_url') || '').trim(); } catch (e) {}
+      try { cm = (localStorage.getItem('solver_custom_model') || '').trim(); } catch (e) {}
+      return { url: cu, model: cm };
+    }
+    var preset = PRESETS[prov];
+    if (!preset) return { url: '', model: '' };
+    var saved = {};
+    try {
+      var all = JSON.parse(localStorage.getItem('solver_preset_fields') || '{}') || {};
+      saved = all[prov] || {};
+    } catch (e) {}
+    var model = saved.model || preset.model;
+    if (prov === 'openrouter' && !saved.model) {
+      model = (Date.now() < OR_FREE_UNTIL) ? 'meta/muse-ember-1.1:free' : 'meta/muse-ember';
+    }
+    return { url: saved.url || preset.url, model: model };
+  }
+  function useDirectProvider() {
+    var prov = selectedProvider();
+    if (prov === 'server') return false;
+    var cfg = providerConfig(prov);
+    return !!providerKey(prov) && !!cfg.url && !!cfg.model;
   }
 
   var OR_FREE_UNTIL = Date.parse('2026-12-16T07:59:00Z');
@@ -298,28 +344,35 @@
     };
   }
 
-  function solveViaOwnKey(question, optionTexts, text) {
-    var model = (Date.now() < OR_FREE_UNTIL) ? 'meta/muse-ember-1.1:free' : 'meta/muse-ember';
-    return fetch('https://openrouter.ai/api/v1/chat/completions', {
+  function solveViaProvider(question, optionTexts, text) {
+    var prov = selectedProvider();
+    var cfg = providerConfig(prov);
+    var key = providerKey(prov);
+    if (!key || !cfg.url || !cfg.model) return Promise.reject(new Error('provider incomplete'));
+    var url = cfg.url.slice(-16) === '/chat/completions'
+      ? cfg.url
+      : cfg.url.replace(/\/+$/, '') + '/chat/completions';
+    var body = {
+      model: cfg.model,
+      messages: buildMessages(question, optionTexts, text),
+      stream: false,
+      temperature: 0.2,
+      max_tokens: 1200
+    };
+    return fetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': 'Bearer ' + ownKey()
+        'Authorization': 'Bearer ' + key
       },
-      body: JSON.stringify({
-        model: model,
-        messages: buildMessages(question, optionTexts, text),
-        stream: false,
-        temperature: 0.2,
-        max_tokens: 1200
-      })
+      body: JSON.stringify(body)
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
-        if (!r.ok) throw new Error('own key failed (' + r.status + ')');
+        if (!r.ok) throw new Error('provider failed (' + r.status + ')');
         var content = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
         var parsed = parseModelJson(content);
         var normalized = normalizeAnswer(parsed, optionTexts);
-        if (!normalized || (!normalized.letter && !normalized.text)) throw new Error('empty own-key answer');
+        if (!normalized || (!normalized.letter && !normalized.text)) throw new Error('empty provider answer');
         return normalized;
       });
     });
@@ -360,8 +413,8 @@
 
     var optionTexts = options.map(function (o) { return o.text; });
     var page = pageText();
-    var promise = useOwnKey()
-      ? solveViaOwnKey(question, optionTexts, page).catch(function () {
+    var promise = useDirectProvider()
+      ? solveViaProvider(question, optionTexts, page).catch(function () {
           return solveViaWorker(question, optionTexts, page);
         })
       : solveViaWorker(question, optionTexts, page);
@@ -389,6 +442,24 @@
         busy = false;
         btn.classList.remove('solver-busy');
       });
+  }
+
+  function refreshSettingsPanel(panel, provOverride) {
+    var prov = provOverride || selectedProvider();
+    var cfg = providerConfig(prov);
+    var select = panel.querySelector('#solver-provider-select');
+    var input = panel.querySelector('#solver-or-key-input');
+    var label = panel.querySelector('#solver-key-label');
+    var urlInput = panel.querySelector('#solver-custom-url');
+    var modelInput = panel.querySelector('#solver-custom-model');
+    if (select) select.value = prov;
+    if (input) input.value = providerKey(prov);
+    if (label) {
+      var preset = PRESETS[prov];
+      label.textContent = preset ? preset.label : 'Свой ключ провайдера (необязательно)';
+    }
+    if (urlInput) urlInput.value = cfg.url;
+    if (modelInput) modelInput.value = cfg.model;
   }
 
   function buildButton() {
@@ -436,10 +507,22 @@
     panel.style.display = 'none';
     panel.innerHTML =
       '<div style="font:700 16px system-ui,sans-serif;margin-bottom:8px">Solver — настройки</div>' +
-      '<label style="display:block;font:600 13px system-ui,sans-serif;margin-bottom:6px">Свой ключ OpenRouter (необязательно)</label>' +
-      '<input id="solver-or-key-input" type="password" placeholder="sk-or-v1-..." style="width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid #3a3a44;background:#1c1c22;color:#fff;font:14px system-ui,sans-serif">' +
-      '<label style="display:flex;gap:8px;align-items:center;margin:10px 0;font:14px system-ui,sans-serif"><input id="solver-use-own" type="checkbox" style="width:18px;height:18px"> Использовать свой ключ напрямую</label>' +
-      '<div style="font:12px system-ui,sans-serif;color:#9a9aa5;line-height:1.45;margin-bottom:12px">Ключ хранится только на этом устройстве. Получить ключ: openrouter.ai/keys. Без своего ключа запросы идут через сервер Solver.</div>' +
+      '<label style="display:block;font:600 13px system-ui,sans-serif;margin-bottom:6px">Провайдер ответов</label>' +
+      '<select id="solver-provider-select" style="width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid #3a3a44;background:#1c1c22;color:#fff;font:14px system-ui,sans-serif;margin-bottom:10px">' +
+      '<option value="server">Наш сервер Solver (по умолчанию)</option>' +
+      '<option value="openai">OpenAI</option>' +
+      '<option value="anthropic">Anthropic (Claude)</option>' +
+      '<option value="gemini">Google Gemini</option>' +
+      '<option value="deepseek">DeepSeek</option>' +
+      '<option value="openrouter">OpenRouter</option>' +
+      '<option value="custom">Свой (любой OpenAI-совместимый)</option></select>' +
+      '<label style="display:block;font:600 13px system-ui,sans-serif;margin-bottom:6px">Base URL провайдера</label>' +
+      '<input id="solver-custom-url" type="text" placeholder="https://api.example.com/v1" style="width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid #3a3a44;background:#1c1c22;color:#fff;font:14px system-ui,sans-serif;margin-bottom:8px">' +
+      '<label style="display:block;font:600 13px system-ui,sans-serif;margin-bottom:6px">ID модели</label>' +
+      '<input id="solver-custom-model" type="text" placeholder="напр. meta/muse-ember-1.1:free" style="width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid #3a3a44;background:#1c1c22;color:#fff;font:14px system-ui,sans-serif;margin-bottom:8px">' +
+      '<label style="display:block;font:600 13px system-ui,sans-serif;margin-bottom:6px">Свой ключ провайдера (необязательно)</label>' +
+      '<input id="solver-or-key-input" type="password" placeholder="API key..." style="width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid #3a3a44;background:#1c1c22;color:#fff;font:14px system-ui,sans-serif">' +
+      '<div style="font:12px system-ui,sans-serif;color:#9a9aa5;line-height:1.45;margin:10px 0">Укажи свои Base URL, ID модели и ключ любого OpenAI-совместимого провайдера. Данные хранятся только на этом устройстве. Если свой провайдер недоступен — автоматический переход на сервер Solver.</div>' +
       '<div style="display:flex;gap:8px"><button id="solver-save-key" type="button" style="flex:1;padding:10px;border-radius:999px;border:none;background:#FF4D2E;color:#fff;font:700 14px system-ui,sans-serif">Сохранить</button><button id="solver-delete-key" type="button" style="flex:1;padding:10px;border-radius:999px;border:1px solid #3a3a44;background:transparent;color:#fff;font:700 14px system-ui,sans-serif">Удалить ключ</button></div>';
     document.body.appendChild(panel);
 
@@ -451,39 +534,59 @@
       e.stopPropagation();
       var open = panel.style.display !== 'none';
       if (!open) {
-        var input = panel.querySelector('#solver-or-key-input');
-        var checkbox = panel.querySelector('#solver-use-own');
-        if (input) input.value = ownKey();
-        if (checkbox) {
-          try { checkbox.checked = localStorage.getItem('solver_use_own') === '1'; } catch (err) {}
-        }
+        refreshSettingsPanel(panel);
       }
       panel.style.display = open ? 'none' : 'block';
     });
     var saveBtn = panel.querySelector('#solver-save-key');
     var deleteBtn = panel.querySelector('#solver-delete-key');
+    var providerSelect = panel.querySelector('#solver-provider-select');
+    if (providerSelect) providerSelect.addEventListener('change', function () {
+      refreshSettingsPanel(panel, providerSelect.value);
+    });
     if (saveBtn) saveBtn.addEventListener('click', function (e) {
       e.stopPropagation();
+      var prov = providerSelect ? providerSelect.value : 'server';
       try {
-        var input2 = panel.querySelector('#solver-or-key-input');
-        var checkbox2 = panel.querySelector('#solver-use-own');
-        localStorage.setItem('solver_or_key', input2 ? input2.value.trim() : '');
-        localStorage.setItem('solver_use_own', checkbox2 && checkbox2.checked ? '1' : '0');
+        var urlInput = panel.querySelector('#solver-custom-url');
+        var modelInput = panel.querySelector('#solver-custom-model');
+        var keyInput = panel.querySelector('#solver-or-key-input');
+        var keyVal = keyInput ? keyInput.value.trim() : '';
+        var map = apiKeysMap();
+        map[prov] = keyVal;
+        localStorage.setItem('solver_keys', JSON.stringify(map));
+        localStorage.setItem('solver_provider', prov);
+        if (prov === 'custom') {
+          localStorage.setItem('solver_custom_url', urlInput ? urlInput.value.trim() : '');
+          localStorage.setItem('solver_custom_model', modelInput ? modelInput.value.trim() : '');
+          localStorage.setItem('solver_custom_key', keyVal);
+        } else if (PRESETS[prov]) {
+          var allFields = {};
+          try { allFields = JSON.parse(localStorage.getItem('solver_preset_fields') || '{}') || {}; } catch (err) {}
+          allFields[prov] = {
+            url: urlInput ? urlInput.value.trim() : '',
+            model: modelInput ? modelInput.value.trim() : ''
+          };
+          localStorage.setItem('solver_preset_fields', JSON.stringify(allFields));
+        }
+        localStorage.setItem('solver_or_key', map.openrouter || '');
+        localStorage.setItem('solver_use_own', prov === 'openrouter' ? '1' : '0');
       } catch (err) {}
       panel.style.display = 'none';
-      showToast(useOwnKey() ? 'Свой ключ сохранён и включён' : 'Настройки сохранены (используется сервер Solver)', 3500);
+      showToast(prov === 'server' ? 'Используется сервер Solver' : 'Провайдер сохранён: ' + prov, 3500);
     });
     if (deleteBtn) deleteBtn.addEventListener('click', function (e) {
       e.stopPropagation();
+      var prov2 = providerSelect ? providerSelect.value : 'server';
       try {
-        localStorage.removeItem('solver_or_key');
-        localStorage.removeItem('solver_use_own');
+        var map2 = apiKeysMap();
+        delete map2[prov2];
+        localStorage.setItem('solver_keys', JSON.stringify(map2));
+        if (prov2 === 'custom') localStorage.removeItem('solver_custom_key');
+        if (prov2 === 'openrouter') localStorage.removeItem('solver_or_key');
       } catch (err) {}
-      var input3 = panel.querySelector('#solver-or-key-input');
-      var checkbox3 = panel.querySelector('#solver-use-own');
-      if (input3) input3.value = '';
-      if (checkbox3) checkbox3.checked = false;
-      showToast('Ключ удалён', 3000);
+      refreshSettingsPanel(panel);
+      showToast('Ключ провайдера удалён', 3000);
     });
   }
 
