@@ -508,7 +508,7 @@
     panel.innerHTML =
       '<div style="font:700 16px system-ui,sans-serif;margin-bottom:8px">Solver — настройки</div>' +
       '<label style="display:block;font:600 13px system-ui,sans-serif;margin-bottom:6px">Провайдер ответов</label>' +
-      '<select id="solver-provider-select" style="width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid #3a3a44;background:#1c1c22;color:#fff;font:14px system-ui,sans-serif;margin-bottom:10px">' +
+      '<select id="solver-provider-select" style="width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid #3a3a44;background:#1c1c22;color:#fff;color-scheme:dark;font:14px system-ui,sans-serif;margin-bottom:10px">' +
       '<option value="server">Наш сервер Solver (по умолчанию)</option>' +
       '<option value="openai">OpenAI</option>' +
       '<option value="anthropic">Anthropic (Claude)</option>' +
