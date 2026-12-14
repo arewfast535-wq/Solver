@@ -329,7 +329,15 @@ private fun HelperScreen() {
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) refreshStatuses()
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshStatuses()
+                // Re-check access on every return to the foreground: a ban or
+                // min-version rule applied while the app was in the background
+                // must take effect without a cold restart.
+                GateChecker.checkAsync(context, force = true) { decision ->
+                    gateDecision = decision
+                }
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }

@@ -70,12 +70,20 @@ object GateChecker {
 
     fun cachedBlocked(context: Context): Boolean = cachedDecision(context)?.blocked == true
 
-    fun checkAsync(context: Context, onResult: (Decision) -> Unit) {
+    fun checkAsync(context: Context, force: Boolean = false, onResult: (Decision) -> Unit) {
         val appContext = context.applicationContext
         val base = BuildConfig.STATS_URL.trim().trimEnd('/')
         if (base.isBlank()) {
             onResult(cachedDecision(appContext) ?: Decision(blocked = false))
             return
+        }
+        if (!force) {
+            val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val last = prefs.getLong("checked_at_ms", 0L)
+            if (last > 0 && System.currentTimeMillis() - last < 30_000L) {
+                onResult(cachedDecision(appContext) ?: Decision(blocked = false))
+                return
+            }
         }
         Thread {
             var decision: Decision? = null

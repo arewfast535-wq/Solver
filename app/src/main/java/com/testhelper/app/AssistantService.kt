@@ -556,6 +556,11 @@ class AssistantService : Service() {
 
     private fun analyzeCurrentScreen() {
         if (busy) return
+        if (GateChecker.cachedBlocked(this)) {
+            showErrorCard("Доступ заблоковано. Деталі — у застосунку Solver.")
+            stopSelf()
+            return
+        }
 
         // Filming mode is fully scripted: no screen capture at all (it would
         // clash with the screen recorder's own capture session). Each tap
