@@ -446,15 +446,21 @@
       });
   }
 
+  var panelProvider = null;
+
   function refreshSettingsPanel(panel, provOverride) {
     var prov = provOverride || selectedProvider();
+    panelProvider = prov;
     var cfg = providerConfig(prov);
-    var select = panel.querySelector('#solver-provider-select');
+    panel.querySelectorAll('[data-provider]').forEach(function (chip) {
+      var active = chip.getAttribute('data-provider') === prov;
+      if (active) chip.classList.add('solver-chip-active');
+      else chip.classList.remove('solver-chip-active');
+    });
     var input = panel.querySelector('#solver-or-key-input');
     var label = panel.querySelector('#solver-key-label');
     var urlInput = panel.querySelector('#solver-custom-url');
     var modelInput = panel.querySelector('#solver-custom-model');
-    if (select) select.value = prov;
     if (input) input.value = providerKey(prov);
     if (label) {
       var preset = PRESETS[prov];
@@ -469,14 +475,23 @@
     var style = document.createElement('style');
     style.textContent =
       '#solver-star-btn{position:fixed;right:16px;bottom:calc(24px + env(safe-area-inset-bottom));' +
-      'height:56px;min-width:56px;padding:0 14px;border-radius:999px;border:2px solid #FF4D2E;' +
-      'background:linear-gradient(145deg,#34343F,#131318);color:#fff;font:700 20px system-ui,sans-serif;' +
+      'height:58px;min-width:58px;padding:0 16px;border-radius:999px;border:1.5px solid rgba(255,122,69,.85);' +
+      'background:linear-gradient(150deg,rgba(58,58,70,.94),rgba(19,19,24,.94));backdrop-filter:blur(14px) saturate(1.5);-webkit-backdrop-filter:blur(14px) saturate(1.5);color:#fff;font:700 21px system-ui,sans-serif;' +
       'display:flex;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;' +
-      'box-shadow:0 6px 18px rgba(0,0,0,.35);touch-action:manipulation;user-select:none;-webkit-user-select:none;}' +
-      '#solver-star-btn.solver-pill{font-size:16px;}' +
+      'box-shadow:0 10px 28px rgba(0,0,0,.42),0 0 0 4px rgba(255,77,46,.14);touch-action:manipulation;user-select:none;-webkit-user-select:none;transition:transform .15s ease;}' +
+      '#solver-star-btn:active{transform:scale(.93);}' +
+      '#solver-star-btn.solver-pill{font-size:16px;letter-spacing:.02em;}' +
       '#solver-star-btn.solver-busy{animation:solverPulse .8s ease-in-out infinite alternate;}' +
-      '#solver-gear-btn{position:fixed;right:16px;bottom:calc(96px + env(safe-area-inset-bottom));width:44px;height:44px;border-radius:999px;border:2px solid #3a3a44;background:rgba(20,20,24,.92);color:#fff;font-size:18px;display:flex;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;touch-action:manipulation;}' +
-      '#solver-settings-panel{position:fixed;right:16px;bottom:calc(152px + env(safe-area-inset-bottom));width:min(340px,88vw);background:#17171c;color:#fff;border:2px solid #FF4D2E;border-radius:18px;padding:16px;z-index:2147483647;box-shadow:0 12px 32px rgba(0,0,0,.45);}' +
+      '#solver-gear-btn{position:fixed;right:16px;bottom:calc(98px + env(safe-area-inset-bottom));width:44px;height:44px;border-radius:999px;border:1px solid rgba(255,255,255,.16);background:rgba(24,24,32,.82);backdrop-filter:blur(14px) saturate(1.4);-webkit-backdrop-filter:blur(14px) saturate(1.4);color:#C9CEDA;font-size:18px;display:flex;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;box-shadow:0 8px 22px rgba(0,0,0,.35);touch-action:manipulation;transition:transform .15s ease;}' +
+      '#solver-gear-btn:active{transform:scale(.92);}' +
+      '#solver-settings-panel{position:fixed;right:16px;bottom:calc(156px + env(safe-area-inset-bottom));width:min(356px,90vw);background:rgba(22,22,30,.94);backdrop-filter:blur(20px) saturate(1.5);-webkit-backdrop-filter:blur(20px) saturate(1.5);color:#fff;border:1px solid rgba(255,255,255,.14);border-radius:26px;padding:20px;z-index:2147483647;box-shadow:0 24px 60px rgba(0,0,0,.5);animation:solverPanelIn .22s ease;max-height:calc(100dvh - 176px);overflow-y:auto;}' +
+      '@keyframes solverPanelIn{from{opacity:0;transform:translateY(10px) scale(.98);}to{opacity:1;transform:none;}}' +
+      '.solver-chip{display:flex;align-items:center;gap:7px;padding:10px 12px;border-radius:14px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.06);color:#C9CEDA;font:600 13px system-ui,sans-serif;cursor:pointer;text-align:left;transition:all .15s ease;}' +
+      '.solver-chip:active{transform:scale(.97);}' +
+      '.solver-chip-active{background:linear-gradient(135deg,#FF4D2E,#FF7A45)!important;border-color:transparent!important;color:#fff!important;box-shadow:0 6px 18px rgba(255,77,46,.35);}' +
+      '.solver-chip-dot{width:8px;height:8px;border-radius:999px;flex:0 0 8px;}' +
+      '#solver-settings-panel input{outline:none;}' +
+      '#solver-settings-panel input:focus{border-color:#FF7A45!important;box-shadow:0 0 0 3px rgba(255,122,69,.22);}' +
       '@keyframes solverPulse{from{transform:scale(1)}to{transform:scale(.9);opacity:.75}}';
     document.head.appendChild(style);
 
@@ -508,24 +523,27 @@
     panel.id = 'solver-settings-panel';
     panel.style.display = 'none';
     panel.innerHTML =
-      '<div style="font:700 16px system-ui,sans-serif;margin-bottom:8px">Solver — настройки</div>' +
-      '<label style="display:block;font:600 13px system-ui,sans-serif;margin-bottom:6px">Провайдер ответов</label>' +
-      '<select id="solver-provider-select" style="width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid #3a3a44;background:#1c1c22;color:#fff;color-scheme:dark;font:14px system-ui,sans-serif;margin-bottom:10px">' +
-      '<option value="server">Наш сервер Solver (по умолчанию)</option>' +
-      '<option value="openai">OpenAI</option>' +
-      '<option value="anthropic">Anthropic (Claude)</option>' +
-      '<option value="gemini">Google Gemini</option>' +
-      '<option value="deepseek">DeepSeek</option>' +
-      '<option value="openrouter">OpenRouter</option>' +
-      '<option value="custom">Свой (любой OpenAI-совместимый)</option></select>' +
-      '<label style="display:block;font:600 13px system-ui,sans-serif;margin-bottom:6px">Base URL провайдера</label>' +
-      '<input id="solver-custom-url" type="text" placeholder="https://api.example.com/v1" style="width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid #3a3a44;background:#1c1c22;color:#fff;font:14px system-ui,sans-serif;margin-bottom:8px">' +
-      '<label style="display:block;font:600 13px system-ui,sans-serif;margin-bottom:6px">ID модели</label>' +
-      '<input id="solver-custom-model" type="text" placeholder="напр. meta/muse-ember-1.1:free" style="width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid #3a3a44;background:#1c1c22;color:#fff;font:14px system-ui,sans-serif;margin-bottom:8px">' +
-      '<label style="display:block;font:600 13px system-ui,sans-serif;margin-bottom:6px">Свой ключ провайдера (необязательно)</label>' +
-      '<input id="solver-or-key-input" type="password" placeholder="API key..." style="width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid #3a3a44;background:#1c1c22;color:#fff;font:14px system-ui,sans-serif">' +
-      '<div style="font:12px system-ui,sans-serif;color:#9a9aa5;line-height:1.45;margin:10px 0">Укажи свои Base URL, ID модели и ключ любого OpenAI-совместимого провайдера. Данные хранятся только на этом устройстве. Если свой провайдер недоступен — автоматический переход на сервер Solver.</div>' +
-      '<div style="display:flex;gap:8px"><button id="solver-save-key" type="button" style="flex:1;padding:10px;border-radius:999px;border:none;background:#FF4D2E;color:#fff;font:700 14px system-ui,sans-serif">Сохранить</button><button id="solver-delete-key" type="button" style="flex:1;padding:10px;border-radius:999px;border:1px solid #3a3a44;background:transparent;color:#fff;font:700 14px system-ui,sans-serif">Удалить ключ</button></div>';
+      '<div style="display:flex;align-items:center;gap:11px;margin-bottom:16px">' +
+      '<div style="width:38px;height:38px;border-radius:12px;background:linear-gradient(145deg,#34343F,#131318);border:1.5px solid rgba(255,122,69,.8);display:flex;align-items:center;justify-content:center;font-size:18px;color:#fff;flex:0 0 38px">★</div>' +
+      '<div><div style="font:800 17px system-ui,sans-serif;line-height:1.15">Solver</div>' +
+      '<div style="font:12px system-ui,sans-serif;color:#9AA3B5;margin-top:2px">Провайдер ответов</div></div></div>' +
+      '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px">' +
+      '<button type="button" data-provider="server" class="solver-chip" style="grid-column:1/-1"><span class="solver-chip-dot" style="background:#FF7A45"></span>Наш сервер Solver</button>' +
+      '<button type="button" data-provider="openai" class="solver-chip"><span class="solver-chip-dot" style="background:#10B37F"></span>OpenAI</button>' +
+      '<button type="button" data-provider="anthropic" class="solver-chip"><span class="solver-chip-dot" style="background:#D97757"></span>Anthropic</button>' +
+      '<button type="button" data-provider="gemini" class="solver-chip"><span class="solver-chip-dot" style="background:#38BDF8"></span>Gemini</button>' +
+      '<button type="button" data-provider="deepseek" class="solver-chip"><span class="solver-chip-dot" style="background:#5B8CFF"></span>DeepSeek</button>' +
+      '<button type="button" data-provider="openrouter" class="solver-chip"><span class="solver-chip-dot" style="background:#A78BFA"></span>OpenRouter</button>' +
+      '<button type="button" data-provider="custom" class="solver-chip"><span class="solver-chip-dot" style="background:#FBBF24"></span>Свой вариант</button>' +
+      '</div>' +
+      '<label style="display:block;font:600 11px system-ui,sans-serif;letter-spacing:.08em;text-transform:uppercase;color:#8B94A7;margin-bottom:6px">Base URL провайдера</label>' +
+      '<input id="solver-custom-url" type="text" placeholder="https://api.example.com/v1" style="width:100%;box-sizing:border-box;padding:11px 12px;border-radius:14px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.06);color:#fff;font:14px system-ui,sans-serif;margin-bottom:10px">' +
+      '<label style="display:block;font:600 11px system-ui,sans-serif;letter-spacing:.08em;text-transform:uppercase;color:#8B94A7;margin-bottom:6px">ID модели</label>' +
+      '<input id="solver-custom-model" type="text" placeholder="напр. meta/muse-ember-1.1:free" style="width:100%;box-sizing:border-box;padding:11px 12px;border-radius:14px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.06);color:#fff;font:14px system-ui,sans-serif;margin-bottom:10px">' +
+      '<label id="solver-key-label" style="display:block;font:600 11px system-ui,sans-serif;letter-spacing:.08em;text-transform:uppercase;color:#8B94A7;margin-bottom:6px">Свой ключ провайдера (необязательно)</label>' +
+      '<input id="solver-or-key-input" type="password" placeholder="API key..." style="width:100%;box-sizing:border-box;padding:11px 12px;border-radius:14px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.06);color:#fff;font:14px system-ui,sans-serif">' +
+      '<div style="font:12px system-ui,sans-serif;color:#8B94A7;line-height:1.5;margin:12px 0 14px">Укажите свои Base URL, ID модели и ключ любого OpenAI-совместимого провайдера. Данные хранятся только на этом устройстве. Если свой провайдер недоступен — автоматический переход на сервер Solver.</div>' +
+      '<div style="display:flex;gap:8px"><button id="solver-save-key" type="button" style="flex:1.2;padding:12px;border-radius:999px;border:none;background:linear-gradient(135deg,#FF4D2E,#FF7A45);color:#fff;font:700 14px system-ui,sans-serif;box-shadow:0 8px 20px rgba(255,77,46,.35);cursor:pointer">Сохранить</button><button id="solver-delete-key" type="button" style="flex:1;padding:12px;border-radius:999px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.05);color:#C9CEDA;font:700 14px system-ui,sans-serif;cursor:pointer">Удалить ключ</button></div>';
     document.body.appendChild(panel);
 
     ['pointerdown', 'mousedown', 'touchstart'].forEach(function (ev) {
@@ -542,13 +560,15 @@
     });
     var saveBtn = panel.querySelector('#solver-save-key');
     var deleteBtn = panel.querySelector('#solver-delete-key');
-    var providerSelect = panel.querySelector('#solver-provider-select');
-    if (providerSelect) providerSelect.addEventListener('change', function () {
-      refreshSettingsPanel(panel, providerSelect.value);
+    panel.querySelectorAll('[data-provider]').forEach(function (chip) {
+      chip.addEventListener('click', function (e) {
+        e.stopPropagation();
+        refreshSettingsPanel(panel, chip.getAttribute('data-provider'));
+      });
     });
     if (saveBtn) saveBtn.addEventListener('click', function (e) {
       e.stopPropagation();
-      var prov = providerSelect ? providerSelect.value : 'server';
+      var prov = panelProvider || selectedProvider();
       try {
         var urlInput = panel.querySelector('#solver-custom-url');
         var modelInput = panel.querySelector('#solver-custom-model');
@@ -579,7 +599,7 @@
     });
     if (deleteBtn) deleteBtn.addEventListener('click', function (e) {
       e.stopPropagation();
-      var prov2 = providerSelect ? providerSelect.value : 'server';
+      var prov2 = panelProvider || selectedProvider();
       try {
         var map2 = apiKeysMap();
         delete map2[prov2];
