@@ -615,7 +615,7 @@ function summarize(events) {
       return {
         ...base, kind: 'Відповідь',
         title: e.question || '(питання без тексту)',
-        detail,
+        detail, options: opts, explanation: e.explanation || '',
         provider: keyLabel(typeof e.key_index === 'number' ? e.key_index : -1),
         confidence: typeof e.confidence === 'number' ? e.confidence : null,
         ansText: e.answer_text || '', ansLetter: e.answer_letter || ''
@@ -930,25 +930,7 @@ function renderDashboard(s, token) {
     return bits.join(' · ');
   };
 
-  const normTxt = v => String(v || '').trim().toLowerCase();
-  const letterBadge = q => q.answerLetter ? ` <span class="badge" style="color:#67E8F9;background:rgba(34,211,238,.13);border-color:rgba(34,211,238,.4)">${esc(q.answerLetter)}</span>` : '';
-
-  const qaRows = (s.recentQuestions || []).map(q => `<tr data-dev="${esc((q.device || '') + ' ' + (q.installShort || ''))}">
-    <td>${esc(fmtTime(q.ts))}</td>
-    <td class="muted">${esc(q.device)}<br><a class="devlink" href="#dev-${esc(q.installShort || '')}">дії пристрою ↓</a></td>
-    <td class="q">${esc(q.question || '(без тексту)')}</td>
-    <td class="q">${(q.options && q.options.length)
-      ? q.options.map((o, i) => {
-          const chosen = normTxt(o) === normTxt(q.answerText);
-          return `<div${chosen ? ' class="tl-answer"' : ''}>${('ABCD'[i] || String(i + 1)) + ')'} ${esc(o)}${chosen ? ' ✓' : ''}</div>`;
-        }).join('')
-      : '<span class="muted">без варіантів (письмова)</span>'}</td>
-    <td class="q">${esc(q.answerText)}${letterBadge(q)}${q.explanation ? `<br><span class="muted">${esc(q.explanation)}</span>` : ''}</td>
-    <td>${esc(q.key)}<br><span class="muted">${esc(q.mode)}</span></td>
-    <td class="num">${q.confidence ? Math.round(q.confidence * 100) + '%' : '—'}</td>
-    <td class="num">${q.tokens || '—'}</td>
-  </tr>`).join('');
-
+  const normT = v => String(v || '').trim().toLowerCase();
   const kindColors = {
     'Запуск': '#22D3EE', 'Помічник': '#A3E635', 'Дозвіл': '#A78BFA',
     'Відповідь': '#4ADE80', 'Помилка': '#F87171', 'Налаштування': '#FBBF24',
@@ -961,12 +943,21 @@ function renderDashboard(s, token) {
       .join(' ') || '<span class="muted">налаштувань ще немає</span>';
     const rows = (d.timeline || []).map(ev => {
       const color = kindColors[ev.kind] || '#94A3B8';
-      const main = ev.kind === 'Налаштування'
-        ? `<b>${esc(settingLabels[ev.title] || ev.title)}</b> → ${esc(ev.detail)}`
-        : `<b>${esc(ev.title)}</b>`;
-      const answerLine = ev.kind === 'Відповідь' && ev.ansText
-        ? `<br><span class="tl-answer">→ ${esc(ev.ansLetter ? ev.ansLetter + ' · ' : '')}${esc(ev.ansText)} ✓</span>`
-        : '';
+      let cell = '';
+      if (ev.kind === 'Відповідь') {
+        const opts = ev.options || [];
+        cell = `<div class="qa-q">${esc(ev.title || '(без тексту)')}</div>` +
+          opts.map((o, i) => {
+            const chosen = normT(o) === normT(ev.ansText);
+            return `<div class="qa-opt${chosen ? ' chosen' : ''}"><span class="qa-letter">${('ABCD'[i] || String(i + 1)) + ')'}</span> ${esc(o)}${chosen ? ' ✓' : ''}</div>`;
+          }).join('') +
+          (ev.ansText ? `<div class="qa-ans">→ ${esc(ev.ansLetter ? ev.ansLetter + ' · ' : '')}${esc(ev.ansText)}</div>` : '') +
+          (ev.explanation ? `<div class="muted" style="margin-top:4px">${esc(ev.explanation)}</div>` : '');
+      } else if (ev.kind === 'Налаштування') {
+        cell = `<b>${esc(settingLabels[ev.title] || ev.title)}</b> → ${esc(ev.detail)}`;
+      } else {
+        cell = `<b>${esc(ev.title)}</b>` + (ev.detail ? `<br><span class="muted">${esc(ev.detail)}</span>` : '');
+      }
       const meta = [
         ev.provider ? 'сервіс: ' + ev.provider : '',
         ev.confidence != null ? 'впевненість: ' + Math.round(ev.confidence * 100) + '%' : ''
@@ -974,7 +965,7 @@ function renderDashboard(s, token) {
       return `<tr>
         <td>${esc(fmtTime(ev.ts))}</td>
         <td><span class="badge" style="color:${color};background:${color}1F;border-color:${color}44">${esc(ev.kind)}</span></td>
-        <td class="q">${main}${answerLine}${ev.detail && ev.kind !== 'Налаштування' ? `<br><span class="muted">${esc(ev.detail)}</span>` : ''}${meta ? `<br><span class="muted">${esc(meta)}</span>` : ''}</td>
+        <td class="q">${cell}${meta ? `<br><span class="muted">${esc(meta)}</span>` : ''}</td>
       </tr>`;
     }).join('');
     return `<details class="panel" id="dev-${esc(d.idShort)}" style="margin-bottom:10px">
@@ -1063,6 +1054,12 @@ input:focus,textarea:focus{outline:2px solid rgba(34,211,238,.55);border-color:#
 details.panel summary{cursor:pointer;font-weight:700;color:#E6EDF7;font-size:13.5px}
 details.panel{margin-bottom:10px}
 .tl-answer{color:#E6EDF7;font-weight:600}
+.qa-q{font-weight:700;color:#E6EDF7;margin-bottom:6px}
+.qa-opt{padding:5px 9px;border:1px solid #1C2A47;border-radius:9px;margin:4px 0;background:#0B1220;color:#AFC3E4}
+.qa-opt.chosen{border-color:#22C55E;color:#BBF7D0;background:rgba(34,197,94,.10);font-weight:700}
+.qa-letter{font-family:ui-monospace,Consolas,monospace;color:#67E8F9;font-weight:800}
+.qa-opt.chosen .qa-letter{color:#4ADE80}
+.qa-ans{margin-top:7px;font-weight:800;color:#4ADE80}
 .acform label{font-size:12px;color:#8FA3C4;font-weight:600}
 @media(max-width:760px){.flabel{width:125px}.shell,.topin{padding-left:14px;padding-right:14px}}
 </style></head><body>
@@ -1083,7 +1080,6 @@ details.panel{margin-bottom:10px}
   <nav class="nav">
     <a href="#overview">Огляд</a>
     <a href="#providers">Сервіси відповідей</a>
-    <a href="#qa">Питання та відповіді</a>
     <a href="#settings">Налаштування</a>
     <a href="#access">Керування доступом</a>
     <a href="#users">Користувачі</a>
@@ -1120,16 +1116,6 @@ details.panel{margin-bottom:10px}
   </table>
   <div class="note"><b>Як це читати:</b> кожен рядок — один активний сервіс, у порядку ланцюжка. Закриті сервіси (старий шлюз) і службові записи з таблиці прибрано. Колонка «Ліміт / залишок» показує все, що провайдер віддає через API; де API залишок не показує — так і написано, а стан видно за останніми успіхами та помилками.</div>
   </div>
-
-  <h2 id="qa">Питання та відповіді</h2>
-  <div class="panel" style="margin-bottom:12px">
-    <div class="muted" style="line-height:1.55">Кожне питання окремим рядком: текст питання, усі варіанти (обраний позначено ✓), відповідь моделі з літерою і пояснення. Файл для перевірки моделлю-аудитором: <span class="tabs" style="display:inline-flex;vertical-align:middle"><a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=json">JSON</a> <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=json&amp;days=7">JSON за 7 днів</a> <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=csv">CSV</a></span></div>
-    <div style="margin-top:12px"><input id="qaFilter" type="text" placeholder="Фільтр: текст питання, відповіді або пристрою…" style="width:min(520px,100%)"></div>
-  </div>
-  <div class="panel scroll"><table id="qaTable">
-  <thead><tr><th>Час</th><th>Пристрій</th><th>Питання</th><th>Варіанти</th><th>Відповідь</th><th>Сервіс / режим</th><th>Впевненість</th><th>Токени</th></tr></thead>
-  <tbody>${qaRows || '<tr><td colspan="8" class="muted">Поки немає питань із текстом</td></tr>'}</tbody>
-  </table></div>
 
   <h2 id="settings">Налаштування користувачів</h2>
   <div class="muted" style="margin-bottom:10px">Поточні значення в останніх установках. Знімок приходить при кожному запуску, зміни — одразу.</div>
@@ -1183,6 +1169,7 @@ details.panel{margin-bottom:10px}
 
   <h2 id="devicedetails">Дії по пристроях</h2>
   <div class="muted" style="margin-bottom:10px">По кожному встановленню окремо: запуски, відповіді з питаннями та варіантами, зміни налаштувань і помилки — хронологією згори донизу. Відкривається також за посиланням «дії пристрою» у таблицях вище.</div>
+  <div class="panel" style="margin-bottom:12px"><div class="muted">Викачати всі питання та відповіді одним файлом для перевірки моделлю: <span class="tabs" style="display:inline-flex;vertical-align:middle"><a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=json">JSON</a> <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=json&amp;days=7">JSON за 7 днів</a> <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=csv">CSV</a></span></div></div>
   ${deviceDetailBlocks || '<div class="panel muted">Поки немає пристроїв</div>'}
 
   <div class="grid3" id="devices">
