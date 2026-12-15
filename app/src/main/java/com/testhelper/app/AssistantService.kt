@@ -5,8 +5,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -30,7 +28,6 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.res.ResourcesCompat
 import kotlinx.coroutines.CoroutineScope
@@ -883,7 +880,10 @@ class AssistantService : Service() {
                 letter = a.letter.ifBlank { prev?.letter ?: "" }
             )
         }
-        return current.copy(answers = merged)
+        return current.copy(
+            questionBox = current.questionBox ?: previous.questionBox,
+            answers = merged
+        )
     }
 
     // ---------- answer card overlay ----------
@@ -939,13 +939,13 @@ class AssistantService : Service() {
             title = if (result.answers.isEmpty()) "Підказка" else "Правильна відповідь",
             answer = answerText,
             body = bodyText,
-            copyText = result.answers.joinToString("\n") { it.text }.takeIf { it.isNotBlank() },
             autoDismissMs = if (SettingsStore.answerHoldSec <= 0) {
                 Long.MAX_VALUE
             } else {
                 SettingsStore.answerHoldSec * 1000L
             },
             boxes = result.answers.mapNotNull { it.box },
+            questionBox = result.questionBox,
             letterText = letterText
         )
     }
@@ -955,7 +955,6 @@ class AssistantService : Service() {
             title = "Помічник",
             answer = message,
             body = "",
-            copyText = null,
             autoDismissMs = 9_000L,
             isError = true
         )
@@ -965,10 +964,10 @@ class AssistantService : Service() {
         title: String,
         answer: String,
         body: String,
-        copyText: String?,
         autoDismissMs: Long,
         isError: Boolean = false,
         boxes: List<BoxNorm> = emptyList(),
+        questionBox: BoxNorm? = null,
         letterText: String = ""
     ) {
         removeAnswerCard()
@@ -983,6 +982,10 @@ class AssistantService : Service() {
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            // Taps on the card body do nothing (no copy and no click-through
+            // to the test underneath); the close button and drag header still
+            // receive their own touches.
+            isClickable = true
             setPadding(pd(17f), pd(13f), pd(17f), pd(15f))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
@@ -1076,14 +1079,6 @@ class AssistantService : Service() {
             card.addView(bodyView)
         }
 
-        if (!copyText.isNullOrBlank()) {
-            card.setOnClickListener {
-                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("answer", copyText))
-                Toast.makeText(this@AssistantService, "Відповідь скопійовано", Toast.LENGTH_SHORT).show()
-            }
-        }
-
         val screenW = metricsWidth()
         val screenH = metricsHeight()
         // The card hugs its content: short answers get a narrow card.
@@ -1096,12 +1091,14 @@ class AssistantService : Service() {
             widthPx,
             ViewGroup.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            // Automatic placement (no saved/manual spot): pick the position
-            // that overlaps the highlighted answers the least, preferring
-            // the bottom of the screen.
+            // Automatic placement (no saved/manual spot): prefer the top of
+            // the screen so the card stays off the bottom navigation/action
+            // buttons, and avoid covering the question text and the
+            // highlighted answers.
             run {
                 val measuredH = try {
                     card.measure(
@@ -1116,13 +1113,35 @@ class AssistantService : Service() {
                 } catch (_: Exception) {
                     dp(160f)
                 }
-                val boxRects = boxes.map { b ->
-                    android.graphics.RectF(
-                        b.x * screenW / 1000f - pd(6f),
-                        b.y * screenH / 1000f - pd(6f),
-                        (b.x + b.w) * screenW / 1000f + pd(6f),
-                        (b.y + b.h) * screenH / 1000f + pd(6f)
-                    )
+                val statusBarId = resources.getIdentifier("status_bar_height", "dimen", "android")
+                val statusBarH = if (statusBarId > 0) {
+                    resources.getDimensionPixelSize(statusBarId)
+                } else {
+                    dp(24f)
+                }
+                val topInset = (statusBarH + dp(4f)).coerceAtLeast(0)
+                val pad = pd(6f)
+                val boxRects = buildList {
+                    questionBox?.let { b ->
+                        add(
+                            android.graphics.RectF(
+                                b.x * screenW / 1000f - pad,
+                                b.y * screenH / 1000f - pad,
+                                (b.x + b.w) * screenW / 1000f + pad,
+                                (b.y + b.h) * screenH / 1000f + pad
+                            )
+                        )
+                    }
+                    boxes.forEach { b ->
+                        add(
+                            android.graphics.RectF(
+                                b.x * screenW / 1000f - pad,
+                                b.y * screenH / 1000f - pad,
+                                (b.x + b.w) * screenW / 1000f + pad,
+                                (b.y + b.h) * screenH / 1000f + pad
+                            )
+                        )
+                    }
                 }
                 fun overlapAt(px: Int, py: Int): Float {
                     var total = 0f
@@ -1139,27 +1158,51 @@ class AssistantService : Service() {
                     }
                     return total
                 }
-                val bottomY = (screenH - measuredH - dp(86f)).coerceAtLeast(0)
                 val centerX = ((screenW - widthPx) / 2).coerceAtLeast(0)
-                val midY = ((screenH - measuredH) / 2).coerceAtLeast(0)
-                val candidates = listOf(
-                    centerX to bottomY,
-                    dp(10f) to bottomY,
-                    (screenW - widthPx - dp(10f)).coerceAtLeast(0) to bottomY,
-                    centerX to dp(88f),
-                    dp(10f) to midY,
-                    (screenW - widthPx - dp(10f)).coerceAtLeast(0) to midY
+                val xCandidates = listOf(
+                    centerX,
+                    dp(10f),
+                    (screenW - widthPx - dp(10f)).coerceAtLeast(0)
                 )
-                // Prefer the bottom spots (tests usually have room there);
-                // only move up/side when the bottom overlaps answers a lot.
-                val overlaps = candidates.map { overlapAt(it.first, it.second) }
-                val minOverlap = overlaps.minOrNull() ?: 0f
-                val threshold = maxOf(minOverlap * 1.5f, widthPx * measuredH * 0.05f)
-                val bestIndex = overlaps.indexOfFirst { it <= threshold }
-                val best = candidates[if (bestIndex >= 0) bestIndex else 0]
+                // Search only the upper part of the screen; never drop back
+                // to the bottom where test navigation buttons usually sit.
+                val maxBottom = (screenH - measuredH - dp(96f)).coerceAtLeast(topInset)
+                val searchMaxY = minOf(
+                    maxBottom,
+                    maxOf(topInset, (screenH * 0.5f).toInt())
+                )
+                val yCandidates = sortedSetOf(topInset, searchMaxY)
+                val step = dp(8f).coerceAtLeast(1)
+                var yy = topInset
+                while (yy <= searchMaxY) {
+                    yCandidates.add(yy)
+                    yy += step
+                }
+                for (br in boxRects) {
+                    listOf(
+                        br.bottom + pd(6f),
+                        br.top - measuredH - pd(6f)
+                    ).forEach { raw ->
+                        yCandidates.add(raw.toInt().coerceIn(topInset, searchMaxY))
+                    }
+                }
+                var bestX = xCandidates[0]
+                var bestY = topInset
+                var bestOverlap = Float.MAX_VALUE
+                for (yPos in yCandidates) {
+                    for (xPos in xCandidates) {
+                        val ov = overlapAt(xPos, yPos)
+                        if (ov < bestOverlap - 0.5f) {
+                            bestOverlap = ov
+                            bestX = xPos
+                            bestY = yPos
+                        }
+                    }
+                    if (bestOverlap <= 0.5f) break
+                }
                 gravity = Gravity.TOP or Gravity.LEFT
-                x = best.first
-                y = best.second
+                x = bestX
+                y = bestY
             }
         }
 

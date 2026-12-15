@@ -33,6 +33,8 @@ data class CorrectAnswer(
 
 data class AnalysisResult(
     val question: String = "",
+    /** Normalized box around the question text, used to keep the answer card off it. */
+    val questionBox: BoxNorm? = null,
     val answers: List<CorrectAnswer> = emptyList(),
     /** Every visible option text in order (for answer auditing in stats). */
     val options: List<String> = emptyList(),

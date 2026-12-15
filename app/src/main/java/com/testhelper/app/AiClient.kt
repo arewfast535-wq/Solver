@@ -126,9 +126,10 @@ object AiClient {
         val system = buildString {
             append("You are a precise visual assistant for a quiz or test shown on a phone screenshot. ")
             append("Reply with ONE JSON object only, no markdown, no extra text. ")
-            append("Schema: {\"question\":string,\"options\":[string],\"answers\":[{\"text\":string,\"letter\":string,\"x\":int,\"y\":int,\"w\":int,\"h\":int,\"input\":boolean}],\"explanation\":string,\"confidence\":number,\"needs_search\":boolean,\"search_query\":string}. ")
+            append("Schema: {\"question\":string,\"question_box\":{\"x\":int,\"y\":int,\"w\":int,\"h\":int},\"options\":[string],\"answers\":[{\"text\":string,\"letter\":string,\"x\":int,\"y\":int,\"w\":int,\"h\":int,\"input\":boolean}],\"explanation\":string,\"confidence\":number,\"needs_search\":boolean,\"search_query\":string}. ")
+            append("question_box: normalized box tightly around the question text/prompt only (not the answer options); if there is no visible question, omit it or use zeros. ")
             append("options: EVERY visible answer option text in order, exactly as shown (for typed-input tasks an empty list). Never leave options empty when options are visible on screen. ")
-            append("Coordinates x,y,w,h are normalized 0..1000 relative to the whole image; x,y is the top-left corner of the correct option. ")
+            append("Coordinates x,y,w,h (for both question_box and answers) are normalized 0..1000 relative to the whole image; x,y is the top-left corner. ")
             append("The box must enclose the entire visible answer option row (its text and radio/checkbox area), with a small margin. ")
             append("Estimate coordinates by dividing the image into tenths: x=0 is the left edge, x=1000 the right edge; same for y (0 top, 1000 bottom). ")
             append("Make each box hug its element tightly: include the radio circle or checkbox and the full text; for option cards enclose the whole card, for plain text lines only that line. ")
@@ -850,8 +851,23 @@ object AiClient {
             }
         }
 
+        val questionBoxObj = obj.optJSONObject("question_box") ?: obj.optJSONObject("questionBox")
+        val questionBox = questionBoxObj?.let { qb ->
+            val qw = qb.optInt("w", 0)
+            val qh = qb.optInt("h", 0)
+            if (qb.has("x") && qb.has("y") && qw > 0 && qh > 0) {
+                BoxNorm(
+                    x = qb.optInt("x", 0),
+                    y = qb.optInt("y", 0),
+                    w = qw,
+                    h = qh
+                ).clamped()
+            } else null
+        }
+
         return AnalysisResult(
             question = obj.optString("question", "").trim(),
+            questionBox = questionBox,
             answers = finalAnswers,
             options = allOptions,
             explanation = obj.optString("explanation", "").trim(),
@@ -870,13 +886,19 @@ object AiClient {
             }
             arr.put(o)
         }
-        return JSONObject()
+        val root = JSONObject()
             .put("question", result.question)
             .put("options", JSONArray(result.options))
             .put("answers", arr)
             .put("explanation", result.explanation)
             .put("confidence", result.confidence)
-            .toString()
+        result.questionBox?.let { qb ->
+            root.put(
+                "question_box",
+                JSONObject().put("x", qb.x).put("y", qb.y).put("w", qb.w).put("h", qb.h)
+            )
+        }
+        return root.toString()
     }
 
     private fun balancedJsonObject(cleaned: String, start: Int): String? {
