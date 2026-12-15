@@ -20,11 +20,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -39,6 +42,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -304,6 +308,7 @@ private fun HelperScreen() {
     var appIcon by remember { mutableStateOf(SettingsStore.appIcon) }
     var filmingCustom by remember { mutableStateOf(SettingsStore.filmingCustom) }
     var updateInfo by remember { mutableStateOf<UpdateChecker.Info?>(null) }
+    var updateBanner by remember { mutableStateOf<UpdateChecker.Info?>(null) }
     var gateDecision by remember { mutableStateOf(GateChecker.cachedDecision(context)) }
     var autostartAllowed by remember { mutableStateOf(isAutostartAllowed(context)) }
 
@@ -335,6 +340,9 @@ private fun HelperScreen() {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 refreshStatuses()
+                // Keep the update banner honest: it may reappear after the
+                // quiet window or disappear once the user actually updates.
+                updateBanner = UpdateChecker.bannerInfo(context)
                 // Re-check access on every return to the foreground: a ban or
                 // min-version rule applied while the app was in the background
                 // must take effect without a cold restart.
@@ -610,10 +618,23 @@ private fun HelperScreen() {
         }
     }
 
+    fun openUpdateChannel() {
+        val url = BuildConfig.TG_CHANNEL_URL.ifBlank { "https://t.me/qrewsolver" }
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Exception) {
+        }
+    }
+
     LaunchedEffect(Unit) {
         applyAppIcon(SettingsStore.appIcon)
+        updateBanner = UpdateChecker.bannerInfo(context)
         UpdateChecker.check(context) { info ->
-            if (info != null) updateInfo = info
+            if (info != null) {
+                updateInfo = info
+                // A quiet reminder stays on Home after the dialog is closed.
+                updateBanner = UpdateChecker.bannerInfo(context)
+            }
         }
         GateChecker.checkAsync(context) { decision ->
             gateDecision = decision
@@ -625,8 +646,12 @@ private fun HelperScreen() {
             onDismissRequest = {
                 UpdateChecker.snooze(context, info.version)
                 updateInfo = null
+                updateBanner = UpdateChecker.bannerInfo(context)
             },
             title = { Text("Є нова версія Solver ${info.version}") },
+            // The M3 dialog surface always comes from the dark scheme here while
+            // onSurface is the light-theme ink, so the title needs an explicit color.
+            titleContentColor = Color.White,
             text = {
                 Box(Modifier.height(280.dp).verticalScroll(rememberScrollState())) {
                     Text(info.notes.ifBlank { "Виправлення помилок і покращення стабільності. Подробиці — у Telegram-каналі." })
@@ -636,17 +661,15 @@ private fun HelperScreen() {
                 TextButton(onClick = {
                     UpdateChecker.snooze(context, info.version)
                     updateInfo = null
-                    val url = BuildConfig.TG_CHANNEL_URL.ifBlank { "https://t.me/qrewsolver" }
-                    try {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                    } catch (_: Exception) {
-                    }
+                    updateBanner = UpdateChecker.bannerInfo(context)
+                    openUpdateChannel()
                 }) { Text("Завантажити в Telegram") }
             },
             dismissButton = {
                 TextButton(onClick = {
                     UpdateChecker.snooze(context, info.version)
                     updateInfo = null
+                    updateBanner = UpdateChecker.bannerInfo(context)
                 }) { Text("Пізніше") }
             }
         )
@@ -670,6 +693,7 @@ private fun HelperScreen() {
                     }
                 )
             },
+            titleContentColor = Color.White,
             text = {
                 Column {
                     Text(
@@ -783,7 +807,21 @@ private fun HelperScreen() {
                         onStop = { stopAssistant() },
                         batteryTitle = if (isXiaomi) "Автозапуск і фон" else "Робота у фоні",
                         onOverlayClick = { openOverlaySettings(context) },
-                        onBatteryClick = { showOemHint = true }
+                        onBatteryClick = { showOemHint = true },
+                        updateBanner = updateBanner,
+                        onUpdateOpen = { updateBanner?.let { updateInfo = it } },
+                        onUpdateAction = {
+                            updateBanner?.let { info ->
+                                UpdateChecker.snooze(context, info.version)
+                                openUpdateChannel()
+                            }
+                        },
+                        onUpdateHide = {
+                            updateBanner?.let { info ->
+                                UpdateChecker.hideBanner(context, info.version)
+                                updateBanner = null
+                            }
+                        }
                     )
                     AppScreen.VIDEO -> VideoScreen(
                         videoMode = videoMode,
@@ -1206,7 +1244,11 @@ private fun HomeScreen(
     onStop: () -> Unit,
     batteryTitle: String,
     onOverlayClick: () -> Unit,
-    onBatteryClick: () -> Unit
+    onBatteryClick: () -> Unit,
+    updateBanner: UpdateChecker.Info? = null,
+    onUpdateOpen: () -> Unit = {},
+    onUpdateAction: () -> Unit = {},
+    onUpdateHide: () -> Unit = {}
 ) {
     val p = LocalPalette.current
     ScreenColumn {
@@ -1246,6 +1288,28 @@ private fun HomeScreen(
             }
             Spacer(Modifier.width(8.dp))
             StatusPill(active = serviceOn)
+        }
+
+        // Quiet update reminder. The dialog nudges once; after "Пізніше" this
+        // strip keeps the new version reachable without blocking the screen.
+        var shownBanner by remember { mutableStateOf(updateBanner) }
+        LaunchedEffect(updateBanner) {
+            if (updateBanner != null) shownBanner = updateBanner
+        }
+        AnimatedVisibility(
+            visible = updateBanner != null,
+            enter = fadeIn(tween(220)) + expandVertically(tween(260)),
+            exit = fadeOut(tween(140)) + shrinkVertically(tween(200))
+        ) {
+            (updateBanner ?: shownBanner)?.let { banner ->
+                UpdateBannerCard(
+                    version = banner.version,
+                    dark = dark,
+                    onOpen = onUpdateOpen,
+                    onUpdate = onUpdateAction,
+                    onHide = onUpdateHide
+                )
+            }
         }
 
         // Hero card: dark in dark theme, soft light card in light theme
@@ -1421,6 +1485,109 @@ private fun HomeScreen(
         }
 
         Spacer(Modifier.height(2.dp))
+    }
+}
+
+/**
+ * Small inline card on Home that keeps a new release visible after the update
+ * dialog was dismissed. Tapping the card reopens the full notes dialog, the
+ * "Оновити" pill goes straight to the download channel and the cross hides
+ * the reminder for the same 48h window as the dialog.
+ */
+@Composable
+private fun UpdateBannerCard(
+    version: String,
+    dark: Boolean,
+    onOpen: () -> Unit,
+    onUpdate: () -> Unit,
+    onHide: () -> Unit
+) {
+    val p = LocalPalette.current
+    val background = if (dark) {
+        Brush.linearGradient(listOf(Color(0xFF26191B), Color(0xFF1B1417)))
+    } else {
+        Brush.linearGradient(listOf(Color(0xFFFFF6F1), Color(0xFFFFE7DC)))
+    }
+    val titleColor = if (dark) Color.White else p.ink
+    val subColor = if (dark) Color.White.copy(alpha = 0.60f) else p.muted
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .shadow(
+                12.dp,
+                RoundedCornerShape(20.dp),
+                spotColor = Coral.copy(alpha = if (dark) 0.30f else 0.22f),
+                ambientColor = Coral.copy(alpha = 0.10f)
+            )
+            .clip(RoundedCornerShape(20.dp))
+            .background(background)
+            .border(
+                1.dp,
+                Coral.copy(alpha = if (dark) 0.32f else 0.20f),
+                RoundedCornerShape(20.dp)
+            )
+            .clickable(onClick = onOpen)
+            .padding(start = 12.dp, end = 4.dp, top = 9.dp, bottom = 9.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(CoralBrush),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Filled.Refresh,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                "Доступне оновлення",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = titleColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                "Версія $version",
+                fontSize = 11.5.sp,
+                color = subColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(Modifier.width(6.dp))
+        Box(
+            Modifier
+                .heightIn(min = 34.dp)
+                .clip(RoundedCornerShape(50))
+                .background(Coral)
+                .clickable(onClick = onUpdate)
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("Оновити", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Color.White)
+        }
+        Box(
+            Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onHide),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Filled.Close,
+                contentDescription = "Сховати нагадування",
+                tint = if (dark) Color.White.copy(alpha = 0.55f) else p.faint,
+                modifier = Modifier.size(14.dp)
+            )
+        }
     }
 }
 

@@ -12,6 +12,10 @@ import java.util.concurrent.TimeUnit
  * (MainActivity) decides whether to show anything. Results are cached for
  * 12h so launches do not hammer the GitHub API, and a dismissed version is
  * snoozed for 48h.
+ *
+ * The dialog and the persistent home-screen banner use the same cached
+ * release but have separate dismissal state: after "Пізніше" the dialog stays
+ * quiet for 48h while the banner keeps reminding the user quietly.
  */
 object UpdateChecker {
 
@@ -27,6 +31,12 @@ object UpdateChecker {
     private const val PREFS = "update_checker"
     private const val CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000L
     private const val SNOOZE_MS = 48 * 60 * 60 * 1000L
+
+    // The banner is a quiet reminder after "Пізніше": it stays on the home
+    // screen while the installed build is outdated. Closing the banner hides
+    // it for the same 48h window as the dialog; a newer release brings it back.
+    private const val KEY_BANNER_HIDDEN_VERSION = "banner_hidden_version"
+    private const val KEY_BANNER_HIDDEN_AT = "banner_hidden_at_ms"
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
@@ -59,6 +69,38 @@ object UpdateChecker {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString("snoozed_version", version)
                 .putLong("snoozed_at_ms", System.currentTimeMillis())
+                .apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun bannerHidden(prefs: android.content.SharedPreferences, version: String): Boolean {
+        if (prefs.getString(KEY_BANNER_HIDDEN_VERSION, "") != version) return false
+        return System.currentTimeMillis() - prefs.getLong(KEY_BANNER_HIDDEN_AT, 0L) < SNOOZE_MS
+    }
+
+    /**
+     * Newer release that should stay visible as an in-app banner. Unlike the
+     * dialog this ignores the 48h snooze, so after "Пізніше" the user still has
+     * a quiet way back to the update. Only an explicit banner close hides it.
+     */
+    fun bannerInfo(context: Context): Info? {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val version = prefs.getString("cached_version", "") ?: ""
+        if (version.isBlank() || !isNewer(version) || bannerHidden(prefs, version)) return null
+        return Info(
+            version = version,
+            title = prefs.getString("cached_title", "") ?: "",
+            notes = prefs.getString("cached_notes", "") ?: "",
+            apkUrl = prefs.getString("cached_apk_url", "") ?: ""
+        )
+    }
+
+    fun hideBanner(context: Context, version: String) {
+        try {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_BANNER_HIDDEN_VERSION, version)
+                .putLong(KEY_BANNER_HIDDEN_AT, System.currentTimeMillis())
                 .apply()
         } catch (_: Exception) {
         }
