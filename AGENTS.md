@@ -97,6 +97,14 @@ Solver can show update notices in two ways:
 
 The model must never create, edit, publish, or schedule any update notice text on its own — including GitHub release title/notes, in-app update dialog text, `gate_message`, or Telegram posts. Before ANY of these is set or published, show the exact draft text to the user and wait for explicit approval. Bumping `versionCode`/`versionName`, building an APK, or preparing a release is not approval of the update text. After approval, use exactly the approved text.
 
+## Releasing to users (strict approval rule)
+
+The owner decides when a release happens. Implementing a feature, fixing a bug, running builds, bumping the version, committing, or preparing an APK is **not** permission to release — it only means the change is ready and waiting.
+
+- Do not publish or distribute anything until the owner explicitly says to release it in the current conversation (e.g. "випускай", "публікуй", "відправ у відкритий доступ"). A previous release, an earlier "yes" for another change, or a general "make this feature" request is not permission.
+- "Publishing" includes, at minimum: creating a GitHub release or uploading the APK anywhere; `git push` to `main` when it changes the userscript (`@updateURL` makes installed copies auto-update); deploying `worker/` or `stats-worker/` to Cloudflare; changing remote gate config (`gate_message`, bans, limits); posting to the Telegram channel.
+- After finishing the work, stop at "built, verified, committed" and tell the owner what is ready. When in doubt whether an action reaches users, ask first.
+
 ## Working agreements
 
 - Do not reformat or refactor unrelated code. Keep changes focused and consistent with surrounding code.
@@ -104,6 +112,7 @@ The model must never create, edit, publish, or schedule any update notice text o
 - Preserve privacy/robustness behavior: telemetry is best-effort/silent, `GateChecker` stays fail-open, and secrets are never exposed in the UI.
 - When touching user-facing flows, keep text in Ukrainian and use existing terminology (`Перевір себе`, `Поверх вікон`, etc.).
 - Release/update texts: strictly follow the approval rule above — never set or publish update notices without the user's explicit approval of the exact text.
+- **Releases are owner-triggered.** Build, verify and commit, then wait. Never create releases, upload APKs, deploy workers, push userscript changes to `main`, or post to Telegram until the owner explicitly says to release that specific change.
 - Terminology for user-facing text and replies: refer to the floating overlay control simply as "кнопка" (the button); do not use diminutive or cutesy names for it.
 - **Test user-facing changes on the build users will receive.** Use the `public` variant (`.\gradlew.bat assemblePublic`, install `app\build\outputs\apk\public\app-public.apk`) rather than the owner's debug/personal build. The owner's phone carries settings, keys and history that a regular user never has, and `public` hides the filming/video section, so a change that works on the debug build can still be broken for users.
 - Public release APK asset must be named `Solver.apk`; publish only the `public` build, never the owner's personal/debug APK.
