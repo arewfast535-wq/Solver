@@ -5,7 +5,7 @@
 ## Поточний стан (2026-12-15)
 
 - **Версія:** `1.3.1` (`versionCode = 7`) у `app/build.gradle.kts`.
-- **Останній відомий кодовий коміт:** `3a925fe` — "Position answer card at top, avoid question, remove tap-to-copy".
+- **Останній відомий кодовий коміт:** `6b88c46` — "Position answer card at top, avoid question, remove tap-to-copy".
 - **Робоче дерево:** після коміту документації — чисте, крім нетрекнутих маркетингових матеріалів (див. нижче).
 - **Залежності/тулінг:** без змін; як і раніше, немає unit/instrumented тестів (`app/src/test`, `app/src/androidTest` відсутні).
 
