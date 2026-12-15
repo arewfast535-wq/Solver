@@ -45,7 +45,7 @@ object AiClient {
     /**
      * Provider code of the last successful request for statistics:
      * 90 packet, 91 vaaya, 92 kado, 93 openrouter, 94 vaaya gpt-oss,
-     * -1 unknown/scripted.
+     * 95 dl.new, -1 unknown/scripted.
      */
     @Volatile
     var lastProviderCode: Int = -1
@@ -277,6 +277,7 @@ object AiClient {
 
     private fun hasProviderKey(): Boolean =
         BuildConfig.OPENROUTER_API_KEY.isNotBlank() ||
+            BuildConfig.DL_API_KEY.isNotBlank() ||
             BuildConfig.KADO_API_KEYS.isNotBlank() ||
             BuildConfig.PACKET_API_KEY.isNotBlank() ||
             BuildConfig.VAAYA_API_KEY.isNotBlank()
@@ -299,10 +300,19 @@ object AiClient {
         java.time.LocalDate.now(java.time.ZoneOffset.UTC).plusDays(1)
             .atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
 
+    /** DL.new weekly quota resets Monday 03:00 MSK (00:00 UTC). */
+    private fun nextMondayUtcMs(): Long {
+        val today = java.time.LocalDate.now(java.time.ZoneOffset.UTC)
+        val daysUntilMonday = (8 - today.dayOfWeek.value) % 7
+        val monday = if (daysUntilMonday == 0) today.plusDays(7) else today.plusDays(daysUntilMonday.toLong())
+        return monday.atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
+    }
+
     /**
      * Free-provider chain. Order: OpenRouter Muse (temporary promo, vision),
-     * Kado (vision+text, daily quota), Packet (text only, temporary),
-     * Vaaya (Gemma vision / fast text). First usable answer wins.
+     * DL.new DeepSeek v4.1 Flash (vision+text), Kado (vision+text, daily
+     * quota), Packet (text only, temporary), Vaaya (Gemma vision / fast text).
+     * First usable answer wins.
      */
     private fun postChain(
         bodyJson: String,
@@ -325,6 +335,25 @@ object AiClient {
                 )
             } catch (e: AiException) {
                 lastError = e
+            }
+        }
+
+        val dlKey = BuildConfig.DL_API_KEY.trim()
+        if (dlKey.isNotBlank() && !providerDown(95)) {
+            try {
+                return postFallback(
+                    dlKey, bodyJson,
+                    "https://api.dl.new/v1/chat/completions",
+                    "deepseek/deepseek-v4.1-flash-1017",
+                    95,
+                    accept = accept,
+                    // Cold prompt cache sometimes spends >1000 tokens on
+                    // reasoning before the answer; 700-1200 would truncate it.
+                    minMaxTokens = 1600
+                )
+            } catch (e: Exception) {
+                lastError = e as? AiException
+                    ?: AiException(e.message ?: "Резервний сервіс недоступний.")
             }
         }
 
@@ -517,10 +546,14 @@ object AiClient {
                         // Fail fast to the next provider instead of sleeping and
                         // retrying a quota-exhausted one; remember the quota
                         // reset so later requests skip this provider entirely.
+                        val weekly = text.contains("weekly", ignoreCase = true) ||
+                            text.contains("week", ignoreCase = true) ||
+                            text.contains("квот", ignoreCase = true)
                         val daily = text.contains("daily", ignoreCase = true) ||
                             text.contains("allowance", ignoreCase = true)
                         val now = System.currentTimeMillis()
                         val until = when {
+                            weekly && providerCode == 95 -> nextMondayUtcMs()
                             daily -> nextUtcMidnightMs()
                             providerCode == 91 -> now + 70_000L
                             else -> now + 5 * 60_000L

@@ -54,6 +54,10 @@ android {
             (env["OPENROUTER_API_KEY"] ?: "").asBuildConfigString()
         )
         buildConfigField(
+            "String", "DL_API_KEY",
+            (env["DL_API_KEY"] ?: "").asBuildConfigString()
+        )
+        buildConfigField(
             "String", "UPDATE_URL",
             (env["UPDATE_URL"] ?: "").asBuildConfigString()
         )

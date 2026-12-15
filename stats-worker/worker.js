@@ -356,6 +356,7 @@ function providerGroup(k) {
   if (k === 92) return { id: 'kado', label: 'Kado (free)' };
   if (k === 93) return { id: 'openrouter', label: 'OpenRouter Muse (free)' };
   if (k === 94) return { id: 'gptoss', label: 'Vaaya GPT-OSS (free)' };
+  if (k === 95) return { id: 'dlnew', label: 'DL.new DeepSeek (free)' };
   if (typeof k === 'number' && k >= 0 && k <= 15) return { id: 'legacy', label: 'Старий основний шлюз' };
   return { id: 'service', label: 'Службові та старі записи' };
 }
