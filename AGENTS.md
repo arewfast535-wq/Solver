@@ -1,0 +1,108 @@
+# AGENTS.md
+
+Guidance for coding agents working in this repository.
+
+Before starting work, read `docs/STATE.md` (current state, open tasks, handoff notes) and `docs/DECISIONS.md` (why things are the way they are). At the end of a session, update `docs/STATE.md` with what changed, how it was verified, and what is next; commit the docs with your code.
+
+## Project overview
+
+Solver is a test-assistant app. The Android app shows a floating overlay bubble over other apps; tapping it captures the screen, sends the question to an LLM provider chain, and displays the answer letter/text so the user can pick it on the test. A companion Cloudflare Worker + Safari userscript does the same directly inside iOS Safari (and highlights the correct option on the page).
+
+Main components:
+
+| Path | What it is |
+|---|---|
+| `app/` | Android app: Kotlin, Jetpack Compose, Material 3, package `com.testhelper.app` |
+| `worker/worker.js` | Cloudflare Worker backend for the iOS userscript (`POST /solve`, `/event`) |
+| `userscript/solver-ios.user.js` | Userscript for Safari (Userscripts app), matches `naurok.com.ua`, `naurok.ua`, `vseosvita.ua` |
+| `stats-worker/` | Cloudflare Worker + D1 analytics backend, admin dashboard (`/admin`), gate config (`/api/config`), telemetry endpoint (`POST /event`) |
+| `stats-dashboard/`, `docs/`, `android-design/`, `tiktok/`, `Result TikTok/` | Screenshots, design references, marketing assets; change only when the task is about them |
+
+## Build and verify
+
+Requirements: JDK 17, Android SDK 35 (`local.properties`), Node.js for JS syntax checks. Gradle wrapper 8.9, AGP 8.7.3, Kotlin 2.0.21, `minSdk = 26`, `compileSdk = 35`.
+
+From the repo root in PowerShell:
+
+```powershell
+.\gradlew.bat assembleDebug      # debug APK
+.\gradlew.bat assemblePublic     # public download build (debug-signed, VIDEO_SECTION=false)
+.\gradlew.bat assembleRelease    # release variant
+.\gradlew.bat test
+```
+
+- There are currently no unit or instrumented test sources (`app/src/test`, `app/src/androidTest` are absent); JUnit is declared as a `testImplementation`, so `test` may be a no-op until tests are added. Gradle compilation is the main verification for Android changes.
+- Build outputs are under `app/build/outputs/apk/`. `*.apk`, `*.mp4`, `.env`, `API.txt`, `For models.txt`, `local.properties` are gitignored — do not commit build artifacts or secrets.
+- JavaScript has no test runner or `package.json`. Use syntax checks and ad-hoc Node scripts:
+
+```powershell
+node --check worker/worker.js
+node --check stats-worker/worker.js
+node --check userscript/solver-ios.user.js
+```
+
+- `stats-worker/worker.js` uses an in-memory fallback when no D1 binding (`env.DB`) is provided, so it can be imported as an ES module in Node and exercised with fake requests/events. `worker/worker.js` likewise skips D1 stats writes when `env.DB` is absent.
+
+## Test devices and emulator
+
+- The owner's personal phone is a Xiaomi `24116RACCG` (device codename `obsidian`), usually connected over `adb`. It is the owner's device: never treat it as a regular user device, and keep it matching `INTERNAL_DEVICE_RE` in `stats-worker/worker.js` so it stays out of public statistics (it is still visible in the dashboard's internal filter).
+- An Android emulator is available for testing: AVD `Medium_Phone_API_37.0`. `adb` and `emulator` are not on `PATH`; use the Android SDK under `%LOCALAPPDATA%\Android\Sdk`:
+  - `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe devices -l`
+  - `%LOCALAPPDATA%\Android\Sdk\emulator\emulator.exe -avd Medium_Phone_API_37.0`
+  - `adb install -r app\build\outputs\apk\debug\app-debug.apk`
+- Emulator models (`sdk_gphone*`, `emulator`, `Android SDK built for*`, etc.) are also classified as internal in `stats-worker/worker.js` and excluded from public statistics; do not remove them from `INTERNAL_DEVICE_RE`.
+
+## Secrets and builds
+
+- `.env` in the repo root is local-only and gitignored. Never commit it, print its values, or copy real keys into tracked files, logs, or public artifacts.
+- `app/build.gradle.kts` reads `.env` at Gradle configuration time and injects values into `BuildConfig` (`SEARCH_KEY_FROM_BUILD`, `TG_BOT_TOKEN`, `TG_CHAT_ID`, `OPENROUTER_API_KEY`, `VAAYA_API_KEY`, `PACKET_API_KEY`, `KADO_API_KEYS`, `STATS_URL`, `STATS_TOKEN`, `UPDATE_URL`, `UPDATE_APK_URL`, `TG_CHANNEL_URL`). Add new variables to both `app/build.gradle.kts` and `.env.example`.
+- **Important:** `public` does not strip secrets. `env` values are applied to every build type. The code comment says public/release builds for other people should be made **without** `.env` values (users enter their own keys in the app), so make sure personal keys are not baked into any APK you hand out or publish.
+- `public` build type inherits `release`, uses the debug signing config for sideloading, and sets `BuildConfig.VIDEO_SECTION = false`. That flag hides the filming/video UI and disables the scripted answers in `PresetAnswers.filming8`. `release` has `isMinifyEnabled = false`.
+- Worker secrets live in Cloudflare, not in the repo:
+  - `worker/worker.js`: `SOLVER_TOKEN`, `OPENROUTER_API_KEY`, `KADO_KEYS` / `KADO_API_KEY`, `PACKET_API_KEY`, `VAAYA_API_KEY`, `EXA_API_KEY`; optional D1 binding `DB`.
+  - `stats-worker/worker.js`: `ADMIN_TOKEN`, `STATS_TOKEN`, `TG_BOT_TOKEN`, `TG_CHAT_ID`, `OPENROUTER_API_KEY`; D1 binding must be named `DB`.
+- Some READMEs describe older env var names (e.g. `DEEPSEEK_KEYS`). Trust the code as the source of truth.
+
+## Android app
+
+- `AssistantApplication` initializes `SettingsStore` and sends the launch telemetry event.
+- `MainActivity.kt` (~100 KB, Compose UI) contains home/settings/history/prep ("Перевір себе") screens, permission flows (overlay, MediaProjection), settings writes, icon switching, update dialog, and Telegram channel link. Launcher icon aliases in `AndroidManifest.xml` must keep exactly one alias enabled.
+- `AssistantService.kt` (~53 KB) is the foreground service (`mediaProjection|specialUse`). It owns the overlay bubble/card through `WindowManager`, captures with `ScreenCapturer`, and coordinates answers through `AiClient`. Check `GateChecker` before producing answers. Filming/video paths are gated by `BuildConfig.VIDEO_SECTION`.
+- `AiClient.kt` handles all model calls, prompt construction, JSON parsing, provider fallback chain, and Exa web search. Provider names and keys are internal only — nothing here is shown in the UI. `lastProviderCode` values are used by telemetry: `90` packet, `91` vaaya, `92` kado, `93` openrouter, `94` vaaya gpt-oss, `-1` unknown/scripted. If you change them, update `providerGroup()` in `stats-worker/worker.js` too.
+- `SettingsStore.kt` is a SharedPreferences-backed `object`. Call `SettingsStore.init(context)` before use (already done by `AssistantApplication`, `MainActivity`, and `AssistantService`). Setters queue setting-change events via `recordSettingChange()` for telemetry.
+- `Telemetry.kt` posts events to `${STATS_URL}/event` with `X-Stats-Token`; it must stay fire-and-forget and fail silently. When `STATS_URL` is blank, tracking is a no-op. Do not let telemetry failures affect solving.
+- `GateChecker.kt` is **fail-open**: remote kill switch, per-install bans, minimum version, and daily answer limit come from `${STATS_URL}/api/config?installId=...&vc=...`. A backend outage must never brick the app; cached decisions are used when offline.
+- `UpdateChecker.kt` checks the latest GitHub release of `arewfast535-wq/Solver` (cached 12 h, dismiss snoozes 48 h). The release tag supplies the version and the asset must be named exactly `Solver.apk`. Bump `versionCode` and `versionName` together in `app/build.gradle.kts`.
+- `Presets.kt`, `Models.kt`, `OverlayViews.kt`, `ScreenCapturer.kt`, `AssistantTileService.kt` hold the remaining UI/data helpers.
+- User-facing app copy is Ukrainian. Code comments are mostly English. Match existing style in the file you edit; these are large single-file modules, so prefer targeted edits over refactors.
+
+## iOS userscript and worker
+
+- `userscript/solver-ios.user.js` is a single plain-JS file with Userscripts metadata (`@version`, `@match`, `@updateURL`/`@downloadURL` pointing at raw `main`). `WORKER_URL` and `SOLVER_TOKEN` are hardcoded near the top. It reads question/options from the page, calls the worker, shows the letter, highlights the answer, optionally supports user-supplied providers/keys kept in `localStorage`, and sends install/daily-open pings to `/event`.
+- `worker/worker.js` is a Cloudflare Worker default-export module. It handles CORS, optional `X-Solver-Token` auth, a 30 requests/minute per-IP in-memory rate limit, free-provider fallback chain (`callModel`), optional Exa search refinement when confidence is low, multi-answer/matching JSON output, and writes `answer_success` / `answer_error`/ping rows to D1 `DB` when bound. Stats failures must never break solving.
+
+## Stats worker and D1
+
+- `stats-worker/worker.js` serves `POST /event`, `GET /api/config`, `GET /admin` (owner dashboard), `GET /api/summary` (JSON), `/api/export`, and admin control actions, plus a `scheduled` handler for the daily Telegram report.
+- Fresh D1 databases use `stats-worker/schema.sql`. Existing databases use `migration.sql`, then `migration2.sql`, then `migration3.sql` in order. Run migrations **before** deploying a worker that expects the new columns/tables (see comments in the SQL files).
+- When changing the schema, update both `schema.sql` (fresh installs) and add the next numbered `migrationN.sql` (existing installs). Keep `EVENT_COLUMNS` / `EVENT_LEGACY_COLUMNS` and `insertEvent()` in `stats-worker/worker.js` aligned with the table columns.
+- The stats worker is deployed by pasting into the Cloudflare dashboard or via wrangler if configured; there is no checked-in `wrangler.toml`. Follow `stats-worker/README.md` for the manual setup.
+
+## Update notices and release texts (strict approval rule)
+
+Solver can show update notices in two ways:
+
+- GitHub latest release of `arewfast535-wq/Solver`: `UpdateChecker.kt` reads `tag_name`, release `name`, and release `body` (notes) and `MainActivity.kt` shows the notes in the in-app update dialog.
+- Remote gate message: `gate_message` stored in D1 `control`, returned by `/api/config`, and shown by `GateChecker`.
+
+The model must never create, edit, publish, or schedule any update notice text on its own — including GitHub release title/notes, in-app update dialog text, `gate_message`, or Telegram posts. Before ANY of these is set or published, show the exact draft text to the user and wait for explicit approval. Bumping `versionCode`/`versionName`, building an APK, or preparing a release is not approval of the update text. After approval, use exactly the approved text.
+
+## Working agreements
+
+- Do not reformat or refactor unrelated code. Keep changes focused and consistent with surrounding code.
+- Avoid adding new dependencies or build tooling unless the task requires it; the Android app uses a minimal stack (Compose, coroutines, OkHttp, org.json) and the workers/userscript are dependency-free single files.
+- Preserve privacy/robustness behavior: telemetry is best-effort/silent, `GateChecker` stays fail-open, and secrets are never exposed in the UI.
+- When touching user-facing flows, keep text in Ukrainian and use existing terminology (`Перевір себе`, `Поверх вікон`, etc.).
+- Release/update texts: strictly follow the approval rule above — never set or publish update notices without the user's explicit approval of the exact text.
+- Terminology for user-facing text and replies: refer to the floating overlay control simply as "кнопка" (the button); do not use diminutive or cutesy names for it.
+- Public release APK asset must be named `Solver.apk`; do not publish personal builds containing private `.env` keys.
