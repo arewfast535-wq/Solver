@@ -5,7 +5,7 @@
 ## Поточний стан (2026-12-15)
 
 - **Версія:** `1.3.1` (`versionCode = 7`) у `app/build.gradle.kts`.
-- **Останній відомий коміт:** `6d8742d` — "Require explicit owner approval before any release or publish" (заборона публікації без явної команди + правило тестування на public-збірці + модель публічних ключів у `AGENTS.md`).
+- **Останній відомий коміт:** `a8757e8` — "Require explicit owner approval before any release or publish" (заборона публікації без явної команди + правило тестування на public-збірці + модель публічних ключів у `AGENTS.md`).
 - **Робоче дерево:** є незакомічені зміни в `MainActivity.kt`/`UpdateChecker.kt` (банер оновлення на головному екрані, не з цієї сесії) і нетрекнуті маркетингові матеріали (див. нижче).
 - **Залежності/тулінг:** без змін; як і раніше, немає unit/instrumented тестів (`app/src/test`, `app/src/androidTest` відсутні).
 
