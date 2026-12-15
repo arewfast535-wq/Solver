@@ -5,11 +5,29 @@
 ## Поточний стан (2026-12-15)
 
 - **Версія:** `1.3.1` (`versionCode = 7`) у `app/build.gradle.kts`.
-- **Останній відомий кодовий коміт:** `6b88c46` — "Position answer card at top, avoid question, remove tap-to-copy".
+- **Останній відомий кодовий коміт:** `d84eb29` — "Audit fixes: touch guard, video gate, provider stats, userscript 0.4.3".
 - **Робоче дерево:** після коміту документації — чисте, крім нетрекнутих маркетингових матеріалів (див. нижче).
 - **Залежності/тулінг:** без змін; як і раніше, немає unit/instrumented тестів (`app/src/test`, `app/src/androidTest` відсутні).
 
-## Що зроблено (2026-12-15, поточна сесія)
+## Аудит коду (2026-12-15)
+
+- **Точка відкату:** локальний тег `audit-baseline-2026-12-15` на коміті `a632436` (стан до правок аудиту).
+- **Виправлено:**
+  - `AssistantService`: довге натискання на кнопку більше не запускає аналіз екрана після відкриття застосунку; `onDestroy` скасовує корутини та відкладені callback'и; гілка відеорежиму перевіряє `BuildConfig.VIDEO_SECTION`, тож збережений `videoMode` у public-збірці не викликає сценарні відповіді.
+  - `MainActivity.launchAssistant`: та сама перевірка `VIDEO_SECTION`, щоб public-збірка не пропускала підказку про доступ до екрана.
+  - `UpdateChecker`: кешоване оновлення більше не супроводжується другим `onResult(null)`; невдалий фоновий refresh не скидає вже показаний діалог.
+  - Статистика провайдерів: коди `AiClient` 90–94 тепер мапляться в `key_usage_0..4`, тому Telegram-звіт показує реальні лічильники й «ключ N» замість «сценарий».
+  - Userscript `0.4.3`: `X-Solver-Token` у stats-пінгах, виправлений URL OpenRouter, один outside-click listener на документ, кнопки Solver виключені з fallback-варіантів.
+  - Lint: `windowLightNavigationBar` перенесено у `values-v27`; застарілий `startActivityAndCollapse(Intent)` для API < 34 точково заглушено. `lintDebug` проходить (0 errors, 82 warnings).
+- **Перевірено:** `assembleDebug`, `assemblePublic`, `lintDebug` — `BUILD SUCCESSFUL`; `node --check` для `worker/worker.js`, `stats-worker/worker.js`, `userscript/solver-ios.user.js`.
+- **Залишено на потім (не критично):**
+  - у `worker/worker.js` глобальні `lastKeyIndex`/`lastUsage` можуть змішуватися між паралельними запитами, а per-IP `hits` не очищується до перезапуску ізолята;
+  - у застосунку `AiClient.lastProviderCode`/токени глобальні, паралельні питання в «Перевір себе» можуть змішувати телеметрію;
+  - мертвий код: `SettingsStore.userKeysRaw`, `parseKeys`, `answerCardPosition/X/Y`, `resetAnswerCardPosition`, `themeDark`, `nextKeyIndex/keyIndex`, `BubbleView.setCompactMode`;
+  - `UpdateChecker.Info.apkUrl` і `BuildConfig.UPDATE_APK_URL` не використовуються (кнопка оновлення веде в Telegram);
+  - 82 lint-попередження: іконки, алокації в `onDraw`, accessibility, deprecated `Icons.Filled.ArrowBack`.
+
+## Що зроблено раніше (2026-12-15, до аудиту)
 
 - **Картка відповіді зверху:** `AssistantService.showCard` більше не віддає перевагу низу екрана. Автопозиціювання шукає найвищу позицію (центр / ліво / право) у верхній половині екрана з мінімальним перекриттям питання та виділених відповідей; у нижню зону кнопок картка не опускається. Додано `FLAG_LAYOUT_IN_SCREEN`, координати вирівняні з повним екраном.
 - **Захист питання:** модель тепер повертає `question_box` (нормалізований 0..1000 прямокутник тексту питання); `AiClient` парсить його в `AnalysisResult.questionBox`, передає в `resultToJson` для повторних проходів, `mergeInputFlags` зберігає box між уточненнями.
@@ -41,6 +59,9 @@
 - [ ] Перевірити, чи задеплоєно `stats-worker/worker.js` з коміту `b6afb9b` у Cloudflare (у репозиторії немає `wrangler.toml`; деплой ручний або через wrangler — підтвердити в користувача).
 - [ ] Перевірити на телефоні/емуляторі стабільний `installId`, міграцію старого id та internal-фільтр у дашборді.
 - [ ] За потреби перевірити нову позицію картки відповіді на реальному телефоні на сторінці Naurok.
+- [ ] Вручну перевірити фікси аудиту на пристрої: довге натискання кнопки не запускає аналіз; у public-збірці збережений `videoMode` не вмикає сценарні відповіді.
+- [ ] Userscript `0.4.3` запрацює в користувачів після push у `main` (файл роздається через `@updateURL`); перевірити токен і OpenRouter у Safari.
+- [ ] За бажанням: прибрати мертвий код і зробити статистику worker'а локальною (деталі — в розділі аудиту вище).
 - [ ] Вирішити, чи комітити нетрекнуті маркетингові матеріали: `tiktok/`, `Result TikTok/`, `avatar-solver.png` (не додавати випадково до кодових комітів).
 - [ ] Для тестів Android додати хоча б базові unit-тести (зараз їх немає; перевірка — компіляція Gradle).
 - [ ] Будь-які тексти оновлень (GitHub release `name`/`body`, діалог оновлення в застосунку, `gate_message`, Telegram) — **лише після явного схвалення користувачем точного тексту** (див. `AGENTS.md`).
