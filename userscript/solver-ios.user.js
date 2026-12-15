@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.4.2
+// @version      0.4.3
 // @description  Плаваюча кнопка на сторінці тесту: читає питання і варіанти зі сторінки та показує літеру правильної відповіді.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -55,9 +55,11 @@
       }
       if (ev) {
         localStorage.setItem('solver_last_open', today);
+        var headers = { 'Content-Type': 'application/json' };
+        if (SOLVER_TOKEN) headers['X-Solver-Token'] = SOLVER_TOKEN;
         fetch(STATS_EVENT_URL, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: headers,
           body: JSON.stringify({ installId: installId(), event: ev }),
           keepalive: true
         }).catch(function () {});
@@ -120,7 +122,8 @@
     var seenText = new Set();
     Array.prototype.forEach.call(candidates, function (el) {
       if (!isVisible(el) || el === btn) return;
-      if (el.closest && el.closest('#solver-star-btn')) return;
+      // Never treat our own controls (star, gear, settings panel) as options.
+      if (el.closest && el.closest('#solver-star-btn, #solver-gear-btn, #solver-settings-panel')) return;
       var text = normalize(el.innerText || el.textContent || '');
       if (!text || text.length > 300) return;
       var rect = el.getBoundingClientRect();
@@ -306,7 +309,7 @@
         var legacy = {
           openai: { url: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
           anthropic: { url: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-5' },
-          openrouter: { url: 'https://api.openrouter.ai/api/v1', model: '' }
+          openrouter: { url: 'https://openrouter.ai/api/v1', model: '' }
         }[prov];
         var fields = {};
         try { fields = (JSON.parse(localStorage.getItem('solver_preset_fields') || '{}') || {})[prov] || {}; } catch (e2) {}
@@ -817,7 +820,7 @@
       '<div style="display:flex;align-items:center;gap:12px;margin-bottom:6px">' +
       '<div style="width:42px;height:42px;border-radius:14px;background:linear-gradient(145deg,#FF5A2E,#FF8A3D);display:flex;align-items:center;justify-content:center;font-size:20px;color:#fff;flex:0 0 42px;box-shadow:0 8px 20px rgba(255,90,46,.35)">★</div>' +
       '<div><div style="font:800 19px system-ui,sans-serif;line-height:1.15">Solver</div><div style="font:12.5px system-ui,sans-serif;color:#8B94A7;margin-top:2px">Настройки</div></div>' +
-      '<span style="margin-left:auto;padding:5px 10px;border-radius:999px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.09);font:600 11px system-ui,sans-serif;color:#9AA3B5">v0.4.2</span></div>' +
+      '<span style="margin-left:auto;padding:5px 10px;border-radius:999px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.09);font:600 11px system-ui,sans-serif;color:#9AA3B5">v0.4.3</span></div>' +
       '<div id="solver-main-view">' +
       '<div class="solver-sec" style="margin-top:14px">Провайдер</div>' +
       '<div class="solver-card">' +
@@ -878,12 +881,16 @@
       }
       panel.style.display = open ? 'none' : 'block';
     });
-    if (!panel.dataset.outsideBound) {
-      panel.dataset.outsideBound = '1';
+    // Bind the outside-click listener once per document, not once per panel:
+    // the panel is rebuilt when the site replaces the page body and old
+    // listeners would otherwise pile up and keep detached panels alive.
+    if (!document.documentElement.dataset.solverOutsideBound) {
+      document.documentElement.dataset.solverOutsideBound = '1';
       document.addEventListener('click', function (e) {
-        if (panel.style.display === 'none') return;
-        if (panel.contains(e.target)) return;
-        panel.style.display = 'none';
+        var current = document.getElementById('solver-settings-panel');
+        if (!current || current.style.display === 'none') return;
+        if (current.contains(e.target)) return;
+        current.style.display = 'none';
       });
     }
     var saveBtn = panel.querySelector('#solver-save-key');

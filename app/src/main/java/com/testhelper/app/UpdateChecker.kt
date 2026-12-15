@@ -74,20 +74,24 @@ object UpdateChecker {
 
         // Instant path: a previously fetched newer release.
         val cachedVersion = prefs.getString("cached_version", "") ?: ""
-        if (cachedVersion.isNotBlank() && isNewer(cachedVersion) && !snoozed(prefs, cachedVersion)) {
-            onResult(
-                Info(
-                    version = cachedVersion,
-                    title = prefs.getString("cached_title", "") ?: "",
-                    notes = prefs.getString("cached_notes", "") ?: "",
-                    apkUrl = prefs.getString("cached_apk_url", "") ?: ""
-                )
+        val cachedInfo = if (cachedVersion.isNotBlank() && isNewer(cachedVersion) &&
+            !snoozed(prefs, cachedVersion)
+        ) {
+            Info(
+                version = cachedVersion,
+                title = prefs.getString("cached_title", "") ?: "",
+                notes = prefs.getString("cached_notes", "") ?: "",
+                apkUrl = prefs.getString("cached_apk_url", "") ?: ""
             )
+        } else {
+            null
         }
+        cachedInfo?.let(onResult)
 
         val lastCheck = prefs.getLong("last_check_ms", 0L)
         if (System.currentTimeMillis() - lastCheck < CHECK_INTERVAL_MS) {
-            onResult(null)
+            // Do not follow a cached hit with null: that would reset the UI.
+            if (cachedInfo == null) onResult(null)
             return
         }
 
@@ -141,7 +145,9 @@ object UpdateChecker {
             } catch (_: Exception) {
             }
             val fresh = info?.takeIf { isNewer(it.version) && !snoozed(prefs, it.version) }
-            onResult(fresh)
+            // If the cached release was already reported, a failed/quiet
+            // refresh must not send a second null result.
+            if (fresh != null || cachedInfo == null) onResult(fresh)
         }.start()
     }
 }

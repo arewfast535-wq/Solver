@@ -160,7 +160,7 @@ object Telemetry {
                 val usages = SettingsStore.keyUsageCounts().joinToString(" · ")
                 "Запуск #$count\ninstall: $shortId\n${deviceLine()}\n" +
                     "Всего ответов: ${SettingsStore.answerCount}\n" +
-                    "Ключи (1/2/3/4): $usages\nС нами: $days дн."
+                    "Ключи (1/2/3/4/5): $usages\nС нами: $days дн."
             }
             sendAsync(token, chatId, text)
         } catch (_: Exception) {
@@ -234,7 +234,11 @@ object Telemetry {
         try {
             val total = SettingsStore.recordAnswer(keyIndex)
             if (total != 1 && total % 10 != 0) return
-            val keyLabel = if (keyIndex in 0..7) "ключ ${keyIndex + 1}" else "сценарий"
+            val keyLabel = when (keyIndex) {
+                in 0..7 -> "ключ ${keyIndex + 1}"
+                in 90..94 -> "ключ ${keyIndex - 89}"
+                else -> "сценарий"
+            }
             val header = if (total == 1) "Первая победа! Использовал ответ #1 ($keyLabel)" else "Использовал ответ #$total ($keyLabel)"
             val text = "$header\n" +
                 "install: ${SettingsStore.installId.take(6)}\n${deviceLine()}\n" +

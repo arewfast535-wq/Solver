@@ -34,6 +34,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -166,6 +167,10 @@ class AssistantService : Service() {
         fgType = 0
         isRunning = false
         SettingsStore.serviceRunning = false
+        // Stop pending UI/analysis coroutines and delayed touch callbacks so a
+        // destroyed service cannot touch removed overlay views.
+        scope.cancel()
+        mainHandler.removeCallbacksAndMessages(null)
         removeAnswerCard()
         removeBubble()
         try {
@@ -289,6 +294,7 @@ class AssistantService : Service() {
         var startX = 0
         var startY = 0
         var moved = false
+        var longPressFired = false
         var longPressRunnable: Runnable? = null
 
         view.setOnTouchListener { _, event ->
@@ -299,8 +305,12 @@ class AssistantService : Service() {
                     startX = params.x
                     startY = params.y
                     moved = false
+                    longPressFired = false
                     val r = Runnable {
-                        if (!moved) openApp()
+                        if (!moved) {
+                            longPressFired = true
+                            openApp()
+                        }
                     }
                     longPressRunnable = r
                     mainHandler.postDelayed(r, 650)
@@ -327,7 +337,7 @@ class AssistantService : Service() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     longPressRunnable?.let { mainHandler.removeCallbacks(it) }
-                    if (!moved) {
+                    if (!moved && !longPressFired) {
                         // Tapping the pill just re-runs the analysis right away.
                         revertBubbleAnswer()
                         analyzeCurrentScreen()
@@ -637,7 +647,7 @@ class AssistantService : Service() {
                 val mode = SettingsStore.mode
                 val language = SettingsStore.answerLanguage
 
-                if (SettingsStore.videoMode) {
+                if (SettingsStore.videoMode && BuildConfig.VIDEO_SECTION) {
                     handleVideoAnswer(bitmap!!, language)
                     return@launch
                 }

@@ -340,7 +340,7 @@ object SettingsStore {
         set(value) = prefsCache.edit().putLong("install_date", value).apply()
 
     fun keyUsageCounts(): List<Int> =
-        (0..3).map { prefsCache.getInt("key_usage_$it", 0) }
+        (0..4).map { prefsCache.getInt("key_usage_$it", 0) }
 
     var lastAnswerMs: Long
         get() = prefsCache.getLong("last_answer_ms", 0L)
@@ -470,8 +470,14 @@ object SettingsStore {
             .putString("answers_date", today)
             .putInt("answers_today", todayCount)
             .apply()
-        if (keyIndex in 0..7) {
-            val k = "key_usage_$keyIndex"
+        // Legacy user keys use 0..7; provider codes from AiClient are 90..94.
+        val usageBucket = when (keyIndex) {
+            in 0..7 -> keyIndex
+            in 90..94 -> keyIndex - 90
+            else -> -1
+        }
+        if (usageBucket >= 0) {
+            val k = "key_usage_$usageBucket"
             prefsCache.edit().putInt(k, prefsCache.getInt(k, 0) + 1).apply()
         }
         return total

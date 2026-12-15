@@ -428,7 +428,7 @@ private fun HelperScreen() {
             openOverlaySettings(context)
             return
         }
-        if (SettingsStore.videoMode) {
+        if (SettingsStore.videoMode && BuildConfig.VIDEO_SECTION) {
             // No capture consent needed in filming mode.
             proceedLaunch()
             return

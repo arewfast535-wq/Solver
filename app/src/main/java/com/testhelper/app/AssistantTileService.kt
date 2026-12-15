@@ -1,5 +1,6 @@
 package com.testhelper.app
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Intent
 import android.graphics.drawable.Icon
@@ -18,6 +19,8 @@ class AssistantTileService : TileService() {
         updateTile()
     }
 
+    @Suppress("DEPRECATION")
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     override fun onClick() {
         super.onClick()
         if (AssistantService.isRunning) {
@@ -33,7 +36,7 @@ class AssistantTileService : TileService() {
                 )
                 startActivityAndCollapse(pending)
             } else {
-                @Suppress("DEPRECATION")
+                // Deprecated on API 34+, required on older releases.
                 startActivityAndCollapse(intent)
             }
         }
