@@ -817,10 +817,11 @@ function renderDashboard(s, token) {
   const t = s.totals;
   const f = s.funnel;
   const ac = s.accessControl || { control: {}, bans: [] };
-  const maxOpens = Math.max(1, ...s.series.map(x => x.opens));
+  const maxDay = Math.max(1, ...s.series.map(x => Math.max(x.opens, x.answers)));
   const bars = s.series.map(x => {
-    const h = Math.max(2, Math.round(x.opens * 100 / maxOpens));
-    return `<div class="col" title="${esc(x.day)}: запусків ${x.opens}, відповідей ${x.answers}, помилок ${x.errors}, токенів ${x.tokens}"><div class="bar" style="height:${h}%"></div><span>${esc(x.day.slice(5))}</span></div>`;
+    const ho = Math.max(2, Math.round(x.opens * 100 / maxDay));
+    const ha = Math.max(2, Math.round(x.answers * 100 / maxDay));
+    return `<div class="col" title="${esc(x.day)}: запусків ${x.opens}, відповідей ${x.answers}, помилок ${x.errors}, токенів ${x.tokens}"><div class="bars"><div class="bar b-open" style="height:${ho}%"></div><div class="bar b-ans" style="height:${ha}%"></div></div><span>${esc(x.day.slice(5))}</span></div>`;
   }).join('');
   const funnelBar = (label, n, pctv) => `
     <div class="frow"><span class="flabel">${label}</span>
@@ -892,11 +893,11 @@ function renderDashboard(s, token) {
   </tr>`).join('');
 
   const settingLabels = {
-    mode: 'Режим', bubble_dp: 'Розмір зірки (dp)', bubble_alpha: 'Прозорість зірки',
+    mode: 'Режим', bubble_dp: 'Розмір кнопки (dp)', bubble_alpha: 'Прозорість кнопки',
     show_explanation: 'Пояснення', vibration: 'Вібрація', use_search: 'Веб-пошук (Exa)',
     answer_display: 'Вивід відповіді', answer_hold_sec: 'Тримати відповідь (с)',
     theme_mode: 'Тема', answer_lang: 'Мова відповіді', stealth_mode: 'Стелс-режим',
-    app_icon: 'Іконка застосунку', bubble_color: 'Колір зірки', video_mode: 'Відеорежим'
+    app_icon: 'Іконка застосунку', bubble_color: 'Колір кнопки', video_mode: 'Відеорежим'
   };
   const settingDistPanels = Object.entries(s.settingsDistribution || {})
     .sort((a, b) => a[0].localeCompare(b[0]))
@@ -909,226 +910,221 @@ function renderDashboard(s, token) {
     <td class="muted">${esc(c.device)}</td>
   </tr>`).join('');
 
+  const accessById = new Map((ac.bans || []).map(b => [b.installId, b]));
+  const bannedCount = (ac.bans || []).filter(b => b.banned).length;
+  const limitedCount = (ac.bans || []).filter(b => !b.banned && b.dailyLimit > 0).length;
+
+  const deviceRows = (s.perUser || []).map(u => {
+    const acc = accessById.get(u.idFull);
+    const isBanned = !!(acc && acc.banned);
+    const limit = acc && !acc.banned && acc.dailyLimit > 0 ? acc.dailyLimit : 0;
+    const status = isBanned
+      ? '<span class="badge" style="color:#FCA5A5;background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.45)">Забанено</span>' + (acc.reason ? '<br><span class="muted">' + esc(acc.reason) + '</span>' : '')
+      : limit
+        ? '<span class="badge" style="color:#FBBF24;background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.4)">Ліміт ' + limit + '/день</span>'
+        : '<span class="badge" style="color:#4ADE80;background:rgba(74,222,128,.12);border-color:rgba(74,222,128,.4)">Активна</span>';
+    const searchHay = (u.idFull + ' ' + u.idShort + ' ' + u.device + ' ' + u.manufacturer + ' ' + u.android + ' ' + u.country + ' ' + u.appVersion).toLowerCase();
+    const platform = u.manufacturer === 'Apple' ? 'iOS' : 'Android';
+    const banBtn = isBanned
+      ? '<button class="mini ok" onclick="quickUnban(\'' + esc(u.idFull || '') + '\')">Зняти бан</button>'
+      : '<button class="mini danger" onclick="openDevice(\'' + esc(u.idShort) + '\',\'ban\')">Забанити</button>';
+    return `<tr data-status="${isBanned ? 'banned' : (limit ? 'limited' : 'active')}" data-answers="${u.answers}" data-search="${esc(searchHay)}">
+      <td><b>${esc(u.device)}</b><br><span class="muted">${esc(platform)} ${esc(u.android)} · Solver v${esc(u.appVersion)} · ${esc(u.country || '—')}</span><br><span class="muted">перший візит: ${esc(u.firstSeen)}</span></td>
+      <td><span class="mono" title="${esc(u.idFull || '')}">${esc(u.idShort)}</span><br><button class="mini ghost" onclick="copyId('${esc(u.idFull || '')}')">копіювати ID</button></td>
+      <td>${esc(u.lastSeen)}</td>
+      <td class="num">${u.activeDays}</td>
+      <td class="num">${u.launches}</td>
+      <td class="num"><b>${u.answers}</b></td>
+      <td class="num">${u.errors}</td>
+      <td>${status}</td>
+      <td class="acts">${banBtn} <button class="mini ghost" onclick="openDevice('${esc(u.idShort)}','limit')">Ліміт</button> <button class="mini ghost" onclick="openDevice('${esc(u.idShort)}')">Деталі</button></td>
+    </tr>`;
+  }).join('');
+
   const banRows = (ac.bans || []).map(b => `<tr>
     <td title="${esc(b.installId)}">${esc((b.installId || '').slice(0, 8))}</td>
-    <td>${b.banned ? '<span class="badge" style="color:#F87171;background:rgba(248,113,113,.13);border-color:#F8717144">Забанено</span>' : '<span class="muted">Ліміт</span>'}</td>
+    <td>${b.banned ? '<span class="badge" style="color:#FCA5A5;background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.45)">Забанено</span>' : '<span class="badge" style="color:#FBBF24;background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.4)">Ліміт</span>'}</td>
     <td>${esc(b.reason || '—')}</td>
     <td class="num">${b.dailyLimit ? b.dailyLimit + '/день' : '—'}</td>
     <td>${esc(fmtTime(b.updatedAt))}</td>
-    <td><button class="mini" onclick="postAction({action:'unban',installId:'${esc(b.installId)}'})">Зняти бан</button>
-    <button class="mini" onclick="postAction({action:'clear',installId:'${esc(b.installId)}'})">Прибрати</button></td>
+    <td>${b.banned ? '<button class="mini ok" onclick="quickUnban(\'' + esc(b.installId) + '\')">Зняти бан</button>' : ''} <button class="mini ghost" onclick="postAction({action:\'clear\',installId:\'' + esc(b.installId) + '\'})">Прибрати</button></td>
   </tr>`).join('');
 
-  const userSettingsShort = u => {
-    const st = u.settings || {};
-    const bits = [];
-    if (st.mode) bits.push('режим: ' + st.mode);
-    if (st.bubble_dp) bits.push('зірка: ' + st.bubble_dp + 'dp');
-    if (st.use_search != null) bits.push('пошук: ' + (st.use_search === 'true' ? 'увімк' : 'вимк'));
-    if (st.answer_display) bits.push('вивід: ' + st.answer_display);
-    if (st.theme_mode) bits.push('тема: ' + st.theme_mode);
-    return bits.join(' · ');
-  };
-
-  const normT = v => String(v || '').trim().toLowerCase();
-  const kindColors = {
-    'Запуск': '#22D3EE', 'Помічник': '#A3E635', 'Дозвіл': '#A78BFA',
-    'Відповідь': '#4ADE80', 'Помилка': '#F87171', 'Налаштування': '#FBBF24',
-    'Перевір себе': '#F472B6'
-  };
-  const deviceDetailBlocks = (s.deviceDetails || []).map(d => {
-    const settingsBits = Object.entries(d.settings || {})
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([k, v]) => `<span class="chip">${esc(settingLabels[k] || k)}: <b>${esc(v)}</b></span>`)
-      .join(' ') || '<span class="muted">налаштувань ще немає</span>';
-    const rows = (d.timeline || []).map(ev => {
-      const color = kindColors[ev.kind] || '#94A3B8';
-      let cell = '';
-      if (ev.kind === 'Відповідь') {
-        const opts = ev.options || [];
-        cell = `<div class="qa-q">${esc(ev.title || '(без тексту)')}</div>` +
-          opts.map((o, i) => {
-            const chosen = normT(o) === normT(ev.ansText);
-            return `<div class="qa-opt${chosen ? ' chosen' : ''}"><span class="qa-letter">${('ABCD'[i] || String(i + 1)) + ')'}</span> ${esc(o)}${chosen ? ' ✓' : ''}</div>`;
-          }).join('') +
-          (ev.ansText ? `<div class="qa-ans">→ ${esc(ev.ansLetter ? ev.ansLetter + ' · ' : '')}${esc(ev.ansText)}</div>` : '') +
-          (ev.explanation ? `<div class="muted" style="margin-top:4px">${esc(ev.explanation)}</div>` : '');
-      } else if (ev.kind === 'Налаштування') {
-        cell = `<b>${esc(settingLabels[ev.title] || ev.title)}</b> → ${esc(ev.detail)}`;
-      } else {
-        cell = `<b>${esc(ev.title)}</b>` + (ev.detail ? `<br><span class="muted">${esc(ev.detail)}</span>` : '');
-      }
-      const meta = [
-        ev.provider ? 'сервіс: ' + ev.provider : '',
-        ev.confidence != null ? 'впевненість: ' + Math.round(ev.confidence * 100) + '%' : ''
-      ].filter(Boolean).join(' · ');
-      return `<tr>
-        <td>${esc(fmtTime(ev.ts))}</td>
-        <td><span class="badge" style="color:${color};background:${color}1F;border-color:${color}44">${esc(ev.kind)}</span></td>
-        <td class="q">${cell}${meta ? `<br><span class="muted">${esc(meta)}</span>` : ''}</td>
-      </tr>`;
-    }).join('');
-    return `<details class="panel" id="dev-${esc(d.idShort)}" style="margin-bottom:10px">
-      <summary>${esc(d.device)} · ${esc(d.idShort)} · ${esc(d.country || '—')} · Android ${esc(d.android || '—')} · Solver v${esc(d.appVersion || '—')}</summary>
-      <div class="muted" style="margin:10px 0">Перший візит: ${esc(d.firstSeen)} · Останній: ${esc(d.lastSeen)} · Запусків: ${d.launches} · Відповідей: ${d.answers} · Помилок: ${d.errors} · Токенів: ${d.tokens ? d.tokens.toLocaleString('uk-UA') : '—'}</div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">${settingsBits}</div>
-      <div class="scroll"><table>
-      <thead><tr><th>Час</th><th>Тип</th><th>Що відбулося</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="3" class="muted">Подій ще немає</td></tr>'}</tbody>
-      </table></div>
-    </details>`;
-  }).join('');
-
-  const userRows = s.perUser.map(u => `<tr>
-    <td>${esc(u.idShort)}<br><span class="muted">${esc(u.country)}</span><br><button class="mini" onclick="fillBan('${esc(u.idFull || '')}')">Бан / ліміт</button><br><a class="devlink" href="#dev-${esc(u.idShort)}">дії пристрою ↓</a></td>
-    <td><b>${esc(u.device)}</b><br><span class="muted">${esc(u.manufacturer === 'Apple' ? 'iOS' : 'Android')} ${esc(u.android)} · Solver v${esc(u.appVersion)}</span></td>
-    <td>${esc(u.firstSeen)}</td><td>${esc(u.lastSeen)}</td>
-    <td class="num">${u.activeDays}</td><td class="num">${u.launches}</td><td class="num"><b>${u.answers}</b></td><td class="num">${u.errors}</td>
-    <td class="num">${u.tokens ? u.tokens.toLocaleString('uk-UA') : '—'}</td>
-    <td class="muted">${esc(userSettingsShort(u) || '—')}</td>
-  </tr>`).join('');
+  const devDataJson = JSON.stringify(s.deviceDetails || []).replace(/</g, '\\u003c');
+  const usersJson = JSON.stringify((s.perUser || []).map(u => ({
+    idShort: u.idShort, idFull: u.idFull, device: u.device, country: u.country,
+    android: u.android, appVersion: u.appVersion, manufacturer: u.manufacturer,
+    firstSeen: u.firstSeen, lastSeen: u.lastSeen, launches: u.launches,
+    answers: u.answers, errors: u.errors, tokens: u.tokens, settings: u.settings || {}
+  }))).replace(/</g, '\\u003c');
+  const accessJson = JSON.stringify(ac.bans || []).replace(/</g, '\\u003c');
+  const labelsJson = JSON.stringify(settingLabels).replace(/</g, '\\u003c');
 
   return `<!doctype html>
 <html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Solver — телеметрія власника</title>
+<title>Solver — статистика</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#05070D;color:#E6EDF7;font-variant-numeric:tabular-nums;
-background-image:linear-gradient(rgba(56,189,248,.05) 1px,transparent 1px),linear-gradient(90deg,rgba(56,189,248,.05) 1px,transparent 1px);
-background-size:44px 44px}
-.topbar{position:sticky;top:0;z-index:5;background:rgba(5,7,13,.92);backdrop-filter:blur(8px);border-bottom:1px solid #16233C}
-.topin{max-width:1240px;margin:0 auto;padding:16px 24px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
-.mark{width:44px;height:44px;border:1px solid #22D3EE;border-radius:12px;color:#22D3EE;display:flex;align-items:center;justify-content:center;font-size:22px;box-shadow:0 0 18px rgba(34,211,238,.28) inset}
-.brand-name{font-size:19px;font-weight:900;letter-spacing:.14em;color:#fff;text-transform:uppercase}
-.brand-sub{font-size:11px;color:#7C8DB0;letter-spacing:.18em;text-transform:uppercase}
-.topright{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
-.chip{border:1px solid #22345A;background:#0B1220;border-radius:999px;padding:7px 12px;font-size:12px;color:#AFC3E4}
+body{margin:0;color-scheme:dark;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#0B0E14;color:#E7ECF5;font-variant-numeric:tabular-nums}
+.topbar{position:sticky;top:0;z-index:20;background:rgba(11,14,20,.94);backdrop-filter:blur(10px);border-bottom:1px solid #1E2A44}
+.topin{max-width:1280px;margin:0 auto;padding:14px 22px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.mark{width:42px;height:42px;border-radius:13px;background:linear-gradient(145deg,#FF5A2E,#FF8A3D);color:#fff;display:flex;align-items:center;justify-content:center;font-size:21px;box-shadow:0 8px 20px rgba(255,90,46,.35)}
+.brand-name{font-size:17px;font-weight:800;color:#fff;line-height:1.1}
+.brand-sub{font-size:11px;color:#7C8DB0;letter-spacing:.14em;text-transform:uppercase}
+.topright{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.chip{border:1px solid #22345A;background:#101828;border-radius:999px;padding:6px 12px;font-size:12px;color:#AFC3E4;text-decoration:none}
 .chip b{color:#fff}
-.shell{max-width:1240px;margin:0 auto;padding:18px 24px 64px}
-.nav{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 22px}
-.nav a{color:#9FB2D4;text-decoration:none;border:1px solid #1C2A47;background:#0A101F;border-radius:10px;padding:8px 13px;font-size:12.5px;font-weight:700;letter-spacing:.04em}
+a.chip:hover{border-color:#22D3EE;color:#67E8F9}
+.shell{max-width:1280px;margin:0 auto;padding:20px 22px 70px}
+.nav{display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 20px}
+.nav a{color:#9FB2D4;text-decoration:none;border:1px solid #1C2A47;background:#101828;border-radius:999px;padding:7px 14px;font-size:12.5px;font-weight:700}
 .nav a:hover{color:#67E8F9;border-color:#22D3EE}
-h1{font-size:25px;margin:6px 0 4px;letter-spacing:-.3px}
+h1{font-size:24px;margin:4px 0 4px}
 .lede{color:#7C8DB0;font-size:13.5px;margin:0 0 18px}
-h2{font-size:13px;margin:34px 0 12px;letter-spacing:.18em;text-transform:uppercase;color:#67E8F9}
-h3{font-size:14px;margin:0 0 8px;color:#C7D5EE}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:10px}
-.card{background:linear-gradient(180deg,#0C1426,#080E1B);border:1px solid #1C2A47;border-top:3px solid #22D3EE;border-radius:14px;padding:15px}
-.card.lime{border-top-color:#A3E635}.card.violet{border-top-color:#A78BFA}.card.amber{border-top-color:#FBBF24}.card.rose{border-top-color:#FB7185}
-.card .n{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:27px;font-weight:800;color:#fff;letter-spacing:-.5px}
-.card .l{color:#8FA3C4;font-size:11px;margin-top:4px;text-transform:uppercase;letter-spacing:.12em}
+h2{font-size:13px;margin:32px 0 12px;letter-spacing:.16em;text-transform:uppercase;color:#67E8F9}
+h3{font-size:14px;margin:0 0 9px;color:#C7D5EE}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
+.card{background:#121826;border:1px solid #1E2A44;border-radius:16px;padding:15px 16px}
+.card .n{font-family:ui-monospace,Consolas,monospace;font-size:26px;font-weight:800;color:#fff;letter-spacing:-.5px}
+.card .l{color:#8FA3C4;font-size:11px;margin-top:4px;text-transform:uppercase;letter-spacing:.11em}
 .card .s{color:#5F7396;font-size:11.5px;margin-top:2px}
-.panel{background:#090F1D;border:1px solid #1C2A47;border-radius:16px;padding:18px}
-.chart{display:flex;align-items:flex-end;gap:4px;height:150px}
-.col{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%}
+.panel{background:#121826;border:1px solid #1E2A44;border-radius:16px;padding:18px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px}
+.chart{display:flex;align-items:flex-end;gap:4px;height:140px}
+.col{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;min-width:0}
 .col span{font-size:9px;color:#5F7396;margin-top:5px;font-family:ui-monospace,Consolas,monospace}
-.bar{width:72%;background:linear-gradient(180deg,#67E8F9,#0891B2);border-radius:5px 5px 0 0;min-height:2px}
+.bars{display:flex;align-items:flex-end;gap:3px;height:112px;width:74%}
+.bar{flex:1;border-radius:4px 4px 0 0;min-height:2px}
+.b-open{background:linear-gradient(180deg,#67E8F9,#0891B2)}
+.b-ans{background:linear-gradient(180deg,#86EFAC,#16A34A)}
 .frow{display:flex;align-items:center;gap:10px;margin:10px 0}
-.flabel{width:210px;font-size:13px;flex-shrink:0;color:#C7D5EE}
-.ftrack{flex:1;height:13px;background:#101A30;border:1px solid #1C2A47;border-radius:7px;overflow:hidden}
+.flabel{width:190px;font-size:13px;flex-shrink:0;color:#C7D5EE}
+.ftrack{flex:1;height:12px;background:#0D1526;border:1px solid #1C2A47;border-radius:7px;overflow:hidden}
 .ffill{height:100%;background:linear-gradient(90deg,#22D3EE,#A3E635)}
-.fnum{width:120px;font-size:13px;text-align:right;flex-shrink:0;font-family:ui-monospace,Consolas,monospace;color:#8FA3C4}
-.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
-.grid3{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px}
-.lrow{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid #12203C;font-size:13px}
-.lrow b{font-family:ui-monospace,Consolas,monospace;color:#67E8F9}
+.fnum{width:110px;font-size:12.5px;text-align:right;flex-shrink:0;font-family:ui-monospace,Consolas,monospace;color:#8FA3C4}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+.toolbar input[type=text]{flex:1;min-width:220px}
+select{background:#0D1526;border:1px solid #26334D;border-radius:10px;color:#E7ECF5;padding:9px 11px;font-size:13px;font-family:inherit}
+.tblwrap{overflow:auto;max-height:68vh;border:1px solid #1E2A44;border-radius:16px;background:#121826}
+table{border-collapse:collapse;width:100%;font-size:12.5px}
+th,td{padding:9px 10px;border-bottom:1px solid #1A2742;text-align:left;vertical-align:top}
+th{position:sticky;top:0;background:#0D1526;color:#7C8DB0;font-weight:700;white-space:nowrap;font-size:11px;text-transform:uppercase;letter-spacing:.07em;z-index:1}
+tbody tr:hover{background:rgba(34,211,238,.045)}
+td.num{font-family:ui-monospace,Consolas,monospace}
+td.acts{white-space:nowrap}
+.mono{font-family:ui-monospace,Consolas,monospace;color:#C7D5EE}
 .muted{color:#7286A8;font-size:12px}
 .badge{display:inline-block;border:1px solid;border-radius:999px;padding:2px 9px;font-size:11px;font-weight:700;vertical-align:middle;white-space:nowrap}
-table{border-collapse:collapse;width:100%;font-size:12.5px}
-th,td{padding:9px 8px;border-bottom:1px solid #12203C;text-align:left;vertical-align:top}
-th{background:#0B1226;color:#7C8DB0;font-weight:700;white-space:nowrap;font-size:11px;text-transform:uppercase;letter-spacing:.08em}
-td.num{font-family:ui-monospace,Consolas,monospace}
-.scroll{overflow-x:auto}
-.note{background:rgba(251,191,36,.07);border:1px solid rgba(251,191,36,.35);color:#FDE68A;border-radius:14px;padding:12px 16px;font-size:13px;line-height:1.55;margin-top:12px}
-input,textarea{background:#0B1220;border:1px solid #26334D;border-radius:10px;color:#E6EDF7;padding:9px 11px;font-size:13px;font-family:inherit}
-input:focus,textarea:focus{outline:2px solid rgba(34,211,238,.55);border-color:#22D3EE}
-.btn{background:#22D3EE;color:#04202B;border:none;border-radius:10px;padding:9px 16px;font-size:13px;font-weight:800;cursor:pointer}
+.mini{border-radius:999px;padding:4px 11px;font-size:11.5px;font-weight:700;cursor:pointer;margin:2px 2px 2px 0;font-family:inherit}
+.mini.danger{background:rgba(248,113,113,.13);color:#FCA5A5;border:1px solid rgba(248,113,113,.45)}
+.mini.ok{background:rgba(74,222,128,.12);color:#86EFAC;border:1px solid rgba(74,222,128,.4)}
+.mini.ghost{background:rgba(255,255,255,.05);color:#C7D5EE;border:1px solid #2A3B5F}
+.mini:hover{filter:brightness(1.25)}
+input,textarea{background:#0D1526;border:1px solid #26334D;border-radius:10px;color:#E7ECF5;padding:9px 11px;font-size:13px;font-family:inherit}
+input:focus,textarea:focus{outline:2px solid rgba(34,211,238,.5);border-color:#22D3EE}
+.btn{background:#22D3EE;color:#04202B;border:none;border-radius:11px;padding:10px 16px;font-size:13px;font-weight:800;cursor:pointer;font-family:inherit}
 .btn:hover{background:#67E8F9}
 .btn.ghost{background:transparent;color:#C7D5EE;border:1px solid #2A3B5F}
 .btn.danger{background:#DC2626;color:#fff}
 .btn.danger:hover{background:#EF4444}
-.mini{background:rgba(248,113,113,.12);color:#FCA5A5;border:1px solid rgba(248,113,113,.4);border-radius:999px;padding:3px 10px;font-size:11px;font-weight:700;cursor:pointer;margin-top:4px}
-.acform{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0}
-.devlink{color:#67E8F9;font-size:12px;font-weight:700;text-decoration:none}
-.devlink:hover{text-decoration:underline}
-details.panel summary{cursor:pointer;font-weight:700;color:#E6EDF7;font-size:13.5px}
-details.panel{margin-bottom:10px}
-.tl-answer{color:#E6EDF7;font-weight:600}
-.qa-q{font-weight:700;color:#E6EDF7;margin-bottom:6px}
+.acform{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}
+.acform label{font-size:12px;color:#8FA3C4;font-weight:600}
+.note{background:rgba(251,191,36,.07);border:1px solid rgba(251,191,36,.3);color:#FDE68A;border-radius:14px;padding:12px 16px;font-size:13px;line-height:1.55;margin-top:12px}
+.lrow{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid #1A2742;font-size:13px}
+.lrow b{font-family:ui-monospace,Consolas,monospace;color:#67E8F9}
+.modalback{position:fixed;inset:0;background:rgba(3,5,9,.68);z-index:50;display:flex;align-items:flex-start;justify-content:center;overflow-y:auto;padding:26px 14px}
+.modal{background:#121826;border:1px solid #2A3B5F;border-radius:20px;width:min(760px,100%);padding:20px;box-shadow:0 26px 70px rgba(0,0,0,.6)}
+.modal-head{display:flex;align-items:flex-start;gap:12px;margin-bottom:6px}
+.modal-title{font-size:19px;font-weight:800;color:#fff}
+.iconbtn{margin-left:auto;width:34px;height:34px;border-radius:50%;border:1px solid #2A3B5F;background:#0D1526;color:#C7D5EE;font-size:15px;cursor:pointer;flex:0 0 34px}
+.mactions{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+.mform{display:none;background:#0D1526;border:1px solid #26334D;border-radius:14px;padding:13px;margin:10px 0}
+.mform.open{display:block}
+.mform textarea,.mform input{width:100%;margin:8px 0}
+.timeline{margin-top:14px;display:flex;flex-direction:column;gap:8px}
+.tlev{display:flex;flex-direction:column;gap:5px;background:#0D1526;border:1px solid #1A2742;border-radius:13px;padding:11px 13px}
+.tlev-head{display:flex;align-items:center;gap:9px}
+.tlev-time{font-size:11px;color:#5F7396;font-family:ui-monospace,Consolas,monospace}
+.qa-q{font-weight:700;color:#E7ECF5;margin-bottom:5px}
 .qa-opt{padding:5px 9px;border:1px solid #1C2A47;border-radius:9px;margin:4px 0;background:#0B1220;color:#AFC3E4}
 .qa-opt.chosen{border-color:#22C55E;color:#BBF7D0;background:rgba(34,197,94,.10);font-weight:700}
 .qa-letter{font-family:ui-monospace,Consolas,monospace;color:#67E8F9;font-weight:800}
 .qa-opt.chosen .qa-letter{color:#4ADE80}
-.qa-ans{margin-top:7px;font-weight:800;color:#4ADE80}
-.acform label{font-size:12px;color:#8FA3C4;font-weight:600}
-@media(max-width:760px){.flabel{width:125px}.shell,.topin{padding-left:14px;padding-right:14px}}
+.qa-ans{margin-top:6px;font-weight:800;color:#4ADE80}
+.setchip{display:inline-block;border:1px solid #22345A;background:#0D1526;border-radius:999px;padding:4px 10px;font-size:11.5px;color:#AFC3E4;margin:0 5px 6px 0}
+.setchip b{color:#fff}
+#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:rgba(13,21,38,.96);border:1px solid #2A3B5F;color:#E7ECF5;border-radius:999px;padding:11px 20px;font-size:13.5px;font-weight:700;z-index:80;display:none;box-shadow:0 14px 36px rgba(0,0,0,.5)}
+details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;letter-spacing:.05em}
+@media(max-width:760px){.shell,.topin{padding-left:14px;padding-right:14px}.flabel{width:120px}}
 </style></head><body>
 <header class="topbar"><div class="topin">
-  <div class="mark">✦</div>
-  <div><div class="brand-name">Solver</div><div class="brand-sub">телеметрія власника</div></div>
+  <div class="mark">★</div>
+  <div><div class="brand-name">Solver</div><div class="brand-sub">статистика власника</div></div>
   <div class="topright">
     <span class="chip">Android <b>${s.platform.android}</b></span>
     <span class="chip">iOS <b>${s.platform.ios}</b></span>
     <span class="chip">Оновлено <b>${esc(s.generatedAt.replace('T', ' ').slice(0, 16))} UTC</b></span>
+    <a class="chip" href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=json">Експорт JSON</a>
+    <a class="chip" href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=csv">Експорт CSV</a>
   </div>
 </div></header>
 
 <div class="shell">
-  <h1>Хто користується Solver</h1>
-  <p class="lede">Встановлення, пристрої, активність і версії. Дані про зміст питань тут не показуються.</p>
+  <h1>Огляд</h1>
+  <p class="lede">Пристрої, активність і доступ. Питання та відповіді видно тільки всередині деталей окремого пристрою.</p>
 
   <nav class="nav">
     <a href="#overview">Огляд</a>
-    <a href="#providers">Сервіси відповідей</a>
-    <a href="#settings">Налаштування</a>
-    <a href="#access">Керування доступом</a>
-    <a href="#users">Користувачі</a>
-    <a href="#devicedetails">Дії пристроїв</a>
-    <a href="#devices">Пристрої та версії</a>
+    <a href="#devices">Пристрої</a>
+    <a href="#access">Доступ</a>
+    <a href="#providers">Сервіси</a>
+    <a href="#details">Налаштування та зміни</a>
   </nav>
 
   <div class="cards" id="overview">
     <div class="card"><div class="n">${t.installs}</div><div class="l">Встановлень усього</div><div class="s">нових сьогодні: ${t.newToday}</div></div>
-    <div class="card lime"><div class="n">${t.activeToday}</div><div class="l">Активних сьогодні</div><div class="s">7 днів: ${t.active7d} · 30 днів: ${t.active30d}</div></div>
-    <div class="card violet"><div class="n">${t.launches}</div><div class="l">Запусків застосунку</div><div class="s">Android ${s.platform.android} · iOS ${s.platform.ios}</div></div>
-    <div class="card"><div class="n">${t.answers}</div><div class="l">Відповідей видано</div><div class="s">${t.avgAnswersPerUser} на користувача</div></div>
-    <div class="card rose"><div class="n">${t.errors}</div><div class="l">Помилок</div><div class="s">частка від запитів: ${t.errorRatePct}%</div></div>
-    <div class="card amber"><div class="n">${t.tokensTotal.toLocaleString('uk-UA')}</div><div class="l">Токенів витрачено</div><div class="s">усі сервіси разом · пошук спрацював ${t.searchUsedPct}% разів</div></div>
+    <div class="card"><div class="n">${t.activeToday}</div><div class="l">Активних сьогодні</div><div class="s">7 днів: ${t.active7d} · 30 днів: ${t.active30d}</div></div>
+    <div class="card"><div class="n">${t.launches.toLocaleString('uk-UA')}</div><div class="l">Запусків застосунку</div><div class="s">Android ${s.platform.android} · iOS ${s.platform.ios}</div></div>
+    <div class="card"><div class="n">${t.answers.toLocaleString('uk-UA')}</div><div class="l">Відповідей видано</div><div class="s">${t.avgAnswersPerUser} на користувача</div></div>
+    <div class="card"><div class="n">${t.errors}</div><div class="l">Помилок</div><div class="s">частка від запитів: ${t.errorRatePct}%</div></div>
+    <div class="card"><div class="n">${bannedCount}</div><div class="l">Забанено установок</div><div class="s">з лімітом: ${limitedCount}</div></div>
   </div>
 
   <h2>Активність за 14 днів</h2>
-  <div class="panel"><div class="chart">${bars}</div>
-  <div class="muted" style="margin-top:8px">Стовпчик = запуски за день. Наведи курсор: запуски, відповіді, помилки, токени.</div></div>
-
-  <h2>Від встановлення до першої відповіді</h2>
-  <div class="panel">
-    ${funnelBar('Встановили', f.installs, 100)}
-    ${funnelBar('Дозволили поверх вікон (Android)', f.overlay, f.overlayPct)}
-    ${funnelBar('Запустили помічника', f.started, f.startedPct)}
-    ${funnelBar('Отримали відповідь', f.answered, f.answeredPct)}
-    <div class="muted" style="margin-top:8px">Повернення: на 2-й день лишаються ${s.retention.d1Pct}% (з ${s.retention.d1Base} установок віком від доби), на 7-й день — ${s.retention.d7Pct}% (з ${s.retention.d7Base}).</div>
+  <div class="grid2">
+    <div class="panel"><div class="chart">${bars}</div>
+    <div class="muted" style="margin-top:8px"><span style="color:#67E8F9">■</span> запуски · <span style="color:#86EFAC">■</span> відповіді. Наведи курсор на стовпчик — цифри дня.</div></div>
+    <div class="panel">
+      <h3>Від встановлення до першої відповіді</h3>
+      ${funnelBar('Встановили', f.installs, 100)}
+      ${funnelBar('Дозволили поверх вікон (Android)', f.overlay, f.overlayPct)}
+      ${funnelBar('Запустили помічника', f.started, f.startedPct)}
+      ${funnelBar('Отримали відповідь', f.answered, f.answeredPct)}
+      <div class="muted" style="margin-top:8px">Повернення: на 2-й день лишаються ${s.retention.d1Pct}% (з ${s.retention.d1Base}), на 7-й — ${s.retention.d7Pct}% (з ${s.retention.d7Base}).</div>
+    </div>
   </div>
 
-  <h2 id="providers">Сервіси відповідей</h2>
-  <div class="panel scroll"><table>
-  <thead><tr><th>Сервіс</th><th>Відповідей</th><th>Помилок</th><th>Пошук %</th><th>Токени (усього / запит / відповідь моделі)</th><th>Ліміт / залишок</th><th>Остання успішна</th><th>Остання помилка</th></tr></thead>
-  <tbody>${keyRows || '<tr><td colspan="8" class="muted">Поки немає даних</td></tr>'}</tbody>
-  </table>
-  <div class="note"><b>Як це читати:</b> кожен рядок — один активний сервіс, у порядку ланцюжка. Закриті сервіси (старий шлюз) і службові записи з таблиці прибрано. Колонка «Ліміт / залишок» показує все, що провайдер віддає через API; де API залишок не показує — так і написано, а стан видно за останніми успіхами та помилками.</div>
+  <h2 id="devices">Пристрої</h2>
+  <div class="toolbar">
+    <input type="text" id="devSearch" placeholder="Пошук: модель, ID, країна, версія…">
+    <select id="devFilter">
+      <option value="all">Усі пристрої</option>
+      <option value="active">Активні</option>
+      <option value="banned">Забанені</option>
+      <option value="limited">З лімітом</option>
+      <option value="noanswers">Без відповідей</option>
+    </select>
+    <span class="muted" id="devCount"></span>
   </div>
-
-  <h2 id="settings">Налаштування користувачів</h2>
-  <div class="muted" style="margin-bottom:10px">Поточні значення в останніх установках. Знімок приходить при кожному запуску, зміни — одразу.</div>
-  <div class="grid2">${settingDistPanels || '<div class="panel muted">Поки немає даних</div>'}</div>
-  <h2>Останні зміни налаштувань</h2>
-  <div class="panel scroll"><table>
-  <thead><tr><th>Час</th><th>Установка</th><th>Налаштування</th><th>Нове значення</th><th>Пристрій</th></tr></thead>
-  <tbody>${settingChangeRows || '<tr><td colspan="5" class="muted">Змін поки не зафіксовано</td></tr>'}</tbody>
+  <div class="tblwrap"><table id="devTable">
+  <thead><tr><th>Пристрій</th><th>Установка</th><th>Останній візит</th><th>Днів</th><th>Запусків</th><th>Відповідей</th><th>Помилок</th><th>Статус</th><th>Дії</th></tr></thead>
+  <tbody>${deviceRows || '<tr><td colspan="9" class="muted">Поки порожньо</td></tr>'}</tbody>
   </table></div>
+  <div class="muted" style="margin-top:8px">Забанені установки бачать екран із причиною при наступній перевірці доступу. Кнопка «Забанити» відкриває коротку форму з причиною; «Ліміт» задає денну норму відповідей (0 — без ліміту).</div>
 
   <h2 id="access">Керування доступом</h2>
   <div class="panel">
-    <div class="muted" style="line-height:1.55;margin-bottom:6px">Поточний стан: мінімальна версія — <b style="color:#67E8F9">${esc(ac.control.minVersionCode || 1)}</b> (versionCode), аварійна зупинка — <b style="color:#67E8F9">${ac.control.killSwitch ? 'УВІМКНЕНО (усі заблоковані)' : 'вимкнено'}</b>, забанено установок: <b style="color:#67E8F9">${(ac.bans || []).filter(b => b.banned).length}</b>. Застосунки 1.2.2 і новіші перевіряють це при кожному вході.</div>
+    <div class="muted" style="line-height:1.55;margin-bottom:6px">Поточний стан: мінімальна версія — <b style="color:#67E8F9">${esc(ac.control.minVersionCode || 1)}</b> (versionCode), аварійна зупинка — <b style="color:#67E8F9">${ac.control.killSwitch ? 'УВІМКНЕНО (усі заблоковані)' : 'вимкнено'}</b>, забанено установок: <b style="color:#67E8F9">${bannedCount}</b>.</div>
     <div class="acform">
       <label>Мін. versionCode</label>
       <input id="acMinVersion" type="number" min="1" value="${esc(ac.control.minVersionCode || 1)}" style="width:110px">
@@ -1140,51 +1136,96 @@ details.panel{margin-bottom:10px}
       <input id="acMessage" type="text" placeholder="Необовʼязкове повідомлення при блокуванні/оновленні" value="${esc(ac.control.message || '')}" style="flex:1;min-width:260px">
       <button class="btn ghost" onclick="postAction({action:'set_message', message: document.getElementById('acMessage').value})">Зберегти повідомлення</button>
     </div>
-    <div class="acform">
-      <label>Установка (ID або перші 8 символів)</label>
-      <input id="acInstall" type="text" placeholder="наприклад 1a2b3c4d" style="width:300px">
-      <label>Причина</label>
-      <input id="acReason" type="text" placeholder="причина бана (покажеться користувачу)" style="flex:1;min-width:220px">
-      <button class="btn danger" onclick="postAction({action:'ban', installId: document.getElementById('acInstall').value, reason: document.getElementById('acReason').value})">Забанити</button>
-      <button class="btn ghost" onclick="postAction({action:'unban', installId: document.getElementById('acInstall').value})">Зняти бан</button>
-    </div>
-    <div class="acform">
-      <label>Ліміт відповідей на день для установки</label>
-      <input id="acLimit" type="number" min="0" placeholder="0 = без ліміту" style="width:150px">
-      <button class="btn" onclick="postAction({action:'set_limit', installId: document.getElementById('acInstall').value, dailyLimit: parseInt(document.getElementById('acLimit').value,10)||0})">Зберегти ліміт</button>
-      <button class="btn ghost" onclick="fillFromUsers()">ID береться кнопкою «Бан / ліміт» у таблиці користувачів</button>
-    </div>
+    <h3 style="margin-top:16px">Забанені та обмежені установки</h3>
+    <div class="scroll" style="overflow-x:auto"><table>
+    <thead><tr><th>Установка</th><th>Статус</th><th>Причина</th><th>Ліміт</th><th>Оновлено</th><th>Дії</th></tr></thead>
+    <tbody>${banRows || '<tr><td colspan="6" class="muted">Немає забанених чи обмежених установок</td></tr>'}</tbody>
+    </table></div>
   </div>
-  <h3 style="margin-top:18px">Забанені та обмежені установки</h3>
-  <div class="panel scroll"><table>
-  <thead><tr><th>Установка</th><th>Статус</th><th>Причина</th><th>Ліміт</th><th>Оновлено</th><th>Дії</th></tr></thead>
-  <tbody>${banRows || '<tr><td colspan="6" class="muted">Немає забанених чи обмежених установок</td></tr>'}</tbody>
-  </table></div>
 
-  <h2 id="users">Користувачі</h2>
-  <div class="panel scroll"><table>
-  <thead><tr><th>Установка</th><th>Телефон</th><th>Перший візит</th><th>Останній візит</th><th>Днів активності</th><th>Запусків</th><th>Відповідей</th><th>Помилок</th><th>Токенів</th><th>Налаштування зараз</th></tr></thead>
-  <tbody>${userRows || '<tr><td colspan="10" class="muted">Поки порожньо</td></tr>'}</tbody>
-  </table></div>
+  <h2 id="providers">Сервіси відповідей</h2>
+  <div class="panel" style="overflow-x:auto"><table>
+  <thead><tr><th>Сервіс</th><th>Відповідей</th><th>Помилок</th><th>Пошук %</th><th>Токени (усього / запит / відповідь моделі)</th><th>Ліміт / залишок</th><th>Остання успішна</th><th>Остання помилка</th></tr></thead>
+  <tbody>${keyRows || '<tr><td colspan="8" class="muted">Поки немає даних</td></tr>'}</tbody>
+  </table>
+  <div class="note"><b>Як це читати:</b> кожен рядок — один активний сервіс, у порядку ланцюжка. Закриті сервіси (старий шлюз) і службові записи з таблиці прибрано. Колонка «Ліміт / залишок» показує все, що провайдер віддає через API; де API залишок не показує — так і написано, а стан видно за останніми успіхами та помилками.</div>
+  </div>
 
-  <h2 id="devicedetails">Дії по пристроях</h2>
-  <div class="muted" style="margin-bottom:10px">По кожному встановленню окремо: запуски, відповіді з питаннями та варіантами, зміни налаштувань і помилки — хронологією згори донизу. Відкривається також за посиланням «дії пристрою» у таблицях вище.</div>
-  <div class="panel" style="margin-bottom:12px"><div class="muted">Викачати всі питання та відповіді одним файлом для перевірки моделлю: <span class="tabs" style="display:inline-flex;vertical-align:middle"><a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=json">JSON</a> <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=json&amp;days=7">JSON за 7 днів</a> <a href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=csv">CSV</a></span></div></div>
-  ${deviceDetailBlocks || '<div class="panel muted">Поки немає пристроїв</div>'}
+  <h2 id="details">Налаштування та зміни</h2>
+  <details class="panel">
+    <summary>Показати розподіл налаштувань і останні зміни</summary>
+    <div class="grid2" style="margin-top:14px">${settingDistPanels || '<div class="panel muted">Поки немає даних</div>'}</div>
+    <h3 style="margin-top:18px">Останні зміни налаштувань</h3>
+    <div class="scroll" style="overflow-x:auto"><table>
+    <thead><tr><th>Час</th><th>Установка</th><th>Налаштування</th><th>Нове значення</th><th>Пристрій</th></tr></thead>
+    <tbody>${settingChangeRows || '<tr><td colspan="5" class="muted">Змін поки не зафіксовано</td></tr>'}</tbody>
+    </table></div>
+  </details>
+</div>
 
-  <div class="grid3" id="devices">
-    <div><h2>Телефони</h2><div class="panel">${listHtml(topList(s.byDevice), 'Немає даних')}</div></div>
-    <div><h2>Версії</h2><div class="panel">
-      <div class="muted">Android:</div>
-      ${listHtml(topList(s.byAndroid), 'Немає даних')}
-      <div class="muted" style="margin-top:8px">Solver:</div>
-      ${listHtml(topList(s.byVersion), '')}
-    </div></div>
-    <div><h2>Помилки</h2><div class="panel">${listHtml(topList(s.byError), 'Помилок не зафіксовано')}</div></div>
+<div id="devModal" class="modalback" style="display:none">
+  <div class="modal">
+    <div class="modal-head">
+      <div>
+        <div id="mTitle" class="modal-title"></div>
+        <div id="mSub" class="muted"></div>
+      </div>
+      <button class="iconbtn" onclick="closeModal()">✕</button>
+    </div>
+    <div id="mStatus"></div>
+    <div class="mactions" id="mActions"></div>
+    <div id="mBanForm" class="mform">
+      <b>Причина бана</b> <span class="muted">(покажеться користувачу на екрані блокування)</span>
+      <textarea id="banReason" rows="2" placeholder="наприклад: поширення ключа / спам запитами"></textarea>
+      <div style="display:flex;gap:8px"><button class="btn danger" onclick="submitBan()">Забанити установку</button><button class="btn ghost" onclick="hideForms()">Скасувати</button></div>
+    </div>
+    <div id="mLimitForm" class="mform">
+      <b>Ліміт відповідей на день</b> <span class="muted">(0 — без ліміту)</span>
+      <input id="limitInput" type="number" min="0" placeholder="0">
+      <div style="display:flex;gap:8px"><button class="btn" onclick="submitLimit()">Зберегти ліміт</button><button class="btn ghost" onclick="hideForms()">Скасувати</button></div>
+    </div>
+    <div id="mMeta" class="muted" style="line-height:1.6"></div>
+    <div id="mSettings" style="margin-top:8px"></div>
+    <h3 style="margin-top:16px">Хронологія пристрою</h3>
+    <div id="mTimeline" class="timeline"></div>
   </div>
 </div>
+<div id="toast"></div>
+
+<script type="application/json" id="devdata">${devDataJson}</script>
+<script type="application/json" id="usersdata">${usersJson}</script>
+<script type="application/json" id="accessdata">${accessJson}</script>
 <script>
 const ADMIN_TOKEN = ${JSON.stringify(token)};
+const SETTING_LABELS = ${labelsJson};
+const DEVICES = JSON.parse(document.getElementById('devdata').textContent || '[]');
+const USERS = JSON.parse(document.getElementById('usersdata').textContent || '[]');
+const ACCESS_LIST = JSON.parse(document.getElementById('accessdata').textContent || '[]');
+const ACCESS_MAP = {};
+ACCESS_LIST.forEach(function (b) { ACCESS_MAP[b.installId] = b; });
+const KIND_COLORS = { 'Запуск': '#22D3EE', 'Помічник': '#A3E635', 'Дозвіл': '#A78BFA', 'Відповідь': '#4ADE80', 'Помилка': '#F87171', 'Налаштування': '#FBBF24', 'Перевір себе': '#F472B6' };
+let currentFullId = null;
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+  });
+}
+function norm(s) { return String(s || '').trim().toLowerCase(); }
+function fmtTs(ts) {
+  if (!ts) return '—';
+  var d = new Date(ts);
+  function p2(n) { return (n < 10 ? '0' : '') + n; }
+  return p2(d.getDate()) + '.' + p2(d.getMonth() + 1) + '.' + d.getFullYear() + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
+}
+let toastTimer = null;
+function toast(msg) {
+  var el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(function () { el.style.display = 'none'; }, 2600);
+}
 async function postAction(payload) {
   try {
     const resp = await fetch('/api/admin/control?token=' + encodeURIComponent(ADMIN_TOKEN), {
@@ -1192,28 +1233,143 @@ async function postAction(payload) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) { alert('Помилка: ' + (data.error || resp.status)); return; }
-    location.reload();
-  } catch (e) { alert('Помилка мережі: ' + e); }
+    const data = await resp.json().catch(function () { return {}; });
+    if (!resp.ok) { toast('Помилка: ' + (data.error || resp.status)); return; }
+    toast('Збережено');
+    setTimeout(function () { location.reload(); }, 650);
+  } catch (e) { toast('Помилка мережі: ' + e); }
 }
-const qaInput = document.getElementById('qaFilter');
-if (qaInput) {
-  qaInput.addEventListener('input', () => {
-    const q = qaInput.value.trim().toLowerCase();
-    document.querySelectorAll('#qaTable tbody tr').forEach(r => {
-      r.style.display = !q || r.textContent.toLowerCase().includes(q) ? '' : 'none';
-    });
+function copyId(id) {
+  if (!id) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(id).then(function () { toast('ID скопійовано'); }, function () { toast(id); });
+  } else { toast(id); }
+}
+function quickUnban(id) { postAction({ action: 'unban', installId: id }); }
+
+function applyFilter() {
+  var q = (document.getElementById('devSearch').value || '').trim().toLowerCase();
+  var f = document.getElementById('devFilter').value;
+  var shown = 0;
+  var rows = document.querySelectorAll('#devTable tbody tr');
+  rows.forEach(function (r) {
+    var okQ = !q || (r.getAttribute('data-search') || '').includes(q);
+    var okF = f === 'all'
+      || (f === 'active' && r.getAttribute('data-status') === 'active')
+      || (f === 'banned' && r.getAttribute('data-status') === 'banned')
+      || (f === 'limited' && r.getAttribute('data-status') === 'limited')
+      || (f === 'noanswers' && r.getAttribute('data-answers') === '0');
+    var show = okQ && okF;
+    r.style.display = show ? '' : 'none';
+    if (show) shown++;
   });
+  document.getElementById('devCount').textContent = 'Показано ' + shown + ' з ' + rows.length;
 }
-function fillBan(id) {
-  const el = document.getElementById('acInstall');
-  if (el && id) { el.value = id; el.scrollIntoView({ behavior: 'smooth', block: 'center' }); el.focus(); }
+document.getElementById('devSearch').addEventListener('input', applyFilter);
+document.getElementById('devFilter').addEventListener('change', applyFilter);
+
+function hideForms() {
+  document.getElementById('mBanForm').classList.remove('open');
+  document.getElementById('mLimitForm').classList.remove('open');
 }
-function fillFromUsers() {
-  const el = document.getElementById('acInstall');
-  if (el) { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); el.focus(); }
+function evCell(ev) {
+  var html = '';
+  if (ev.kind === 'Відповідь') {
+    html += '<div class="qa-q">' + esc(ev.title || '(без тексту)') + '</div>';
+    var opts = ev.options || [];
+    for (var i = 0; i < opts.length; i++) {
+      var chosen = norm(opts[i]) === norm(ev.ansText);
+      html += '<div class="qa-opt' + (chosen ? ' chosen' : '') + '"><span class="qa-letter">' + ('ABCD'[i] || String(i + 1)) + ')</span> ' + esc(opts[i]) + (chosen ? ' ✓' : '') + '</div>';
+    }
+    if (ev.ansText) html += '<div class="qa-ans">→ ' + esc(ev.ansLetter ? ev.ansLetter + ' · ' : '') + esc(ev.ansText) + '</div>';
+    if (ev.explanation) html += '<div class="muted" style="margin-top:4px">' + esc(ev.explanation) + '</div>';
+  } else if (ev.kind === 'Налаштування') {
+    html = '<b>' + esc(SETTING_LABELS[ev.title] || ev.title) + '</b> → ' + esc(ev.detail);
+  } else {
+    html = '<b>' + esc(ev.title) + '</b>' + (ev.detail ? '<br><span class="muted">' + esc(ev.detail) + '</span>' : '');
+  }
+  var meta = [];
+  if (ev.provider) meta.push('сервіс: ' + ev.provider);
+  if (ev.confidence != null) meta.push('впевненість: ' + Math.round(ev.confidence * 100) + '%');
+  if (meta.length) html += '<br><span class="muted">' + esc(meta.join(' · ')) + '</span>';
+  return html;
 }
+
+function openDevice(short, mode) {
+  var d = null;
+  for (var i = 0; i < DEVICES.length; i++) { if (DEVICES[i].idShort === short) { d = DEVICES[i]; break; } }
+  var u = null;
+  for (var j = 0; j < USERS.length; j++) { if (USERS[j].idShort === short) { u = USERS[j]; break; } }
+  if (!d && !u) return;
+  var fullId = d ? d.installId : u.idFull;
+  currentFullId = fullId;
+  var deviceName = d ? d.device : u.device;
+  var country = d ? d.country : u.country;
+  var android = d ? d.android : u.android;
+  var ver = d ? d.appVersion : u.appVersion;
+  var platform = (d ? d.manufacturer : u.manufacturer) === 'Apple' ? 'iOS' : 'Android';
+  document.getElementById('mTitle').textContent = deviceName || 'Пристрій';
+  document.getElementById('mSub').textContent = short + ' · ' + (country || '—') + ' · ' + platform + ' ' + (android || '—') + ' · Solver v' + (ver || '—');
+  var acc = ACCESS_MAP[fullId] || null;
+  var statusHtml = '';
+  var actions = '';
+  if (acc && acc.banned) {
+    statusHtml = '<div class="note" style="margin:10px 0">Забанено' + (acc.reason ? ': ' + esc(acc.reason) : '') + '</div>';
+    actions = '<button class="btn" onclick="quickUnban(currentFullId)">Зняти бан</button>'
+      + '<button class="btn ghost" onclick="postAction({action:\\'clear\\',installId:currentFullId})">Прибрати запис повністю</button>';
+  } else {
+    if (acc && acc.dailyLimit > 0) statusHtml = '<div class="muted" style="margin:10px 0">Денний ліміт: <b style="color:#FBBF24">' + acc.dailyLimit + '</b> відповідей</div>';
+    actions = '<button class="btn danger" onclick="showForm(\\'ban\\')">Забанити…</button>'
+      + '<button class="btn ghost" onclick="showForm(\\'limit\\')">Ліміт на день…</button>'
+      + (acc ? '<button class="btn ghost" onclick="postAction({action:\\'clear\\',installId:currentFullId})">Прибрати обмеження</button>' : '');
+  }
+  document.getElementById('mStatus').innerHTML = statusHtml;
+  document.getElementById('mActions').innerHTML = actions;
+  hideForms();
+  document.getElementById('banReason').value = acc && acc.banned ? (acc.reason || '') : '';
+  document.getElementById('limitInput').value = acc && acc.dailyLimit ? acc.dailyLimit : '';
+  var meta = d
+    ? 'Перший візит: ' + esc(d.firstSeen) + ' · Останній: ' + esc(d.lastSeen) + ' · Запусків: ' + d.launches + ' · Відповідей: ' + d.answers + ' · Помилок: ' + d.errors + ' · Токенів: ' + (d.tokens ? Number(d.tokens).toLocaleString('uk-UA') : '—')
+    : 'Перший візит: ' + esc(u.firstSeen) + ' · Останній: ' + esc(u.lastSeen) + ' · Запусків: ' + u.launches + ' · Відповідей: ' + u.answers + ' · Помилок: ' + u.errors;
+  document.getElementById('mMeta').innerHTML = meta
+    + '<br>Установка: <span class="mono">' + esc(fullId || '') + '</span> <button class="mini ghost" onclick="copyId(currentFullId)">копіювати повний ID</button>';
+  var settings = (d ? d.settings : u.settings) || {};
+  var chips = Object.keys(settings).sort().map(function (k) {
+    return '<span class="setchip">' + esc(SETTING_LABELS[k] || k) + ': <b>' + esc(settings[k]) + '</b></span>';
+  }).join('');
+  document.getElementById('mSettings').innerHTML = chips || '<span class="muted">налаштувань ще немає</span>';
+  var tl = document.getElementById('mTimeline');
+  if (d && d.timeline && d.timeline.length) {
+    tl.innerHTML = d.timeline.map(function (ev) {
+      var color = KIND_COLORS[ev.kind] || '#94A3B8';
+      return '<div class="tlev"><div class="tlev-head"><span class="badge" style="color:' + color + ';background:' + color + '1F;border-color:' + color + '44">' + esc(ev.kind) + '</span><span class="tlev-time">' + esc(fmtTs(ev.ts)) + '</span></div><div>' + evCell(ev) + '</div></div>';
+    }).join('');
+  } else {
+    tl.innerHTML = '<div class="muted">Хронологія доступна для 60 останніх активних пристроїв. Цей пристрій — у списку вище з базовою інформацією.</div>';
+  }
+  var modal = document.getElementById('devModal');
+  modal.style.display = 'flex';
+  if (mode === 'ban') showForm('ban');
+  if (mode === 'limit') showForm('limit');
+}
+function showForm(which) {
+  document.getElementById('mBanForm').classList.toggle('open', which === 'ban');
+  document.getElementById('mLimitForm').classList.toggle('open', which === 'limit');
+  if (which === 'ban') document.getElementById('banReason').focus();
+  if (which === 'limit') document.getElementById('limitInput').focus();
+}
+function submitBan() {
+  postAction({ action: 'ban', installId: currentFullId, reason: document.getElementById('banReason').value });
+}
+function submitLimit() {
+  postAction({ action: 'set_limit', installId: currentFullId, dailyLimit: parseInt(document.getElementById('limitInput').value, 10) || 0 });
+}
+function closeModal() { document.getElementById('devModal').style.display = 'none'; }
+document.getElementById('devModal').addEventListener('click', function (e) {
+  if (e.target === e.currentTarget) closeModal();
+});
+document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeModal(); });
+applyFilter();
 </script>
 </body></html>`;
 }
