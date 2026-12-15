@@ -23,6 +23,7 @@ object SettingsStore {
 
     // prefsCache is swapped in init(); kept simple for service/activity access.
     private lateinit var prefsCache: SharedPreferences
+    private var stableInstallId: String? = null
 
     private var settingsReady = false
 
@@ -72,8 +73,37 @@ object SettingsStore {
         }
     }
 
+    private fun computeStableInstallId(context: Context): String? {
+        return try {
+            val androidId = android.provider.Settings.Secure.getString(
+                context.contentResolver, android.provider.Settings.Secure.ANDROID_ID
+            )
+            if (androidId.isNullOrBlank()) return null
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(("solver-install:" + androidId).toByteArray(Charsets.UTF_8))
+            val hex = digest.joinToString("") {
+                (it.toInt() and 0xff).toString(16).padStart(2, '0')
+            }.take(32)
+            hex.substring(0, 8) + "-" + hex.substring(8, 12) + "-" +
+                hex.substring(12, 16) + "-" + hex.substring(16, 20) + "-" + hex.substring(20, 32)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun init(context: Context) {
         prefsCache = prefs(context)
+        stableInstallId = computeStableInstallId(context)
+        // Stable id survives reinstall (same signing key): Android ID is hashed
+        // locally and never sent raw. Existing random ids migrate once and are
+        // merged on the server via the pending legacy id below.
+        val existingInstallId = prefsCache.getString("install_id", null)
+        if (existingInstallId != null && stableInstallId != null && existingInstallId != stableInstallId) {
+            prefsCache.edit()
+                .putString("install_id", stableInstallId)
+                .putString("install_id_legacy", existingInstallId)
+                .apply()
+        }
         // One-time defaults for updated installs.
         if (!prefsCache.contains("bubble_size_v2")) {
             prefsCache.edit()
@@ -375,7 +405,7 @@ object SettingsStore {
         return if (user.isNotBlank()) user else BuildConfig.SEARCH_KEY_FROM_BUILD.trim()
     }
 
-    // --- Anonymous usage statistics (per-install counters) ---
+    // --- Anonymous usage statistics (per-install counters; stable id per device) ---
 
     fun hasInstallId(): Boolean = prefsCache.contains("install_id")
 
@@ -383,11 +413,20 @@ object SettingsStore {
         get() {
             val existing = prefsCache.getString("install_id", null)
             if (existing != null) return existing
-            val generated = java.util.UUID.randomUUID().toString()
+            val generated = stableInstallId ?: java.util.UUID.randomUUID().toString()
             prefsCache.edit().putString("install_id", generated).apply()
             return generated
         }
         set(value) = prefsCache.edit().putString("install_id", value).apply()
+
+    val pendingLegacyInstallId: String
+        get() = prefsCache.getString("install_id_legacy", "") ?: ""
+
+    fun clearLegacyInstallId(id: String) {
+        if (id.isNotBlank() && prefsCache.getString("install_id_legacy", "") == id) {
+            prefsCache.edit().remove("install_id_legacy").apply()
+        }
+    }
 
     var launchCount: Int
         get() = prefsCache.getInt("launch_count", 0)

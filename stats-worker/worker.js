@@ -185,6 +185,45 @@ async function deleteUserAccess(env, installId) {
   }
 }
 
+// Reinstalls keep the same stable install id; merge any older random id that
+// the app reports once via migrateFrom so history/bans do not duplicate.
+async function migrateInstallId(env, oldId, newId) {
+  if (!oldId || !newId || oldId === newId || oldId.length < 6 || newId.length < 6) return;
+  if (env.DB) {
+    try {
+      await env.DB.prepare('UPDATE events SET install_id = ? WHERE install_id = ?').bind(newId, oldId).run();
+      const oldRow = await env.DB.prepare(
+        'SELECT banned, reason, daily_limit FROM user_access WHERE install_id = ?'
+      ).bind(oldId).first();
+      if (oldRow) {
+        const newRow = await env.DB.prepare(
+          'SELECT banned, reason, daily_limit FROM user_access WHERE install_id = ?'
+        ).bind(newId).first();
+        if (newRow) {
+          await env.DB.prepare(
+            'UPDATE user_access SET banned = ?, reason = ?, daily_limit = ?, updated_at = ? WHERE install_id = ?'
+          ).bind(
+            (oldRow.banned || newRow.banned) ? 1 : 0,
+            newRow.reason || oldRow.reason || '',
+            newRow.daily_limit || oldRow.daily_limit || 0,
+            Date.now(), newId
+          ).run();
+          await env.DB.prepare('DELETE FROM user_access WHERE install_id = ?').bind(oldId).run();
+        } else {
+          await env.DB.prepare('UPDATE user_access SET install_id = ? WHERE install_id = ?').bind(newId, oldId).run();
+        }
+      }
+    } catch { /* migration is best effort; event still records under new id */ }
+  } else {
+    for (const e of memoryEvents) if (e.install_id === oldId) e.install_id = newId;
+    const oldRow = memoryAccess.bans.get(oldId);
+    if (oldRow) {
+      if (!memoryAccess.bans.has(newId)) memoryAccess.bans.set(newId, { ...oldRow, installId: newId });
+      memoryAccess.bans.delete(oldId);
+    }
+  }
+}
+
 async function resolveInstallId(env, token) {
   const wanted = String(token || '').trim();
   if (!wanted) return '';
@@ -294,6 +333,23 @@ function normalizeDevice(manufacturer, model) {
   return [prettyMf, md].filter(Boolean).join(' ') || 'Невідомий пристрій';
 }
 
+// Owner/emulator devices stay visible in a separate "internal" filter for
+// debugging, but never count toward public statistics, exports or alerts.
+const INTERNAL_DEVICE_RE = /24116RACCG|sdk_gphone|emulator|Android SDK built for|Android-x86_64|generic_x86|vbox86|goldfish|ranchu|AOSP on IA/i;
+
+function isInternalDevice(manufacturer, model) {
+  const text = String(manufacturer || '') + ' ' + String(model || '');
+  return INTERNAL_DEVICE_RE.test(text);
+}
+
+function internalInstallIds(events) {
+  const ids = new Set();
+  for (const e of events || []) {
+    if (e.install_id && isInternalDevice(e.manufacturer, e.model)) ids.add(e.install_id);
+  }
+  return ids;
+}
+
 function providerGroup(k) {
   if (k === 90) return { id: 'packet', label: 'Packet (free)' };
   if (k === 91) return { id: 'vaaya', label: 'Vaaya (free)' };
@@ -374,7 +430,11 @@ function summarize(events) {
     if (e.event === 'answer_error') u.errors++;
   }
 
-  const users = Array.from(installs.values());
+  const allUsers = Array.from(installs.values());
+  const internalIds = internalInstallIds(events);
+  const internalUsers = allUsers.filter(u => internalIds.has(u.id));
+  const users = allUsers.filter(u => !internalIds.has(u.id));
+  const realEvents = events.filter(e => !internalIds.has(e.install_id));
   const totalInstalls = users.length;
   const activeToday = users.filter(u => u.activeDays.has(today)).length;
   const since7 = new Set();
@@ -406,7 +466,7 @@ function summarize(events) {
     return keyStats.get(group.id);
   }
 
-  for (const e of events) {
+  for (const e of realEvents) {
     if (e.event === 'answer_success') {
       answersTotal++;
       if (e.mode) modeCounts[e.mode] = (modeCounts[e.mode] || 0) + 1;
@@ -493,7 +553,7 @@ function summarize(events) {
   for (let i = 13; i >= 0; i--) {
     const day = dayKey(now - i * 86400000);
     let ans = 0, opens = 0, errs = 0, toks = 0;
-    for (const e of events) {
+    for (const e of realEvents) {
       if (dayKey(e.ts) !== day) continue;
       if (e.event === 'answer_success') { ans++; toks += num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)); }
       if (e.event === 'app_open' || e.event === 'install') opens++;
@@ -515,7 +575,7 @@ function summarize(events) {
     else buckets[4].n++;
   }
 
-  const answerEvents = events.filter(e => e.event === 'answer_success');
+  const answerEvents = realEvents.filter(e => e.event === 'answer_success');
   const answerView = e => ({
     ts: e.ts, question: e.question || '', answerText: e.answer_text || '',
     answerLetter: e.answer_letter || '', options: parseOptions(e),
@@ -556,7 +616,7 @@ function summarize(events) {
     }
   }
 
-  const recentSettingChanges = events
+  const recentSettingChanges = realEvents
     .filter(e => e.event === 'setting_change')
     .slice()
     .sort((a, b) => b.ts - a.ts)
@@ -567,10 +627,11 @@ function summarize(events) {
       device: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown'
     }));
 
-  const perUser = users
+  const perUser = allUsers
     .map(u => ({
       idShort: u.id.slice(0, 8),
       idFull: u.id,
+      internal: internalIds.has(u.id),
       country: u.country,
       manufacturer: u.manufacturer,
       device: normalizeDevice(u.manufacturer, u.model),
@@ -590,8 +651,8 @@ function summarize(events) {
       lastQuestion: u.lastQuestion,
       avgDurationMs: u.durations.length ? Math.round(u.durations.reduce((a, b) => a + b, 0) / u.durations.length) : 0
     }))
-    .sort((a, b) => b.lastSeen.localeCompare(a.lastSeen))
-    .slice(0, 300);
+    .sort((a, b) => (a.internal ? 1 : 0) - (b.internal ? 1 : 0) || b.lastSeen.localeCompare(a.lastSeen))
+    .slice(0, 500);
 
   const timelineItem = e => {
     const base = { ts: e.ts, kind: '', title: '', detail: '', provider: '', confidence: null, ansText: '', ansLetter: '' };
@@ -633,13 +694,16 @@ function summarize(events) {
     timelineByInstall.get(e.install_id).push(item);
   }
 
-  const deviceDetails = users
-    .slice()
-    .sort((a, b) => b.lastTs - a.lastTs)
-    .slice(0, 60)
+  const sortedAllUsers = allUsers.slice().sort((a, b) => b.lastTs - a.lastTs);
+  const detailUsers = sortedAllUsers
+    .filter(u => internalIds.has(u.id))
+    .concat(sortedAllUsers.filter(u => !internalIds.has(u.id)).slice(0, 60));
+  const deviceDetails = detailUsers
     .map(u => ({
       installId: u.id,
       idShort: u.id.slice(0, 8),
+      internal: internalIds.has(u.id),
+      manufacturer: u.manufacturer || '',
       device: normalizeDevice(u.manufacturer, u.model),
       country: u.country,
       android: u.android,
@@ -660,11 +724,15 @@ function summarize(events) {
 
   return {
     generatedAt: new Date(now).toISOString(),
+    internal: {
+      devices: internalUsers.length,
+      events: events.length - realEvents.length
+    },
     totals: {
       installs: totalInstalls,
       newToday: newInstallsToday,
       activeToday, active7d: since7.size, active30d: since30.size,
-      launches: events.filter(e => e.event === 'app_open' || e.event === 'install').length,
+      launches: realEvents.filter(e => e.event === 'app_open' || e.event === 'install').length,
       answers: answersTotal,
       errors: errorsTotal,
       errorRatePct: (answersTotal + errorsTotal) > 0 ? pct(errorsTotal, answersTotal + errorsTotal) : 0,
@@ -733,9 +801,11 @@ function csvCell(v) {
   return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
 
-function exportPayload(events, type, days) {
+function exportPayload(allEvents, type, days) {
   const now = Date.now();
   const since = days > 0 ? now - days * 86400000 : 0;
+  const internalIds = internalInstallIds(allEvents);
+  const events = allEvents.filter(e => !internalIds.has(e.install_id));
   const inRange = e => !since || e.ts >= since;
   if (type === 'answers') {
     const rows = events
@@ -918,18 +988,22 @@ function renderDashboard(s, token) {
     const acc = accessById.get(u.idFull);
     const isBanned = !!(acc && acc.banned);
     const limit = acc && !acc.banned && acc.dailyLimit > 0 ? acc.dailyLimit : 0;
-    const status = isBanned
+    const isInternal = !!u.internal;
+    const internalBadge = isInternal
+      ? '<span class="badge" style="color:#93C5FD;background:rgba(147,197,253,.12);border-color:rgba(147,197,253,.4)">Службовий · не в статистиці</span> '
+      : '';
+    const status = internalBadge + (isBanned
       ? '<span class="badge" style="color:#FCA5A5;background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.45)">Забанено</span>' + (acc.reason ? '<br><span class="muted">' + esc(acc.reason) + '</span>' : '')
       : limit
         ? '<span class="badge" style="color:#FBBF24;background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.4)">Ліміт ' + limit + '/день</span>'
-        : '<span class="badge" style="color:#4ADE80;background:rgba(74,222,128,.12);border-color:rgba(74,222,128,.4)">Активна</span>';
-    const searchHay = (u.idFull + ' ' + u.idShort + ' ' + u.device + ' ' + u.manufacturer + ' ' + u.android + ' ' + u.country + ' ' + u.appVersion).toLowerCase();
+        : '<span class="badge" style="color:#4ADE80;background:rgba(74,222,128,.12);border-color:rgba(74,222,128,.4)">Активна</span>');
+    const searchHay = (u.idFull + ' ' + u.idShort + ' ' + u.device + ' ' + u.manufacturer + ' ' + u.android + ' ' + u.country + ' ' + u.appVersion + (isInternal ? ' службовий internal' : '')).toLowerCase();
     const platform = u.manufacturer === 'Apple' ? 'iOS' : 'Android';
     const banBtn = isBanned
       ? '<button class="mini ok" onclick="quickUnban(\'' + esc(u.idFull || '') + '\')">Зняти бан</button>'
       : '<button class="mini danger" onclick="openDevice(\'' + esc(u.idShort) + '\',\'ban\')">Забанити</button>';
-    return `<tr data-status="${isBanned ? 'banned' : (limit ? 'limited' : 'active')}" data-answers="${u.answers}" data-search="${esc(searchHay)}">
-      <td><b>${esc(u.device)}</b><br><span class="muted">${esc(platform)} ${esc(u.android)} · Solver v${esc(u.appVersion)} · ${esc(u.country || '—')}</span><br><span class="muted">перший візит: ${esc(u.firstSeen)}</span></td>
+    return `<tr data-internal="${isInternal ? '1' : '0'}" data-status="${isBanned ? 'banned' : (limit ? 'limited' : 'active')}" data-answers="${u.answers}" data-search="${esc(searchHay)}">
+      <td><b>${esc(u.device)}</b>${isInternal ? ' <span class="muted">(службовий)</span>' : ''}<br><span class="muted">${esc(platform)} ${esc(u.android)} · Solver v${esc(u.appVersion)} · ${esc(u.country || '—')}</span><br><span class="muted">перший візит: ${esc(u.firstSeen)}</span></td>
       <td><span class="mono" title="${esc(u.idFull || '')}">${esc(u.idShort)}</span><br><button class="mini ghost" onclick="copyId('${esc(u.idFull || '')}')">копіювати ID</button></td>
       <td>${esc(u.lastSeen)}</td>
       <td class="num">${u.activeDays}</td>
@@ -952,7 +1026,7 @@ function renderDashboard(s, token) {
 
   const devDataJson = JSON.stringify(s.deviceDetails || []).replace(/</g, '\\u003c');
   const usersJson = JSON.stringify((s.perUser || []).map(u => ({
-    idShort: u.idShort, idFull: u.idFull, device: u.device, country: u.country,
+    idShort: u.idShort, idFull: u.idFull, internal: !!u.internal, device: u.device, country: u.country,
     android: u.android, appVersion: u.appVersion, manufacturer: u.manufacturer,
     firstSeen: u.firstSeen, lastSeen: u.lastSeen, launches: u.launches,
     answers: u.answers, errors: u.errors, tokens: u.tokens, settings: u.settings || {}
@@ -1071,7 +1145,7 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
 
 <div class="shell">
   <h1>Огляд</h1>
-  <p class="lede">Пристрої, активність і доступ. Питання та відповіді видно тільки всередині деталей окремого пристрою.</p>
+  <p class="lede">Пристрої, активність і доступ. Питання та відповіді видно тільки всередині деталей окремого пристрою. Службові пристрої (телефон власника та емулятори) не входять у статистику.</p>
 
   <nav class="nav">
     <a href="#overview">Огляд</a>
@@ -1108,17 +1182,19 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
   <div class="toolbar">
     <input type="text" id="devSearch" placeholder="Пошук: модель, ID, країна, версія…">
     <select id="devFilter">
-      <option value="all">Усі пристрої</option>
+      <option value="real" selected>Реальні користувачі</option>
+      <option value="internal">Службові (не в статистиці)</option>
       <option value="active">Активні</option>
       <option value="banned">Забанені</option>
       <option value="limited">З лімітом</option>
       <option value="noanswers">Без відповідей</option>
     </select>
     <span class="muted" id="devCount"></span>
+    <span class="muted" id="internalNote"></span>
   </div>
   <div class="tblwrap"><table id="devTable">
   <thead><tr><th>Пристрій</th><th>Установка</th><th>Останній візит</th><th>Днів</th><th>Запусків</th><th>Відповідей</th><th>Помилок</th><th>Статус</th><th>Дії</th></tr></thead>
-  <tbody>${deviceRows || '<tr><td colspan="9" class="muted">Поки порожньо</td></tr>'}</tbody>
+  <tbody>${deviceRows || '<tr data-empty="1"><td colspan="9" class="muted">Поки порожньо</td></tr>'}</tbody>
   </table></div>
   <div class="muted" style="margin-top:8px">Забанені установки бачать екран із причиною при наступній перевірці доступу. Кнопка «Забанити» відкриває коротку форму з причиною; «Ліміт» задає денну норму відповідей (0 — без ліміту).</div>
 
@@ -1250,20 +1326,31 @@ function quickUnban(id) { postAction({ action: 'unban', installId: id }); }
 function applyFilter() {
   var q = (document.getElementById('devSearch').value || '').trim().toLowerCase();
   var f = document.getElementById('devFilter').value;
-  var shown = 0;
+  var shown = 0, realTotal = 0, internalTotal = 0;
   var rows = document.querySelectorAll('#devTable tbody tr');
   rows.forEach(function (r) {
+    if (r.getAttribute('data-empty') === '1') { r.style.display = 'none'; return; }
+    var isInt = r.getAttribute('data-internal') === '1';
+    if (isInt) internalTotal++; else realTotal++;
     var okQ = !q || (r.getAttribute('data-search') || '').includes(q);
-    var okF = f === 'all'
-      || (f === 'active' && r.getAttribute('data-status') === 'active')
+    var okF;
+    if (f === 'internal') okF = isInt;
+    else if (f === 'real') okF = !isInt;
+    else okF = !isInt && (
+      (f === 'active' && r.getAttribute('data-status') === 'active')
       || (f === 'banned' && r.getAttribute('data-status') === 'banned')
       || (f === 'limited' && r.getAttribute('data-status') === 'limited')
-      || (f === 'noanswers' && r.getAttribute('data-answers') === '0');
+      || (f === 'noanswers' && r.getAttribute('data-answers') === '0'));
     var show = okQ && okF;
     r.style.display = show ? '' : 'none';
     if (show) shown++;
   });
-  document.getElementById('devCount').textContent = 'Показано ' + shown + ' з ' + rows.length;
+  var denom = f === 'internal' ? internalTotal : realTotal;
+  document.getElementById('devCount').textContent = 'Показано ' + shown + ' з ' + denom;
+  var note = document.getElementById('internalNote');
+  if (note) note.textContent = internalTotal
+    ? 'Службових пристроїв: ' + internalTotal + ' · не враховуються в статистиці'
+    : '';
 }
 document.getElementById('devSearch').addEventListener('input', applyFilter);
 document.getElementById('devFilter').addEventListener('change', applyFilter);
@@ -1311,8 +1398,12 @@ function openDevice(short, mode) {
   document.getElementById('mTitle').textContent = deviceName || 'Пристрій';
   document.getElementById('mSub').textContent = short + ' · ' + (country || '—') + ' · ' + platform + ' ' + (android || '—') + ' · Solver v' + (ver || '—');
   var acc = ACCESS_MAP[fullId] || null;
+  var isInternal = d ? !!d.internal : !!u.internal;
   var statusHtml = '';
   var actions = '';
+  if (isInternal) {
+    statusHtml += '<div class="note" style="background:rgba(147,197,253,.08);border-color:rgba(147,197,253,.3);color:#BFDBFE;margin:8px 0">Службовий пристрій (власник або емулятор). Він не входить у статистику: встановлення, активність, Android/iOS, відповіді та експорт.</div>';
+  }
   if (acc && acc.banned) {
     statusHtml = '<div class="note" style="margin:10px 0">Забанено' + (acc.reason ? ': ' + esc(acc.reason) : '') + '</div>';
     actions = '<button class="btn" onclick="quickUnban(currentFullId)">Зняти бан</button>'
@@ -1454,12 +1545,16 @@ export default {
         completion_tokens: num(data.completionTokens),
         options_count: num(data.optionsCount)
       };
+      const migrateFrom = str(body.migrateFrom || body.migrate_from, 80);
+      if (migrateFrom.length >= 6 && migrateFrom !== installId) {
+        await migrateInstallId(env, migrateFrom, installId);
+      }
       try {
         await insertEvent(env, entry);
       } catch (e) {
         return json({ error: 'storage unavailable' }, 503);
       }
-      if (event === 'install') {
+      if (event === 'install' && !isInternalDevice(entry.manufacturer, entry.model)) {
         await sendTelegram(env,
           'Новая установка Solver\ninstall: ' + installId.slice(0, 6) + '\n' +
           [entry.manufacturer, entry.model].filter(Boolean).join(' ') +

@@ -23,8 +23,8 @@ import java.util.concurrent.TimeUnit
  * every event for the dashboard. The backend is used only when STATS_URL is
  * set at build time (.env); otherwise events are silently skipped and
  * Telegram alerts keep working as before.
- * Payload: random install id (no personal data), device model, Android
- * version, app version, counters, mode/duration for answers.
+ * Payload: stable hashed install id (no raw identifiers), device model,
+ * Android version, app version, counters, mode/duration for answers.
  */
 object Telemetry {
 
@@ -43,6 +43,7 @@ object Telemetry {
         val base = BuildConfig.STATS_URL.trim().trimEnd('/')
         if (base.isBlank()) return
         try {
+            val legacyInstallId = SettingsStore.pendingLegacyInstallId
             val payload = JSONObject()
                 .put("installId", SettingsStore.installId)
                 .put("event", event)
@@ -54,6 +55,7 @@ object Telemetry {
                         .put("appVersion", BuildConfig.VERSION_NAME)
                 )
                 .put("data", data ?: JSONObject())
+            if (legacyInstallId.isNotBlank()) payload.put("migrateFrom", legacyInstallId)
             val builder = Request.Builder()
                 .url(base + "/event")
                 .post(payload.toString().toRequestBody(jsonMedia))
@@ -62,7 +64,11 @@ object Telemetry {
             http.newCall(builder.build()).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {}
                 override fun onResponse(call: Call, response: Response) {
+                    val ok = response.isSuccessful
                     response.close()
+                    if (ok && legacyInstallId.isNotBlank()) {
+                        SettingsStore.clearLegacyInstallId(legacyInstallId)
+                    }
                 }
             })
         } catch (_: Exception) {
