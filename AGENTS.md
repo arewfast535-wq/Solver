@@ -56,7 +56,7 @@ node --check userscript/solver-ios.user.js
 
 - `.env` in the repo root is local-only and gitignored. Never commit it, print its values, or copy real keys into tracked files, logs, or public artifacts.
 - `app/build.gradle.kts` reads `.env` at Gradle configuration time and injects values into `BuildConfig` (`SEARCH_KEY_FROM_BUILD`, `TG_BOT_TOKEN`, `TG_CHAT_ID`, `OPENROUTER_API_KEY`, `VAAYA_API_KEY`, `PACKET_API_KEY`, `KADO_API_KEYS`, `STATS_URL`, `STATS_TOKEN`, `UPDATE_URL`, `UPDATE_APK_URL`, `TG_CHANNEL_URL`). Add new variables to both `app/build.gradle.kts` and `.env.example`.
-- **Important:** `public` does not strip secrets. `env` values are applied to every build type. The code comment says public/release builds for other people should be made **without** `.env` values (users enter their own keys in the app), so make sure personal keys are not baked into any APK you hand out or publish.
+- **Important:** `env` values are applied to every build type, including `public`. The keys in `.env` are dedicated **public** provider keys (created with large limits) that are intentionally bundled into the `public` APK so users get answers out of the box — the app has no key-entry screen, so a public build without them cannot answer. Keep only those public keys in `.env`; never the owner's personal primary keys, because anything inside a published APK can be extracted.
 - `public` build type inherits `release`, uses the debug signing config for sideloading, and sets `BuildConfig.VIDEO_SECTION = false`. That flag hides the filming/video UI and disables the scripted answers in `PresetAnswers.filming8`. `release` has `isMinifyEnabled = false`.
 - Worker secrets live in Cloudflare, not in the repo:
   - `worker/worker.js`: `SOLVER_TOKEN`, `OPENROUTER_API_KEY`, `KADO_KEYS` / `KADO_API_KEY`, `PACKET_API_KEY`, `VAAYA_API_KEY`, `EXA_API_KEY`; optional D1 binding `DB`.
@@ -105,4 +105,5 @@ The model must never create, edit, publish, or schedule any update notice text o
 - When touching user-facing flows, keep text in Ukrainian and use existing terminology (`Перевір себе`, `Поверх вікон`, etc.).
 - Release/update texts: strictly follow the approval rule above — never set or publish update notices without the user's explicit approval of the exact text.
 - Terminology for user-facing text and replies: refer to the floating overlay control simply as "кнопка" (the button); do not use diminutive or cutesy names for it.
-- Public release APK asset must be named `Solver.apk`; do not publish personal builds containing private `.env` keys.
+- **Test user-facing changes on the build users will receive.** Use the `public` variant (`.\gradlew.bat assemblePublic`, install `app\build\outputs\apk\public\app-public.apk`) rather than the owner's debug/personal build. The owner's phone carries settings, keys and history that a regular user never has, and `public` hides the filming/video section, so a change that works on the debug build can still be broken for users.
+- Public release APK asset must be named `Solver.apk`; publish only the `public` build, never the owner's personal/debug APK.
