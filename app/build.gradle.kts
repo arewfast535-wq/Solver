@@ -67,10 +67,21 @@ android {
 
     buildTypes {
         // Public download build: no filming section / scripted presets,
-        // signed with the debug key so it installs by sideloading.
+        // signed with the debug key so existing installs can update in place.
+        // R8 + resource shrinking remove dead filming code/presets and make the
+        // APK look like a normal optimized release build, which reduces
+        // heuristic antivirus false positives. Keep resource names/shrinking
+        // tested on an emulator after changing these flags.
         create("public") {
             initWith(getByName("release"))
             signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             buildConfigField("boolean", "VIDEO_SECTION", "false")
         }
         release {
