@@ -21,7 +21,7 @@
   - iOS прод E2E `solver-ios.arewfast535.workers.dev/solve`: single-choice (index 0, `Нечуй-Левицький`), multi-select `[0,2]`, typed `80`, `/event` 200.
   - `node --check` для `stats-worker/worker.js`, `worker/worker.js`, `userscript/solver-ios.user.js` — OK.
   - `.\gradlew.bat assembleDebug assemblePublic` — `BUILD SUCCESSFUL`; перевірка APK (розпаковані dex): жодного старого чи нового ключа провайдера немає; є `/api/llm`, `/api/search`, `STATS_URL`, `STATS_TOKEN`.
-- **Не зроблено:** реліз на GitHub (v1.3.2 APK + release notes) і `git push` (щоб оновився iOS userscript 0.5.1) — очікують команду власника; `Solver.apk` у корені ще стара версія 1.3.0, треба перекласти `app/build/outputs/apk/public/app-public.apk` після фінальної збірки 1.3.2.
+- **Реліз (2026-12-16, за командою власника):** GitHub release `v1.3.2` («Solver 1.3.2») з assets `Solver.apk` (7962910 байт, sha256 `ca49a18c4fc1a478…`, збігається з `assemblePublic`), `git push origin main` → `23d06e8`, raw-userscript оновився до `0.5.1`; `Solver.apk` у корені замінено на public-збірку 1.3.2. Пост у Telegram-канал підготовлено текстом у відповіді (бот `solver_stats_bot` не адмін каналу, автоматично не публікував).
 
 ## iOS userscript 0.5.0 — «рідке скло», автоприховування і читабельний Ghost Mode (2026-12-15)
 
