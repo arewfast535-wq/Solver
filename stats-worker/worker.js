@@ -1005,6 +1005,75 @@ function nextQuotaResetMs(provider) {
   return nextUtcMidnightMs();
 }
 
+// Models (especially Gemini writing LaTeX like \cdot, \frac, \left) sometimes
+// put a single backslash into a JSON string, which makes JSON.parse reject an
+// otherwise correct answer. Double only invalid escapes (valid JSON escapes
+// are preserved), then parse again.
+function repairJsonEscapes(raw) {
+  const s = String(raw || '');
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (!inString) {
+      out += c;
+      if (c === '"') inString = true;
+      continue;
+    }
+    if (c === '"') { out += c; inString = false; continue; }
+    if (c === '\\') {
+      const next = s[i + 1];
+      if (next === undefined) { out += '\\\\'; continue; }
+      if (next === '"' || next === '\\' || next === '/' || next === 'b' || next === 'f' || next === 'n' || next === 'r' || next === 't') {
+        out += c + next;
+        i++;
+        continue;
+      }
+      if (next === 'u' && /^[0-9a-fA-F]{4}$/.test(s.slice(i + 2, i + 6))) {
+        out += '\\u';
+        i++;
+        continue;
+      }
+      out += '\\\\';
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+function extractJsonCandidates(raw) {
+  const cleaned = String(raw || '').replace(/```json/gi, '').replace(/```/g, '').trim();
+  const out = [];
+  let from = 0;
+  while (true) {
+    const start = cleaned.indexOf('{', from);
+    if (start < 0) break;
+    let depth = 0, inString = false, escaped = false;
+    for (let i = start; i < cleaned.length; i++) {
+      const c = cleaned[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (c === '\\') escaped = true;
+        else if (c === '"') inString = false;
+      } else if (c === '"') inString = true;
+      else if (c === '{') depth++;
+      else if (c === '}') {
+        depth--;
+        if (depth === 0) {
+          const candidate = cleaned.slice(start, i + 1);
+          try { out.push(JSON.parse(candidate)); } catch {
+            try { out.push(JSON.parse(repairJsonEscapes(candidate))); } catch { /* keep scanning */ }
+          }
+          break;
+        }
+      }
+    }
+    from = start + 1;
+  }
+  return out;
+}
+
 function extractFirstJsonObject(raw) {
   const cleaned = String(raw || '').replace(/```json/gi, '').replace(/```/g, '').trim();
   let from = 0;
@@ -1024,7 +1093,10 @@ function extractFirstJsonObject(raw) {
         depth--;
         if (depth === 0) {
           const candidate = cleaned.slice(start, i + 1);
-          try { JSON.parse(candidate); return candidate; } catch { /* keep scanning */ }
+          try { JSON.parse(candidate); return candidate; } catch {
+            const repaired = repairJsonEscapes(candidate);
+            try { JSON.parse(repaired); return repaired; } catch { /* keep scanning */ }
+          }
           break;
         }
       }
@@ -2952,21 +3024,7 @@ export default {
           'X-Solver-Provider': 'none', 'X-Solver-Provider-Code': '-1'
         });
       }
-      const cands = [];
-      const cleaned = String(routed.content).replace(/```json/gi, '').replace(/```/g, '').trim();
-      let from = 0;
-      while (true) {
-        const start = cleaned.indexOf('{', from);
-        if (start < 0) break;
-        let depth = 0, inStr = false, esc = false, end = -1;
-        for (let i = start; i < cleaned.length; i++) {
-          const c = cleaned[i];
-          if (inStr) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false; }
-          else if (c === '"') inStr = true; else if (c === '{') depth++; else if (c === '}') { depth--; if (depth === 0) { end = i; break; } }
-        }
-        if (end > 0) { try { cands.push(JSON.parse(cleaned.slice(start, end + 1))); } catch { /* keep scanning */ } }
-        from = start + 1;
-      }
+      const cands = extractJsonCandidates(routed.content);
       const answer = cands.find(o => o && (o.indexes !== undefined || o.index !== undefined || o.text || o.letter)) || cands[0];
       if (!answer) return json({ error: 'Не вдалося розібрати відповідь. Спробуйте ще раз.' }, 502);
       const letterList = 'ABCDEFGH';

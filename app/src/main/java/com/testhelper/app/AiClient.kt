@@ -747,6 +747,63 @@ object AiClient {
     }
 
     /**
+     * Repair invalid JSON string escapes (e.g. LaTeX \cdot, \left, \frac from
+     * a model that forgot to double the backslash). Valid JSON escapes are
+     * left untouched so newlines/quotes keep working.
+     */
+    private fun repairJsonEscapes(raw: String): String {
+        val s = raw
+        val out = StringBuilder(s.length + 16)
+        var inString = false
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (!inString) {
+                out.append(c)
+                if (c == '"') inString = true
+                i++
+                continue
+            }
+            if (c == '"') {
+                out.append(c)
+                inString = false
+                i++
+                continue
+            }
+            if (c == '\\') {
+                if (i + 1 >= s.length) {
+                    out.append("\\\\")
+                    i++
+                    continue
+                }
+                val next = s[i + 1]
+                if (next == '"' || next == '\\' || next == '/' || next == 'b' || next == 'f' ||
+                    next == 'n' || next == 'r' || next == 't'
+                ) {
+                    out.append('\\').append(next)
+                    i += 2
+                    continue
+                }
+                if (next == 'u' && i + 5 < s.length && (2..5).all { k ->
+                        val h = s[i + k]
+                        h in '0'..'9' || h in 'a'..'f' || h in 'A'..'F'
+                    }
+                ) {
+                    out.append("\\u")
+                    i += 2
+                    continue
+                }
+                out.append("\\\\")
+                i++
+                continue
+            }
+            out.append(c)
+            i++
+        }
+        return out.toString()
+    }
+
+    /**
      * All parseable JSON objects in [raw], in order of appearance. Providers
      * occasionally wrap the answer in extra text (or promotional lines), so
      * taking the span from the first '{' to the last '}' is not reliable.
@@ -766,6 +823,10 @@ object AiClient {
                 try {
                     out.add(JSONObject(candidate))
                 } catch (_: Exception) {
+                    try {
+                        out.add(JSONObject(repairJsonEscapes(candidate)))
+                    } catch (_: Exception) {
+                    }
                 }
             }
             from = start + 1
@@ -788,6 +849,12 @@ object AiClient {
                     JSONObject(candidate)
                     return candidate
                 } catch (_: Exception) {
+                    try {
+                        val repaired = repairJsonEscapes(candidate)
+                        JSONObject(repaired)
+                        return repaired
+                    } catch (_: Exception) {
+                    }
                 }
             }
             from = start + 1
