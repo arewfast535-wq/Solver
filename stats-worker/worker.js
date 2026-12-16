@@ -54,35 +54,138 @@ function parseOptions(e) {
 const EVENT_COLUMNS = 'install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,key_index,question,answer_text,tokens,prompt_tokens,completion_tokens,options_count,options_json,answer_letter,explanation,setting_key,setting_value';
 const EVENT_LEGACY_COLUMNS = 'install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,key_index,question,answer_text,tokens,prompt_tokens,completion_tokens,options_count';
 
+// Events are buffered per isolate and written to D1 in batches. A single
+// /event request therefore never waits for D1, and a burst of answers becomes
+// one batch transaction instead of hundreds of individual round-trips.
+const eventQueue = [];
+const eventFlushState = { inFlight: null, timer: null, lastAt: 0, dirty: false };
+const EVENT_FLUSH_DELAY_MS = 600;
+const EVENT_FLUSH_THRESHOLD = 40;
+const EVENT_QUEUE_MAX = 4000;
+const EVENT_BATCH_MAX = 80;
+
+function eventBaseBinds(e) {
+  return [
+    e.install_id, e.event, e.ts, e.country || '', e.manufacturer || '', e.model || '', e.android || '',
+    e.app_version || '', e.mode || '', e.duration_ms || 0,
+    (typeof e.confidence === 'number' ? e.confidence : null),
+    e.search_used ? 1 : 0, e.error || '', (typeof e.key_index === 'number' ? e.key_index : -1),
+    e.question || '', e.answer_text || '', e.tokens || 0, e.prompt_tokens || 0,
+    e.completion_tokens || 0, e.options_count || 0
+  ];
+}
+
+function eventStatements(env, items, legacy) {
+  const marks = legacy ? '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)' : '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)';
+  const colList = legacy ? EVENT_LEGACY_COLUMNS : EVENT_COLUMNS;
+  return items.map(e => {
+    const base = eventBaseBinds(e);
+    const binds = legacy ? base : base.concat([
+      e.options_json || '', e.answer_letter || '', e.explanation || '',
+      e.setting_key || '', e.setting_value || ''
+    ]);
+    return env.DB.prepare('INSERT INTO events (' + colList + ') VALUES ' + marks).bind(...binds);
+  });
+}
+
 async function insertEvent(env, e) {
-  if (env.DB) {
-    const baseBinds = [
-      e.install_id, e.event, e.ts, e.country || '', e.manufacturer || '', e.model || '', e.android || '',
-      e.app_version || '', e.mode || '', e.duration_ms || 0,
-      (typeof e.confidence === 'number' ? e.confidence : null),
-      e.search_used ? 1 : 0, e.error || '', (typeof e.key_index === 'number' ? e.key_index : -1),
-      e.question || '', e.answer_text || '', e.tokens || 0, e.prompt_tokens || 0,
-      e.completion_tokens || 0, e.options_count || 0
-    ];
-    try {
-      await env.DB.prepare(
-        'INSERT INTO events (' + EVENT_COLUMNS + ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
-      ).bind(...baseBinds,
-        e.options_json || '', e.answer_letter || '', e.explanation || '',
-        e.setting_key || '', e.setting_value || '').run();
-    } catch (_) {
-      // DB not migrated yet (migration2.sql): fall back to legacy columns.
-      await env.DB.prepare(
-        'INSERT INTO events (' + EVENT_LEGACY_COLUMNS + ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
-      ).bind(...baseBinds).run();
-    }
-  } else {
-    memoryEvents.push(e);
+  if (!env.DB) { memoryEvents.push(e); return; }
+  try {
+    await env.DB.prepare(
+      'INSERT INTO events (' + EVENT_COLUMNS + ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+    ).bind(...eventBaseBinds(e),
+      e.options_json || '', e.answer_letter || '', e.explanation || '',
+      e.setting_key || '', e.setting_value || '').run();
+  } catch (_) {
+    // DB not migrated yet (migration2.sql): fall back to legacy columns.
+    await env.DB.prepare(
+      'INSERT INTO events (' + EVENT_LEGACY_COLUMNS + ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+    ).bind(...eventBaseBinds(e)).run();
   }
+}
+
+function scheduleEventFlush(env, ctx) {
+  if (!env.DB || !eventQueue.length) return;
+  if (eventFlushState.inFlight) {
+    eventFlushState.dirty = true;
+    return;
+  }
+  const now = Date.now();
+  if (eventQueue.length >= EVENT_FLUSH_THRESHOLD || now - eventFlushState.lastAt >= EVENT_FLUSH_DELAY_MS) {
+    const p = flushEventQueue(env);
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p.catch(() => {}));
+    else p.catch(() => {});
+    return;
+  }
+  if (eventFlushState.timer) return;
+  const delay = Math.max(40, EVENT_FLUSH_DELAY_MS - (now - eventFlushState.lastAt));
+  const wait = new Promise(resolve => {
+    eventFlushState.timer = setTimeout(() => {
+      eventFlushState.timer = null;
+      flushEventQueue(env).catch(() => {}).finally(resolve);
+    }, delay);
+  });
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(wait);
+  else wait.catch(() => {});
+}
+
+function flushEventQueue(env) {
+  if (eventFlushState.inFlight) return eventFlushState.inFlight;
+  const task = (async () => {
+    if (!env.DB) { eventQueue.length = 0; return; }
+    while (eventQueue.length || eventFlushState.dirty) {
+      eventFlushState.dirty = false;
+      if (!eventQueue.length) break;
+      const items = eventQueue.splice(0, Math.min(eventQueue.length, EVENT_BATCH_MAX));
+      let ok = false;
+      try {
+        const stmts = eventStatements(env, items, false);
+        if (typeof env.DB.batch === 'function') await env.DB.batch(stmts);
+        else for (const st of stmts) await st.run();
+        ok = true;
+      } catch (_) {
+        try {
+          const legacy = eventStatements(env, items, true);
+          if (typeof env.DB.batch === 'function') await env.DB.batch(legacy);
+          else for (const st of legacy) await st.run();
+          ok = true;
+        } catch (_) {
+          ok = false;
+        }
+      }
+      if (!ok) {
+        // Put events back (bounded) so a transient D1 hiccup does not lose
+        // telemetry; keep the queue from growing without limit.
+        const requeue = items.concat(eventQueue);
+        eventQueue.length = 0;
+        for (const e of requeue.slice(-EVENT_QUEUE_MAX)) eventQueue.push(e);
+        break;
+      }
+      if (eventQueue.length > EVENT_QUEUE_MAX) {
+        eventQueue.splice(0, eventQueue.length - EVENT_QUEUE_MAX);
+      }
+    }
+    eventFlushState.lastAt = Date.now();
+  })().finally(() => {
+    if (eventFlushState.inFlight === task) eventFlushState.inFlight = null;
+  });
+  eventFlushState.inFlight = task;
+  return task;
+}
+
+function queueEvent(env, e, ctx) {
+  if (!env.DB) { memoryEvents.push(e); return; }
+  eventQueue.push(e);
+  if (eventQueue.length > EVENT_QUEUE_MAX) eventQueue.splice(0, eventQueue.length - EVENT_QUEUE_MAX);
+  scheduleEventFlush(env, ctx);
 }
 
 async function loadEvents(env) {
   if (env.DB) {
+    for (let i = 0; i < 3 && (eventQueue.length || eventFlushState.inFlight); i++) {
+      if (eventFlushState.inFlight) await eventFlushState.inFlight.catch(() => {});
+      if (eventQueue.length) await flushEventQueue(env).catch(() => {});
+    }
     const { results } = await env.DB.prepare(
       'SELECT * FROM events ORDER BY ts DESC LIMIT 200000'
     ).all();
@@ -111,31 +214,45 @@ function controlFromRows(rows) {
   return ctl;
 }
 
-async function loadAccessControl(env) {
+let accessCache = { at: 0, value: null };
+
+function invalidateAccessCache() {
+  accessCache = { at: 0, value: null };
+}
+
+async function loadAccessControl(env, force) {
+  if (!force && accessCache.value && Date.now() - accessCache.at < 5000) {
+    return accessCache.value;
+  }
   if (env.DB) {
     try {
       const ctlRows = await env.DB.prepare('SELECT key, value FROM control').all();
       const bans = await env.DB.prepare(
         'SELECT install_id, banned, reason, daily_limit, updated_at FROM user_access ORDER BY updated_at DESC LIMIT 500'
       ).all();
-      return {
+      const value = {
         control: controlFromRows(ctlRows.results || []),
         bans: (bans.results || []).map(r => ({
           installId: r.install_id, banned: !!r.banned, reason: r.reason || '',
           dailyLimit: r.daily_limit || 0, updatedAt: r.updated_at || 0
         }))
       };
+      accessCache = { at: Date.now(), value };
+      return value;
     } catch { /* tables may not exist yet (migration3 not run) */ }
   }
   const ctl = { ...memoryAccess.control };
   delete ctl.sitePassword;
-  return {
+  const value = {
     control: ctl,
     bans: Array.from(memoryAccess.bans.values()).sort((a, b) => b.updatedAt - a.updatedAt)
   };
+  accessCache = { at: Date.now(), value };
+  return value;
 }
 
 async function setControlValue(env, key, value) {
+  invalidateAccessCache();
   if (env.DB) {
     try {
       await env.DB.prepare(
@@ -167,6 +284,7 @@ async function getSitePassword(env) {
 }
 
 async function upsertUserAccess(env, installId, patch) {
+  invalidateAccessCache();
   const now = Date.now();
   if (env.DB) {
     try {
@@ -198,6 +316,7 @@ async function upsertUserAccess(env, installId, patch) {
 }
 
 async function deleteUserAccess(env, installId) {
+  invalidateAccessCache();
   memoryAccess.bans.delete(installId);
   if (env.DB) {
     try {
@@ -301,6 +420,15 @@ async function loadProviderLimits(env) {
 // apps never bundle provider keys. Requests rotate across keys transparently:
 // a key that is disabled, cooling down (quota/auth), or over its daily limit
 // is skipped and the next key/provider answers without surfacing an error.
+//
+// High-load design:
+// - the key list is cached in the isolate for a few seconds (single-flight),
+//   so a burst of requests does not run SELECT * FROM llm_keys every time;
+// - daily usage, cooldowns, RPM windows and in-flight reservations are kept in
+//   memory and updated immediately, so parallel requests spread over keys and
+//   never hammer a key that is already known to be exhausted;
+// - usage/stat counters are flushed to D1 in small batches with atomic
+//   increments instead of one UPDATE per model call.
 
 const memoryKeys = [];
 let memoryKeyNextId = 1;
@@ -309,48 +437,84 @@ const KEY_PROVIDERS = {
   gemini: {
     label: 'Google Gemini', code: 96, hint: 'AQ....',
     endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
-    dailyLimits: { 'gemini-3.1-flash-lite': 500, 'gemini-3-flash-preview': 20 }
+    dailyLimits: {
+      'gemini-3.5-flash-lite': 500,
+      'gemini-3.1-flash-lite': 500,
+      'gemini-3-flash-preview': 20
+    },
+    rpmByModel: {
+      'gemini-3.5-flash-lite': 14,
+      'gemini-3.1-flash-lite': 14,
+      'gemini-3-flash-preview': 5
+    },
+    quotaTz: 'America/Los_Angeles'
   },
   groq: {
     label: 'Groq', code: 97, hint: 'gsk_...',
     endpoint: 'https://api.groq.com/openai/v1/chat/completions',
-    dailyLimits: { 'qwen/qwen3.8-27b': 100, 'openai/gpt-oss-120b': 100, 'openai/gpt-oss-20b': 100 }
+    dailyLimits: { 'qwen/qwen3.8-27b': 80, 'openai/gpt-oss-120b': 100, 'openai/gpt-oss-20b': 100 },
+    rpmByModel: { 'qwen/qwen3.8-27b': 25, 'openai/gpt-oss-120b': 25, 'openai/gpt-oss-20b': 25 }
   },
   dlnew: {
     label: 'DL.new', code: 95, hint: 'dl.new key',
     endpoint: 'https://api.dl.new/v1/chat/completions',
-    dailyLimits: {}
+    dailyLimits: {},
+    rpmByModel: { 'deepseek/deepseek-v4.1-flash-1017': 30 }
   },
   vaaya: {
     label: 'Vaaya', code: 91, hint: 'vaaya key',
     endpoint: 'https://vaaya.ai/api/llm/v1/chat/completions',
-    dailyLimits: {}
+    dailyLimits: {},
+    rpmByModel: {
+      'google/gemma-4-26b-a4b-it:free': 15,
+      'deepseek/deepseek-v4-flash:free': 15,
+      'openai/gpt-oss-120b:free': 15
+    }
   },
   exa: { label: 'Exa (веб-пошук)', code: 0, searchOnly: true, hint: 'exa key' }
 };
 
-// Order tried for a request. Every provider/model passes through all its keys
+// Order tried for a request. Every provider/model passes through its keys
 // before the chain moves to the next entry.
 const VISION_CHAIN = [
-  ['groq', 'qwen/qwen3.8-27b'],
   ['gemini', 'gemini-3.1-flash-lite'],
+  ['gemini', 'gemini-3.5-flash-lite'],
+  ['groq', 'qwen/qwen3.8-27b'],
   ['gemini', 'gemini-3-flash-preview'],
   ['dlnew', 'deepseek/deepseek-v4.1-flash-1017'],
   ['vaaya', 'google/gemma-4-26b-a4b-it:free']
 ];
 const TEXT_CHAIN = [
-  ['groq', 'openai/gpt-oss-120b'],
   ['gemini', 'gemini-3.1-flash-lite'],
+  ['gemini', 'gemini-3.5-flash-lite'],
+  ['groq', 'openai/gpt-oss-120b'],
   ['groq', 'qwen/qwen3.8-27b'],
   ['groq', 'openai/gpt-oss-20b'],
   ['dlnew', 'deepseek/deepseek-v4.1-flash-1017'],
   ['vaaya', 'deepseek/deepseek-v4-flash:free'],
   ['gemini', 'gemini-3-flash-preview']
 ];
-const MAX_GATEWAY_ATTEMPTS = 12;
-const GATEWAY_DEADLINE_MS = 28000;
+const MAX_GATEWAY_ATTEMPTS = 40;
+const MAX_MODEL_ATTEMPTS = 4;
+const GATEWAY_DEADLINE_MS = 32000;
+
+const POOL_CACHE_TTL_MS = 6000;
+const POOL_FLUSH_DELAY_MS = 700;
 
 function todayUtcKey() { return new Date().toISOString().slice(0, 10); }
+
+function quotaDayKey(provider) {
+  const cfg = provider && KEY_PROVIDERS[provider];
+  const tz = cfg && cfg.quotaTz;
+  if (!tz) return todayUtcKey();
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit'
+    }).formatToParts(new Date());
+    const val = t => (parts.find(p => p.type === t) || {}).value || '';
+    return val('year') + '-' + val('month') + '-' + val('day');
+  } catch { return todayUtcKey(); }
+}
 
 function maskKey(k) {
   const s = String(k || '');
@@ -358,26 +522,159 @@ function maskKey(k) {
   return s.slice(0, 7) + '…' + s.slice(-4);
 }
 
-function parseModelUsage(json) {
+function parseModelUsage(json, provider) {
   try {
     const o = JSON.parse(json || '{}');
-    if (o && o.date === todayUtcKey() && o.models && typeof o.models === 'object') return o.models;
+    const day = quotaDayKey(provider || '');
+    if (o && o.date === day && o.models && typeof o.models === 'object') return o.models;
   } catch { /* ignore */ }
   return {};
 }
 
-function modelUsageJson(entry, models) {
-  return JSON.stringify({ date: todayUtcKey(), models: models || {} });
+function modelUsageJson(entry, models, provider) {
+  return JSON.stringify({ date: quotaDayKey(provider || (entry && entry.provider) || ''), models: models || {} });
+}
+
+// In-memory runtime state per key id. It survives cache refreshes and holds
+// counters not yet written to D1 plus reservations/RPM windows.
+const keyRuntime = new Map();
+const poolCache = { rows: [], loadedAt: 0, loading: null };
+const poolFlushState = { inFlight: null, timer: null, lastAt: 0, dirty: false };
+
+function newPending(provider) {
+  return {
+    provider: provider || '',
+    ok: 0, err: 0, tokensIn: 0, tokensOut: 0,
+    lastUsedTs: 0, lastOkTs: 0, lastErrorTs: 0, lastError: '',
+    cooldownUntil: 0, cooldownReason: '',
+    day: '', usage: 0, models: {}
+  };
+}
+
+function getKeyRuntime(id) {
+  let rt = keyRuntime.get(id);
+  if (!rt) {
+    rt = { pending: newPending(), inflight: 0, inflightModels: {}, windows: new Map() };
+    keyRuntime.set(id, rt);
+  }
+  return rt;
+}
+
+function hasPending(rt) {
+  const p = rt && rt.pending;
+  if (!p) return false;
+  return !!(p.ok || p.err || p.tokensIn || p.tokensOut || p.usage ||
+    Object.keys(p.models || {}).length || p.cooldownUntil || p.lastOkTs || p.lastErrorTs || p.lastUsedTs);
+}
+
+function hasAnyPoolPending() {
+  for (const rt of keyRuntime.values()) if (hasPending(rt)) return true;
+  return false;
+}
+
+function ensurePendingDay(p, provider) {
+  const day = quotaDayKey(provider);
+  if (p.day !== day) {
+    p.day = day;
+    p.usage = 0;
+    p.models = {};
+  }
+  if (!p.provider) p.provider = provider || '';
+  return day;
+}
+
+function mergeModels(base, extra) {
+  const out = Object.assign({}, base || {});
+  for (const [m, c] of Object.entries(extra || {})) {
+    if (!c) continue;
+    out[m] = (out[m] || 0) + c;
+  }
+  return out;
+}
+
+function pendingModelsForDay(rt, provider) {
+  const p = rt && rt.pending;
+  if (!p || p.day !== quotaDayKey(provider)) return {};
+  return p.models || {};
+}
+
+function rowModelCounts(row, provider) {
+  const day = quotaDayKey(provider);
+  const base = row.usage_date === day ? parseModelUsage(row.model_usage, provider) : {};
+  const rt = keyRuntime.get(row.id);
+  return mergeModels(base, pendingModelsForDay(rt, provider));
+}
+
+function rowUsageToday(row, provider) {
+  const day = quotaDayKey(provider);
+  const base = row.usage_date === day ? (row.usage_count || 0) : 0;
+  const rt = keyRuntime.get(row.id);
+  const pending = rt && rt.pending && rt.pending.day === day ? (rt.pending.usage || 0) : 0;
+  return base + pending;
+}
+
+function rowCooldown(row) {
+  let base = row.cooldown_until || 0;
+  // Old worker versions treated a bare 403 Forbidden as a 24h auth failure,
+  // which paused healthy keys for a whole day. Ignore that legacy marker;
+  // the new route code retries such keys (with a short cooldown on failure).
+  if (base > 0 && row.cooldown_reason === 'auth' &&
+      /forbidden/i.test(row.last_error || '') &&
+      !/invalid|revoked|api.?key|unauthor|permission|suspend|deactivat/i.test(row.last_error || '')) {
+    base = 0;
+  }
+  const rt = keyRuntime.get(row.id);
+  return Math.max(base, rt && rt.pending ? (rt.pending.cooldownUntil || 0) : 0);
+}
+
+function rowCooldownReason(row) {
+  const rt = keyRuntime.get(row.id);
+  if (rt && rt.pending && rt.pending.cooldownUntil >= (row.cooldown_until || 0) && rt.pending.cooldownReason) {
+    return rt.pending.cooldownReason;
+  }
+  return row.cooldown_reason || '';
+}
+
+async function loadPoolRows(env, force) {
+  const now = Date.now();
+  if (!force && poolCache.rows.length && now - poolCache.loadedAt < POOL_CACHE_TTL_MS) {
+    return poolCache.rows;
+  }
+  if (!force && poolCache.loading) return poolCache.loading;
+  const task = (async () => {
+    let rows = [];
+    if (env.DB) {
+      try {
+        const { results } = await env.DB.prepare('SELECT * FROM llm_keys ORDER BY id').all();
+        rows = results || [];
+        poolCache.rows = rows;
+        poolCache.loadedAt = Date.now();
+        return rows;
+      } catch {
+        // Keep stale rows if we have them; retry soon.
+        if (poolCache.rows.length) {
+          poolCache.loadedAt = Date.now() - POOL_CACHE_TTL_MS + 1500;
+          return poolCache.rows;
+        }
+        poolCache.loadedAt = Date.now() - POOL_CACHE_TTL_MS + 1500;
+        return [];
+      }
+    }
+    rows = memoryKeys.slice();
+    poolCache.rows = rows;
+    poolCache.loadedAt = Date.now();
+    return rows;
+  })();
+  poolCache.loading = task;
+  try { return await task; } finally { if (poolCache.loading === task) poolCache.loading = null; }
 }
 
 async function loadAllKeys(env) {
-  if (env.DB) {
-    try {
-      const { results } = await env.DB.prepare('SELECT * FROM llm_keys ORDER BY id').all();
-      return results || [];
-    } catch { return []; }
-  }
-  return memoryKeys.slice();
+  return loadPoolRows(env);
+}
+
+function invalidatePoolCache() {
+  poolCache.loadedAt = 0;
 }
 
 async function addKeyRow(env, provider, label, apiKey) {
@@ -388,25 +685,29 @@ async function addKeyRow(env, provider, label, apiKey) {
       'INSERT INTO llm_keys (provider, label, api_key, enabled, created_at) VALUES (?, ?, ?, 1, ?) ' +
       'ON CONFLICT(provider, api_key) DO UPDATE SET enabled = 1, label = excluded.label'
     ).bind(provider, cleanLabel, apiKey, now).run();
+    invalidatePoolCache();
     return;
   }
   const existing = memoryKeys.find(k => k.provider === provider && k.api_key === apiKey);
-  if (existing) { existing.enabled = 1; existing.label = cleanLabel; return; }
+  if (existing) { existing.enabled = 1; existing.label = cleanLabel; invalidatePoolCache(); return; }
   memoryKeys.push({
     id: memoryKeyNextId++, provider, label: cleanLabel, api_key: apiKey, enabled: 1, created_at: now,
     cooldown_until: 0, cooldown_reason: '', last_used_ts: 0, last_ok_ts: 0, last_error_ts: 0,
     last_error: '', success_count: 0, error_count: 0, usage_date: '', usage_count: 0,
     model_usage: '', tokens_in: 0, tokens_out: 0
   });
+  invalidatePoolCache();
 }
 
 async function deleteKeyRow(env, id) {
   if (env.DB) {
     await env.DB.prepare('DELETE FROM llm_keys WHERE id = ?').bind(id).run();
-    return;
+  } else {
+    const i = memoryKeys.findIndex(k => k.id === id);
+    if (i >= 0) memoryKeys.splice(i, 1);
   }
-  const i = memoryKeys.findIndex(k => k.id === id);
-  if (i >= 0) memoryKeys.splice(i, 1);
+  keyRuntime.delete(id);
+  invalidatePoolCache();
 }
 
 async function patchKeyRow(env, id, patch) {
@@ -415,42 +716,242 @@ async function patchKeyRow(env, id, patch) {
     if (!cols.length) return;
     const sql = 'UPDATE llm_keys SET ' + cols.map(c => c + ' = ?').join(', ') + ' WHERE id = ?';
     await env.DB.prepare(sql).bind(...cols.map(c => patch[c]), id).run();
+  } else {
+    const row = memoryKeys.find(k => k.id === id);
+    if (row) Object.assign(row, patch);
+  }
+  const cached = poolCache.rows.find(k => k.id === id);
+  if (cached) Object.assign(cached, patch);
+  invalidatePoolCache();
+}
+
+function resetKeyRuntime(id) {
+  const rt = keyRuntime.get(id);
+  if (!rt) return;
+  rt.pending.cooldownUntil = 0;
+  rt.pending.cooldownReason = '';
+  const cached = poolCache.rows.find(k => k.id === id);
+  if (cached) { cached.cooldown_until = 0; cached.cooldown_reason = ''; }
+}
+
+function recordKeySuccess(env, row, durationMs, usage, inputLen, model, ctx) {
+  const now = Date.now();
+  const rt = getKeyRuntime(row.id);
+  const p = rt.pending;
+  ensurePendingDay(p, row.provider);
+  p.ok++;
+  p.tokensIn += (usage && usage.prompt_tokens) || 0;
+  p.tokensOut += (usage && usage.completion_tokens) || 0;
+  p.lastUsedTs = Math.max(p.lastUsedTs, now);
+  p.lastOkTs = Math.max(p.lastOkTs, now);
+  p.usage++;
+  if (model) p.models[model] = (p.models[model] || 0) + 1;
+  schedulePoolFlush(env, ctx, false);
+}
+
+function recordKeyFailure(env, row, reason, cooldownMs, errorText, model, ctx) {
+  const now = Date.now();
+  const rt = getKeyRuntime(row.id);
+  const p = rt.pending;
+  ensurePendingDay(p, row.provider);
+  p.err++;
+  p.lastUsedTs = Math.max(p.lastUsedTs, now);
+  p.lastErrorTs = now;
+  p.lastError = str(errorText, 240);
+  if (cooldownMs > 0) {
+    const until = now + Math.max(0, cooldownMs);
+    if (until > p.cooldownUntil) {
+      p.cooldownUntil = until;
+      p.cooldownReason = str(reason, 40);
+    }
+  }
+  schedulePoolFlush(env, ctx, true);
+}
+
+function mergePendingInto(target, snap) {
+  target.ok += snap.ok || 0;
+  target.err += snap.err || 0;
+  target.tokensIn += snap.tokensIn || 0;
+  target.tokensOut += snap.tokensOut || 0;
+  target.lastUsedTs = Math.max(target.lastUsedTs || 0, snap.lastUsedTs || 0);
+  target.lastOkTs = Math.max(target.lastOkTs || 0, snap.lastOkTs || 0);
+  if ((snap.lastErrorTs || 0) >= (target.lastErrorTs || 0)) {
+    target.lastErrorTs = Math.max(target.lastErrorTs || 0, snap.lastErrorTs || 0);
+    if (snap.lastError) target.lastError = snap.lastError;
+  }
+  if ((snap.cooldownUntil || 0) > (target.cooldownUntil || 0)) {
+    target.cooldownUntil = snap.cooldownUntil;
+    target.cooldownReason = snap.cooldownReason || '';
+  }
+  if (snap.day) {
+    if (!target.day || target.day < snap.day) {
+      target.day = snap.day;
+      target.usage = snap.usage || 0;
+      target.models = Object.assign({}, snap.models || {});
+    } else if (target.day === snap.day) {
+      target.usage += snap.usage || 0;
+      target.models = mergeModels(target.models, snap.models || {});
+    }
+  }
+}
+
+function applySnapshotToRow(row, snap) {
+  if (!row || !snap) return;
+  row.success_count = (row.success_count || 0) + (snap.ok || 0);
+  row.error_count = (row.error_count || 0) + (snap.err || 0);
+  row.tokens_in = (row.tokens_in || 0) + (snap.tokensIn || 0);
+  row.tokens_out = (row.tokens_out || 0) + (snap.tokensOut || 0);
+  row.last_used_ts = Math.max(row.last_used_ts || 0, snap.lastUsedTs || 0);
+  row.last_ok_ts = Math.max(row.last_ok_ts || 0, snap.lastOkTs || 0);
+  const errLatest = (snap.err || 0) > 0 && (snap.lastErrorTs || 0) >= (snap.lastOkTs || 0);
+  const okLatest = (snap.ok || 0) > 0 && (snap.lastOkTs || 0) >= (snap.lastErrorTs || 0);
+  if (errLatest && (snap.lastErrorTs || 0) >= (row.last_error_ts || 0)) {
+    row.last_error_ts = Math.max(row.last_error_ts || 0, snap.lastErrorTs || 0);
+    row.last_error = snap.lastError || row.last_error || '';
+  } else if (okLatest) {
+    row.last_error = '';
+  }
+  if (snap.day) {
+    const provider = row.provider;
+    const baseModels = row.usage_date === snap.day ? parseModelUsage(row.model_usage, provider) : {};
+    const baseCount = row.usage_date === snap.day ? (row.usage_count || 0) : 0;
+    row.usage_date = snap.day;
+    row.usage_count = baseCount + (snap.usage || 0);
+    row.model_usage = JSON.stringify({ date: snap.day, models: mergeModels(baseModels, snap.models || {}) });
+  }
+  if ((snap.cooldownUntil || 0) > (row.cooldown_until || 0)) {
+    row.cooldown_until = snap.cooldownUntil;
+    row.cooldown_reason = snap.cooldownReason || row.cooldown_reason || '';
+  }
+}
+
+function buildKeyUpdateStatement(env, id, snap, baseRow) {
+  const cols = [
+    'success_count = success_count + ?',
+    'error_count = error_count + ?',
+    'tokens_in = tokens_in + ?',
+    'tokens_out = tokens_out + ?',
+    'last_used_ts = MAX(last_used_ts, ?)',
+    'last_ok_ts = MAX(last_ok_ts, ?)',
+    'last_error_ts = MAX(last_error_ts, ?)',
+    "last_error = CASE WHEN ? = 1 THEN ? WHEN ? = 1 THEN '' ELSE last_error END",
+    'cooldown_reason = CASE WHEN ? > cooldown_until THEN ? ELSE cooldown_reason END',
+    'cooldown_until = CASE WHEN ? > cooldown_until THEN ? ELSE cooldown_until END'
+  ];
+  const errLatest = (snap.err || 0) > 0 && (snap.lastErrorTs || 0) >= (snap.lastOkTs || 0);
+  const okLatest = (snap.ok || 0) > 0 && (snap.lastOkTs || 0) >= (snap.lastErrorTs || 0);
+  const binds = [
+    snap.ok || 0, snap.err || 0, snap.tokensIn || 0, snap.tokensOut || 0,
+    snap.lastUsedTs || 0, snap.lastOkTs || 0, snap.lastErrorTs || 0,
+    errLatest ? 1 : 0, snap.lastError || '', okLatest ? 1 : 0,
+    snap.cooldownUntil || 0, snap.cooldownReason || '',
+    snap.cooldownUntil || 0, snap.cooldownUntil || 0
+  ];
+  if (snap.day) {
+    const provider = baseRow ? baseRow.provider : (snap.provider || '');
+    const baseModels = baseRow && baseRow.usage_date === snap.day
+      ? parseModelUsage(baseRow.model_usage, provider) : {};
+    const modelsJson = JSON.stringify({ date: snap.day, models: mergeModels(baseModels, snap.models || {}) });
+    cols.push('usage_date = ?');
+    cols.push('usage_count = CASE WHEN usage_date = ? THEN usage_count + ? ELSE ? END');
+    cols.push('model_usage = ?');
+    binds.push(snap.day, snap.day, snap.usage || 0, snap.usage || 0, modelsJson);
+  }
+  binds.push(id);
+  return env.DB.prepare('UPDATE llm_keys SET ' + cols.join(', ') + ' WHERE id = ?').bind(...binds);
+}
+
+async function doFlushPoolStats(env) {
+  const items = [];
+  for (const [id, rt] of keyRuntime.entries()) {
+    if (!hasPending(rt)) continue;
+    const snap = rt.pending;
+    rt.pending = newPending(rt.pending.provider);
+    items.push({ id, rt, snap });
+  }
+  if (!items.length) return true;
+  if (!env.DB) {
+    for (const { id, snap } of items) {
+      const row = memoryKeys.find(k => k.id === id);
+      if (row) applySnapshotToRow(row, snap);
+    }
+    return true;
+  }
+  const cachedRows = poolCache.rows || [];
+  let ok = false;
+  try {
+    const stmts = items.map(({ id, snap }) => {
+      const baseRow = cachedRows.find(r => r.id === id) || memoryKeys.find(r => r.id === id) || null;
+      return buildKeyUpdateStatement(env, id, snap, baseRow);
+    });
+    if (typeof env.DB.batch === 'function') {
+      await env.DB.batch(stmts);
+    } else {
+      for (const st of stmts) await st.run();
+    }
+    ok = true;
+  } catch (_) {
+    ok = false;
+  }
+  if (ok) {
+    for (const { id, snap } of items) {
+      const row = poolCache.rows.find(r => r.id === id) || memoryKeys.find(r => r.id === id);
+      if (row) applySnapshotToRow(row, snap);
+    }
+  } else {
+    // Keep the deltas for the next flush; merge with anything new.
+    for (const { id, snap } of items) {
+      const rt = getKeyRuntime(id);
+      mergePendingInto(rt.pending, snap);
+    }
+  }
+  return ok;
+}
+
+function flushPoolStats(env) {
+  if (poolFlushState.inFlight) return poolFlushState.inFlight;
+  const task = (async () => {
+    try {
+      for (let i = 0; i < 4; i++) {
+        poolFlushState.dirty = false;
+        if (!hasAnyPoolPending() && !poolFlushState.dirty) break;
+        const ok = await doFlushPoolStats(env);
+        if (!ok) break;
+        if (!hasAnyPoolPending() && !poolFlushState.dirty) break;
+      }
+    } catch { /* best effort */ }
+    poolFlushState.lastAt = Date.now();
+  })().finally(() => {
+    if (poolFlushState.inFlight === task) poolFlushState.inFlight = null;
+  });
+  poolFlushState.inFlight = task;
+  return task;
+}
+
+function schedulePoolFlush(env, ctx, urgent) {
+  if (!hasAnyPoolPending()) return;
+  if (poolFlushState.inFlight) {
+    poolFlushState.dirty = true;
     return;
   }
-  const row = memoryKeys.find(k => k.id === id);
-  if (row) Object.assign(row, patch);
-}
-
-async function recordKeySuccess(env, row, durationMs, usage, inputLen) {
   const now = Date.now();
-  const today = todayUtcKey();
-  const models = parseModelUsage(row.model_usage);
-  const model = row._model || '';
-  if (model) models[model] = (models[model] || 0) + 1;
-  const usageCount = row.usage_date === today ? (row.usage_count || 0) + 1 : 1;
-  await patchKeyRow(env, row.id, {
-    last_used_ts: now, last_ok_ts: now,
-    success_count: (row.success_count || 0) + 1,
-    cooldown_until: 0, cooldown_reason: '',
-    usage_date: today, usage_count: usageCount,
-    model_usage: modelUsageJson(row, models),
-    tokens_in: (row.tokens_in || 0) + (usage.prompt_tokens || 0),
-    tokens_out: (row.tokens_out || 0) + (usage.completion_tokens || 0),
-    last_error: ''
+  const due = urgent || (now - poolFlushState.lastAt >= POOL_FLUSH_DELAY_MS);
+  if (due) {
+    const p = flushPoolStats(env);
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p.catch(() => {}));
+    else p.catch(() => {});
+    return;
+  }
+  if (poolFlushState.timer) return;
+  const delay = Math.max(50, POOL_FLUSH_DELAY_MS - (now - poolFlushState.lastAt));
+  const wait = new Promise(resolve => {
+    poolFlushState.timer = setTimeout(() => {
+      poolFlushState.timer = null;
+      flushPoolStats(env).catch(() => {}).finally(resolve);
+    }, delay);
   });
-}
-
-async function recordKeyFailure(env, row, reason, cooldownMs, errorText, disable) {
-  const now = Date.now();
-  const patch = {
-    last_used_ts: now, last_error_ts: now,
-    error_count: (row.error_count || 0) + 1,
-    last_error: str(errorText, 240),
-    cooldown_until: now + Math.max(0, cooldownMs || 0),
-    cooldown_reason: str(reason, 40)
-  };
-  if (disable) patch.enabled = 0;
-  await patchKeyRow(env, row.id, patch);
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(wait);
+  else wait.catch(() => {});
 }
 
 function parseRetryDelayMs(text, headers) {
@@ -460,6 +961,11 @@ function parseRetryDelayMs(text, headers) {
       if (ra) {
         const n = parseFloat(ra);
         if (isFinite(n)) return n * 1000;
+        const m = String(ra).match(/^[A-Za-z]{3}, (\d{2}) ([A-Za-z]{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/);
+        if (m) {
+          const t = Date.parse(ra);
+          if (isFinite(t)) return Math.max(0, t - Date.now());
+        }
       }
     }
   } catch { /* ignore */ }
@@ -485,6 +991,18 @@ function parseRetryDelayMs(text, headers) {
 function nextUtcMidnightMs() {
   const d = new Date();
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+}
+
+function nextQuotaResetMs(provider) {
+  const cfg = provider && KEY_PROVIDERS[provider];
+  if (cfg && cfg.quotaTz === 'America/Los_Angeles') {
+    // Midnight Pacific is 08:00 UTC (PST) / 07:00 UTC (PDT); use 08:00 UTC
+    // conservatively so we never wake up before the reset.
+    const d = new Date();
+    const today8 = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 8, 0, 0);
+    return Date.now() < today8 ? today8 : today8 + 24 * 3600 * 1000;
+  }
+  return nextUtcMidnightMs();
 }
 
 function extractFirstJsonObject(raw) {
@@ -520,144 +1038,293 @@ function upstreamBody(provider, model, incoming, hasImage) {
     model,
     messages: incoming.messages,
     stream: false,
-    temperature: typeof incoming.temperature === 'number' ? incoming.temperature : 0.2
+    temperature: typeof incoming.temperature === 'number' ? incoming.temperature : 0.1
   };
   let maxTokens = parseInt(incoming.max_tokens, 10) || 0;
   body.thinking = { type: 'disabled' };
   if (provider === 'dlnew') {
+    // DL.new ignores thinking:{type:'disabled'} for some prompts and burns
+    // thousands of reasoning tokens; reasoning_effort:'none' actually turns
+    // it off (2–6 s and JSON content instead of truncation).
+    delete body.thinking;
+    body.reasoning_effort = 'none';
+    body.response_format = { type: 'json_object' };
     maxTokens = Math.max(maxTokens, 1600);
   } else if (provider === 'gemini') {
     delete body.thinking;
     body.response_format = { type: 'json_object' };
-    body.reasoning_effort = 'none';
-    maxTokens = Math.max(maxTokens, 1400);
+    // Gemini 3.5 Flash-Lite rejects the legacy reasoning_effort='none'
+    // argument (400 INVALID_ARGUMENT); the solution-first prompt already
+    // makes it reason in the visible JSON, so only older models need it.
+    if (model !== 'gemini-3.5-flash-lite') body.reasoning_effort = 'none';
+    maxTokens = Math.max(maxTokens, hasImage ? 2000 : 1400);
   } else if (provider === 'groq') {
     delete body.thinking;
     body.response_format = { type: 'json_object' };
     if (model.startsWith('openai/gpt-oss')) body.reasoning_effort = 'low';
-    maxTokens = Math.max(maxTokens, hasImage ? 1400 : 700);
+    maxTokens = Math.max(maxTokens, hasImage ? 2000 : 1300);
   } else if (provider === 'vaaya') {
-    maxTokens = Math.max(maxTokens, hasImage ? 900 : 500);
+    maxTokens = Math.max(maxTokens, hasImage ? 1500 : 1000);
   }
   body.max_tokens = maxTokens;
   return body;
 }
 
 function attemptTimeoutMs(provider, model) {
-  if (provider === 'gemini' && model === 'gemini-3-flash-preview') return 12000;
-  if (provider === 'dlnew') return 15000;
-  return 9000;
+  if (provider === 'gemini') return 15000;
+  if (provider === 'dlnew') return 20000;
+  if (provider === 'groq' && model === 'qwen/qwen3.8-27b') return 12000;
+  return 10000;
+}
+
+function hasImageInMessages(messages) {
+  if (!Array.isArray(messages)) return false;
+  for (const m of messages) {
+    const content = m && m.content;
+    if (Array.isArray(content)) {
+      for (const part of content) {
+        if (part && (part.type === 'image_url' || part.type === 'image')) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function pruneWindows(rt, now) {
+  if (!rt.windows || !rt.windows.size) return;
+  for (const [model, arr] of rt.windows.entries()) {
+    const fresh = (arr || []).filter(t => now - t < 60000);
+    if (fresh.length) rt.windows.set(model, fresh);
+    else rt.windows.delete(model);
+  }
+}
+
+function rpmLimitFor(provider, model) {
+  const cfg = KEY_PROVIDERS[provider];
+  if (!cfg) return 0;
+  if (cfg.rpmByModel && cfg.rpmByModel[model]) return cfg.rpmByModel[model];
+  return cfg.rpm || 0;
+}
+
+function candidateKeys(allRows, provider, model, exclude, now) {
+  const cfg = KEY_PROVIDERS[provider];
+  const limit = cfg.dailyLimits && cfg.dailyLimits[model] ? cfg.dailyLimits[model] : 0;
+  const rpm = rpmLimitFor(provider, model);
+  const rows = allRows.filter(r => r.provider === provider && r.enabled && !exclude.has(r.id));
+  const candidates = [];
+  for (const row of rows) {
+    if (rowCooldown(row) > now) continue;
+    const rt = getKeyRuntime(row.id);
+    pruneWindows(rt, now);
+    const modelCounts = rowModelCounts(row, provider);
+    const usedModel = modelCounts[model] || 0;
+    const inflightModel = rt.inflightModels[model] || 0;
+    if (limit && usedModel + inflightModel >= limit) continue;
+    if (rpm) {
+      const win = rt.windows.get(model) || [];
+      if (win.length >= rpm) continue;
+    }
+    candidates.push({
+      row, rt, usedModel, inflightModel,
+      usageTotal: rowUsageToday(row, provider),
+      lastUsed: Math.max(row.last_used_ts || 0, rt.pending.lastUsedTs || 0)
+    });
+  }
+  candidates.sort((a, b) =>
+    (a.usedModel + a.inflightModel) - (b.usedModel + b.inflightModel) ||
+    (a.usageTotal + a.rt.inflight) - (b.usageTotal + b.rt.inflight) ||
+    a.lastUsed - b.lastUsed);
+  return candidates;
+}
+
+function nextRpmSlotMs(allRows, chain, exclude, now) {
+  let best = Infinity;
+  for (const [provider, model] of chain) {
+    if (exclude.has(provider + ':' + model)) continue;
+    const cfg = KEY_PROVIDERS[provider];
+    if (!cfg) continue;
+    const limit = cfg.dailyLimits && cfg.dailyLimits[model] ? cfg.dailyLimits[model] : 0;
+    const rpm = rpmLimitFor(provider, model);
+    for (const row of allRows) {
+      if (row.provider !== provider || !row.enabled || exclude.has(row.id)) continue;
+      if (rowCooldown(row) > now) continue;
+      const rt = getKeyRuntime(row.id);
+      pruneWindows(rt, now);
+      const modelCounts = rowModelCounts(row, provider);
+      const usedModel = modelCounts[model] || 0;
+      if (limit && usedModel + (rt.inflightModels[model] || 0) >= limit) continue;
+      const win = rpm ? (rt.windows.get(model) || []) : [];
+      if (!rpm || win.length < rpm) return now;
+      const oldest = win.length ? Math.min(...win) : now;
+      const slot = oldest + 60000;
+      if (slot < best) best = slot;
+    }
+  }
+  return Number.isFinite(best) ? best : null;
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, Math.max(0, ms)));
+}
+
+function candidateStillAvailable(cand, provider, model, now) {
+  const row = cand.row;
+  if (!row.enabled) return false;
+  if (rowCooldown(row) > now) return false;
+  const cfg = KEY_PROVIDERS[provider];
+  const limit = cfg.dailyLimits && cfg.dailyLimits[model] ? cfg.dailyLimits[model] : 0;
+  const rt = cand.rt;
+  if (limit) {
+    const usedModel = rowModelCounts(row, provider)[model] || 0;
+    const inflightModel = rt.inflightModels[model] || 0;
+    if (usedModel + inflightModel >= limit) return false;
+  }
+  const rpm = rpmLimitFor(provider, model);
+  if (rpm) {
+    pruneWindows(rt, now);
+    const win = rt.windows.get(model) || [];
+    if (win.length >= rpm) return false;
+  }
+  return true;
+}
+
+function reserveKey(cand, provider, model, now) {
+  cand.rt.inflight++;
+  cand.rt.inflightModels[model] = (cand.rt.inflightModels[model] || 0) + 1;
+  const rpm = rpmLimitFor(provider, model);
+  if (rpm) {
+    let arr = cand.rt.windows.get(model);
+    if (!arr) { arr = []; cand.rt.windows.set(model, arr); }
+    arr.push(now);
+  }
+}
+
+function releaseKey(cand, model) {
+  cand.rt.inflight = Math.max(0, cand.rt.inflight - 1);
+  const n = (cand.rt.inflightModels[model] || 1) - 1;
+  if (n > 0) cand.rt.inflightModels[model] = n;
+  else delete cand.rt.inflightModels[model];
 }
 
 /**
  * Sends the incoming OpenAI-style request through the provider/key chain.
- * Returns { provider, model, keyId, content, usage, finish } or throws.
+ * Returns { provider, model, keyId, content, usage, finish } or { error }.
  */
-async function routeLlm(env, incoming, excludeIds) {
-  const hasImage = JSON.stringify(incoming.messages || []).includes('"image_url"');
+async function routeLlm(env, incoming, excludeIds, ctx) {
+  const hasImage = hasImageInMessages(incoming.messages);
   const chain = hasImage ? VISION_CHAIN : TEXT_CHAIN;
   const exclude = excludeIds instanceof Set ? excludeIds : new Set();
   const started = Date.now();
   let attempts = 0;
   let lastError = 'Сервіс тимчасово недоступний. Спробуйте ще раз.';
 
-  const allRows = await loadAllKeys(env);
-  for (const [provider, model] of chain) {
-    const cfg = KEY_PROVIDERS[provider];
-    if (!cfg) continue;
-    if (exclude.has(provider + ':' + model)) continue;
-    const rows = allRows.filter(r =>
-      r.provider === provider && r.enabled && !exclude.has(r.id));
-    if (!rows.length) continue;
-    const limit = cfg.dailyLimits && cfg.dailyLimits[model] ? cfg.dailyLimits[model] : 0;
-    const now = Date.now();
-    const today = todayUtcKey();
-    // Balance: least used today first, then least recently used.
-    const candidates = rows
-      .filter(r => (r.cooldown_until || 0) <= now)
-      .filter(r => {
-        if (!limit) return true;
-        const used = r.usage_date === today ? parseModelUsage(r.model_usage)[model] || 0 : 0;
-        return used < limit;
-      })
-      .sort((a, b) => {
-        const ua = a.usage_date === today ? (a.usage_count || 0) : 0;
-        const ub = b.usage_date === today ? (b.usage_count || 0) : 0;
-        return ua - ub || (a.last_used_ts || 0) - (b.last_used_ts || 0);
-      });
-
-    for (const row of candidates) {
-      if (attempts >= MAX_GATEWAY_ATTEMPTS) return { error: lastError };
-      if (Date.now() - started > GATEWAY_DEADLINE_MS) return { error: lastError };
-      attempts++;
-      row._model = model;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), attemptTimeoutMs(provider, model));
-      const t0 = Date.now();
-      try {
-        const resp = await fetch(cfg.endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + row.api_key },
-          body: JSON.stringify(upstreamBody(provider, model, incoming, hasImage)),
-          signal: controller.signal
-        });
-        const text = await resp.text();
-        const ms = Date.now() - t0;
-        if (!resp.ok) {
-          const detail = text.replace(/\s+/g, ' ').slice(0, 220);
-          let cooldown = 5 * 60 * 1000;
-          let reason = 'error';
-          if (resp.status === 401 || resp.status === 403) { cooldown = 24 * 3600 * 1000; reason = 'auth'; }
-          else if (resp.status === 404) { cooldown = 12 * 3600 * 1000; reason = 'model'; }
-          else if (resp.status === 402) { cooldown = nextUtcMidnightMs() - Date.now(); reason = 'quota'; }
-          else if (resp.status === 429) {
-            reason = 'quota';
-            cooldown = parseRetryDelayMs(text, resp.headers) || (60 * 1000);
-            if (/per day|PerDay|daily|RPD|TPD/i.test(text) && cooldown < 3600 * 1000) {
-              cooldown = Math.max(cooldown, nextUtcMidnightMs() - Date.now());
+  const allRows = await loadPoolRows(env);
+  for (let pass = 0; pass < 4; pass++) {
+    for (const [provider, model] of chain) {
+      const cfg = KEY_PROVIDERS[provider];
+      if (!cfg) continue;
+      if (exclude.has(provider + ':' + model)) continue;
+      const now = Date.now();
+      const candidates = candidateKeys(allRows, provider, model, exclude, now);
+      let modelAttempts = 0;
+      for (const cand of candidates) {
+        if (attempts >= MAX_GATEWAY_ATTEMPTS) return { error: lastError };
+        if (Date.now() - started > GATEWAY_DEADLINE_MS) return { error: lastError };
+        if (modelAttempts >= MAX_MODEL_ATTEMPTS) break;
+        // Other concurrent requests may have marked this key cooldown / full
+        // since the candidate list was built; re-check before spending a call.
+        if (!candidateStillAvailable(cand, provider, model, Date.now())) continue;
+        attempts++;
+        modelAttempts++;
+        const row = cand.row;
+        reserveKey(cand, provider, model, Date.now());
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), attemptTimeoutMs(provider, model));
+        const t0 = Date.now();
+        try {
+          const resp = await fetch(cfg.endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + row.api_key },
+            body: JSON.stringify(upstreamBody(provider, model, incoming, hasImage)),
+            signal: controller.signal
+          });
+          const text = await resp.text();
+          const ms = Date.now() - t0;
+          if (!resp.ok) {
+            const detail = text.replace(/\s+/g, ' ').slice(0, 220);
+            let cooldown = 5 * 60 * 1000;
+            let reason = 'error';
+            if (resp.status === 401 || resp.status === 403) {
+              const hardAuth = resp.status === 401 ||
+                /invalid|revoked|api.?key|unauthor|permission|suspend|deactivat/i.test(detail);
+              if (hardAuth) { cooldown = 24 * 3600 * 1000; reason = 'auth'; }
+              else { cooldown = 2 * 60 * 1000; reason = 'forbidden'; }
             }
-            cooldown = Math.min(Math.max(cooldown, 20 * 1000), 36 * 3600 * 1000);
-          } else if (resp.status === 400) { cooldown = 2 * 60 * 1000; reason = 'bad_request'; }
-          await recordKeyFailure(env, row, reason, cooldown, `${resp.status} ${detail}`, false);
-          lastError = 'Сервіс тимчасово недоступний. Спробуйте ще раз.';
-          // Model-level refusal (renamed/removed model, or request shape the
-          // provider rejects): skip the remaining keys of this provider+model
-          // and fall through to the next link of the chain. Per-key limits
-          // (429) and auth errors only pause that single key.
-          if (reason === 'model' || reason === 'bad_request') {
+            else if (resp.status === 404) { cooldown = 0; reason = 'model'; }
+            else if (resp.status === 402) { cooldown = nextQuotaResetMs(provider) - Date.now(); reason = 'quota'; }
+            else if (resp.status === 429) {
+              reason = 'quota';
+              const explicit = parseRetryDelayMs(text, resp.headers);
+              if (explicit > 0) {
+                cooldown = explicit;
+              } else if (/per day|PerDay|daily|RPD|TPD/i.test(text)) {
+                cooldown = Math.max(60 * 1000, nextQuotaResetMs(provider) - Date.now());
+              } else {
+                cooldown = 60 * 1000;
+              }
+              cooldown = Math.min(Math.max(cooldown, 20 * 1000), 26 * 3600 * 1000);
+            } else if (resp.status === 400) { cooldown = 0; reason = 'bad_request'; }
+            recordKeyFailure(env, row, reason, cooldown, `${resp.status} ${detail}`, model, ctx);
+            lastError = 'Сервіс тимчасово недоступний. Спробуйте ще раз.';
+            if (reason === 'model' || reason === 'bad_request') {
+              exclude.add(provider + ':' + model);
+              break;
+            }
+            continue;
+          }
+          let data;
+          try { data = JSON.parse(text); } catch {
+            recordKeyFailure(env, row, 'bad_json', 30 * 1000, 'invalid upstream JSON', model, ctx);
+            continue;
+          }
+          const msg = data.choices && data.choices[0] && data.choices[0].message;
+          const content = (msg && (msg.content || msg.reasoning_content)) || '';
+          const finish = (data.choices && data.choices[0] && data.choices[0].finish_reason) || '';
+          if (!content || !extractFirstJsonObject(content)) {
+            // A malformed/truncated answer is usually a model/prompt issue, not
+            // a dead key. Do not put the key on a long cooldown; skip the model
+            // for this request and move to the next link of the chain.
+            recordKeyFailure(env, row, 'unparseable', 0,
+              `unparseable answer (${finish}): ` + String(content).replace(/\s+/g, ' ').slice(0, 120), model, ctx);
             exclude.add(provider + ':' + model);
             break;
           }
-          continue;
+          const usage = data.usage || {};
+          recordKeySuccess(env, row, ms, usage, 0, model, ctx);
+          return {
+            provider, model, keyId: row.id, content,
+            usage, finish: finish || 'stop'
+          };
+        } catch (e) {
+          const aborted = e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')));
+          recordKeyFailure(env, row, aborted ? 'timeout' : 'network', 2 * 60 * 1000,
+            aborted ? 'timeout' : String((e && e.message) || e), model, ctx);
+        } finally {
+          clearTimeout(timer);
+          releaseKey(cand, model);
         }
-        let data;
-        try { data = JSON.parse(text); } catch {
-          await recordKeyFailure(env, row, 'bad_json', 5 * 60 * 1000, 'invalid upstream JSON', false);
-          continue;
-        }
-        const msg = data.choices && data.choices[0] && data.choices[0].message;
-        const content = (msg && (msg.content || msg.reasoning_content)) || '';
-        if (!content || !extractFirstJsonObject(content)) {
-          const finish = (data.choices && data.choices[0] && data.choices[0].finish_reason) || '';
-          await recordKeyFailure(env, row, 'unparseable', 2 * 60 * 1000,
-            `unparseable answer (${finish}): ` + String(content).replace(/\s+/g, ' ').slice(0, 120), false);
-          if (finish === 'length') { exclude.add(provider + ':' + model); break; }
-          continue;
-        }
-        const usage = data.usage || {};
-        await recordKeySuccess(env, row, ms, usage, 0);
-        return {
-          provider, model, keyId: row.id, content,
-          usage, finish: (data.choices[0] && data.choices[0].finish_reason) || 'stop'
-        };
-      } catch (e) {
-        const aborted = e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')));
-        await recordKeyFailure(env, row, aborted ? 'timeout' : 'network', 3 * 60 * 1000,
-          aborted ? 'timeout' : String((e && e.message) || e), false);
-      } finally {
-        clearTimeout(timer);
       }
     }
+    if (attempts >= MAX_GATEWAY_ATTEMPTS) break;
+    const remaining = GATEWAY_DEADLINE_MS - (Date.now() - started);
+    if (remaining <= 0) break;
+    const slot = nextRpmSlotMs(allRows, chain, exclude, Date.now());
+    if (slot == null) break;
+    const waitMs = slot - Date.now();
+    if (waitMs > remaining) break;
+    // All healthy keys are temporarily rate-limited by our local RPM windows:
+    // wait for the earliest slot instead of returning an error immediately.
+    await sleep(waitMs + 25);
   }
   return { error: lastError };
 }
@@ -665,26 +1332,32 @@ async function routeLlm(env, incoming, excludeIds) {
 function publicKeyRow(r) {
   const cfg = KEY_PROVIDERS[r.provider] || { label: r.provider };
   const now = Date.now();
-  const today = todayUtcKey();
-  const models = parseModelUsage(r.model_usage);
-  const usageToday = r.usage_date === today ? (r.usage_count || 0) : 0;
+  const rt = keyRuntime.get(r.id);
+  const p = rt && rt.pending;
+  const models = rowModelCounts(r, r.provider);
+  const usageToday = rowUsageToday(r, r.provider);
+  const cooldownUntil = rowCooldown(r);
   let status = 'ready';
   if (!r.enabled) status = 'disabled';
-  else if ((r.cooldown_until || 0) > now) status = 'cooldown';
+  else if (cooldownUntil > now) status = 'cooldown';
   return {
     id: r.id, provider: r.provider, providerLabel: cfg.label || r.provider,
     label: r.label || '', masked: maskKey(r.api_key), status,
-    cooldownUntil: r.cooldown_until || 0, cooldownReason: r.cooldown_reason || '',
+    cooldownUntil, cooldownReason: rowCooldownReason(r),
     usageToday, modelsText: Object.entries(models).map(([m, c]) => m.replace(/^.*\//, '') + ': ' + c).join(' · '),
-    lastUsedTs: r.last_used_ts || 0, lastOkTs: r.last_ok_ts || 0,
-    lastErrorTs: r.last_error_ts || 0, lastError: r.last_error || '',
-    successCount: r.success_count || 0, errorCount: r.error_count || 0,
-    tokensIn: r.tokens_in || 0, tokensOut: r.tokens_out || 0
+    lastUsedTs: Math.max(r.last_used_ts || 0, p && p.lastUsedTs || 0),
+    lastOkTs: Math.max(r.last_ok_ts || 0, p && p.lastOkTs || 0),
+    lastErrorTs: Math.max(r.last_error_ts || 0, p && p.lastErrorTs || 0),
+    lastError: (p && p.lastErrorTs >= (r.last_error_ts || 0) && p.lastError) ? p.lastError : (r.last_error || ''),
+    successCount: (r.success_count || 0) + (p && p.ok || 0),
+    errorCount: (r.error_count || 0) + (p && p.err || 0),
+    tokensIn: (r.tokens_in || 0) + (p && p.tokensIn || 0),
+    tokensOut: (r.tokens_out || 0) + (p && p.tokensOut || 0)
   };
 }
 
-async function publicKeyPool(env) {
-  const rows = await loadAllKeys(env);
+async function publicKeyPool(env, force) {
+  const rows = await loadPoolRows(env, !!force);
   return rows.map(publicKeyRow);
 }
 
@@ -719,16 +1392,23 @@ async function testKeyRow(env, row) {
       const text = await r.text();
       return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail: r.ok ? 'пошук працює' : text.replace(/\s+/g, ' ').slice(0, 160) };
     }
+    if (row.provider === 'vaaya') {
+      const r = await fetch('https://vaaya.ai/api/llm/v1/models', { headers: { Authorization: 'Bearer ' + row.api_key }, signal: AbortSignal.timeout(12000) });
+      const text = await r.text();
+      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail: r.ok ? 'Vaaya доступна' : text.replace(/\s+/g, ' ').slice(0, 160) };
+    }
     return { ok: false, status: 0, ms: 0, detail: 'Невідомий провайдер' };
   } catch (e) {
     return { ok: false, status: 0, ms: Date.now() - t0, detail: String((e && e.message) || e).slice(0, 160) };
   }
 }
 
-async function searchViaPool(env, query, numResults) {
-  const rows = (await loadAllKeys(env)).filter(r => r.provider === 'exa' && r.enabled && (r.cooldown_until || 0) <= Date.now());
+async function searchViaPool(env, query, numResults, ctx) {
+  const now = Date.now();
+  const allRows = await loadPoolRows(env);
+  const rows = allRows.filter(r => r.provider === 'exa' && r.enabled && rowCooldown(r) <= now);
   if (!rows.length) return { error: 'Пошук тимчасово недоступний.' };
-  rows.sort((a, b) => (a.last_used_ts || 0) - (b.last_used_ts || 0));
+  rows.sort((a, b) => rowUsageToday(a, a.provider) - rowUsageToday(b, b.provider) || (a.last_used_ts || 0) - (b.last_used_ts || 0));
   let lastErr = 'Пошук тимчасово недоступний.';
   for (const row of rows.slice(0, 4)) {
     try {
@@ -740,23 +1420,18 @@ async function searchViaPool(env, query, numResults) {
       });
       const text = await resp.text();
       if (resp.ok) {
-        const now = Date.now();
-        await patchKeyRow(env, row.id, {
-          last_used_ts: now, last_ok_ts: now,
-          success_count: (row.success_count || 0) + 1,
-          usage_date: todayUtcKey(), usage_count: row.usage_date === todayUtcKey() ? (row.usage_count || 0) + 1 : 1
-        });
+        recordKeySuccess(env, row, 0, { prompt_tokens: 0, completion_tokens: 0 }, 0, 'exa/search', ctx);
         return { data: JSON.parse(text) };
       }
       if (resp.status === 429) {
         const cd = parseRetryDelayMs(text, resp.headers) || 5 * 60 * 1000;
-        await recordKeyFailure(env, row, 'quota', cd, '429 ' + text.replace(/\s+/g, ' ').slice(0, 160), false);
+        recordKeyFailure(env, row, 'quota', cd, '429 ' + text.replace(/\s+/g, ' ').slice(0, 160), 'exa/search', ctx);
         continue;
       }
-      await recordKeyFailure(env, row, 'error', 5 * 60 * 1000, resp.status + ' ' + text.replace(/\s+/g, ' ').slice(0, 160), false);
+      recordKeyFailure(env, row, 'error', 5 * 60 * 1000, resp.status + ' ' + text.replace(/\s+/g, ' ').slice(0, 160), 'exa/search', ctx);
       lastErr = 'Пошук тимчасово недоступний.';
     } catch (e) {
-      await recordKeyFailure(env, row, 'network', 2 * 60 * 1000, String((e && e.message) || e), false);
+      recordKeyFailure(env, row, 'network', 2 * 60 * 1000, String((e && e.message) || e), 'exa/search', ctx);
     }
   }
   return { error: lastErr };
@@ -1406,8 +2081,8 @@ function renderDashboard(s, token) {
   };
 
   const providerInfo = {
-    'Groq (free)': 'Текст і картинки (Qwen 3.8 27B) + текст (GPT-OSS). Безкоштовні ключі в пулі на сервері, ротація автоматична.',
-    'Google Gemini (free)': 'Текст і картинки. Gemini 3.1 Flash-Lite (500 запитів/день на ключ) і Gemini 3 Flash Preview (20/день).',
+    'Groq (free)': 'Текст і картинки (Qwen 3.8 27B) + текст (GPT-OSS). Безкоштовні ключі в пулі на сервері, ротація автоматична; у кожної організації свій денний ліміт токенів.',
+    'Google Gemini (free)': 'Текст і картинки. Gemini 3.5 Flash-Lite і 3.1 Flash-Lite (по 500 запитів/день на ключ) + Gemini 3 Flash Preview (20/день).',
     'OpenRouter Muse (free)': 'Текст і картинки. Безкоштовна акція до 16 грудня — зараз основний сервіс.',
     'Kado (free)': 'Текст і картинки. Запасний сервіс, денний ліміт на кожний ключ, ключі ходять по черзі.',
     'Packet (free)': 'Тільки текст, картинки не розуміє. Безкоштовний до 16 грудня.',
@@ -1442,8 +2117,8 @@ function renderDashboard(s, token) {
     }
     if (k.key === 'packet') return 'Безкоштовний період до 16 грудня, залишок невідомий';
     if (k.key === 'vaaya' || k.key === 'gptoss') return 'Ліміт 30 запитів/хв, залишок у хвилині не показується';
-    if (k.key === 'gemini') return 'Пул ключів на сервері, ротація автоматична (500/20 запитів на день на ключ)';
-    if (k.key === 'groq') return 'Пул ключів на сервері, ротація автоматична (100 запитів на день на ключ)';
+    if (k.key === 'gemini') return 'Пул ключів на сервері, ротація автоматична (500 + 500 + 20 запитів на день на ключ за моделями)';
+    if (k.key === 'groq') return 'Пул ключів на сервері, ротація автоматична (100 запитів/день на ключ, спільний денний ліміт токенів організації)';
     if (k.key === 'dlnew') return 'Пул ключів на сервері, тижнева квота на ключ';
     return '—';
   };
@@ -2146,7 +2821,7 @@ ${error ? '<div class="err">Невірний пароль. Спробуйте щ
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -2189,7 +2864,7 @@ export default {
       if (!body || !Array.isArray(body.messages) || !body.messages.length) {
         return json({ error: { message: 'messages required' } }, 400);
       }
-      const routed = await routeLlm(env, body);
+      const routed = await routeLlm(env, body, undefined, ctx);
       if (!routed || routed.error || !routed.content) {
         return json({ error: { message: (routed && routed.error) || 'Сервіс тимчасово недоступний. Спробуйте ще раз.' } }, 502, {
           'X-Solver-Provider': 'none', 'X-Solver-Provider-Code': '-1'
@@ -2221,7 +2896,7 @@ export default {
       }
       let body;
       try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
-      const found = await searchViaPool(env, str(body && body.query, 300), Math.min(5, Math.max(1, parseInt(body && body.numResults, 10) || 2)));
+      const found = await searchViaPool(env, str(body && body.query, 300), Math.min(5, Math.max(1, parseInt(body && body.numResults, 10) || 2)), ctx);
       if (found.error) return json({ error: found.error, results: [] }, 200);
       return json(found.data || { results: [] });
     }
@@ -2237,7 +2912,7 @@ export default {
       if (path === '/api/gateway/search') {
         const query = str(body && body.query, 300);
         if (!query) return json({ error: 'query required' }, 400);
-        const found = await searchViaPool(env, query, Math.min(5, Math.max(1, parseInt(body && body.numResults, 10) || 2)));
+        const found = await searchViaPool(env, query, Math.min(5, Math.max(1, parseInt(body && body.numResults, 10) || 2)), ctx);
         if (found.error) return json({ error: found.error, results: [] }, 200);
         return json(found.data || { results: [] });
       }
@@ -2247,31 +2922,31 @@ export default {
       const searchText = str(body && body.searchText, 2500);
       const thinking = str(body && body.thinking, 20);
       if (!question && !pageText) return json({ error: 'question required' }, 400);
-      const thinkLine = thinking === 'deep'
-        ? ' Think through the question carefully step by step before answering; verify each option. '
-        : thinking === 'fast'
-          ? ' Answer directly and concisely. '
+      const stepHint = thinking === 'fast'
+        ? ' Keep the solution to 1–2 short steps for easy questions, but never skip the calculation.'
+        : thinking === 'deep'
+          ? ' Be especially thorough: verify the result, domain and every option before answering.'
           : '';
       const system =
-        'You are a precise quiz solver. The user sends a question extracted from a test web page, ' +
-        'plus the list of visible options in order. Reply with ONE JSON object only, no markdown: ' +
-        '{"index":0,"indexes":[0],"letters":["A"],"letter":"A","text":"exact correct answer text","confidence":0.9,"needs_search":false,"search_query":"","explanation":"one short sentence in Ukrainian"}. ' +
-        'index is the 0-based position of the first correct option, or -1 if there are no options / a typed answer is needed. ' +
-        'letter is A for index 0, B for 1, C for 2, D for 3 (continue E,F,G,H). ' +
-        'text is the exact correct answer text as shown in the options, or the text to type for open questions. ' +
-        'Copy option texts EXACTLY. If SEVERAL options are correct, return indexes with ALL correct positions, letters with ALL their letters, and text with ALL correct texts joined by " • " — never only the first correct option. The question may say "кілька правильних відповідей". ' +
-        'For matching tasks return every pair in text like "1-В. Листя • 2-А. Море" and letters like ["1-В","2-А"]. ' +
-        'For any other task type do your best instead of refusing. ' + thinkLine +
-        'needs_search: true only if you are genuinely unsure about a factual detail; then search_query is one short query. ' +
-        'Use the page text only to identify the current question.';
+        'You are an expert Ukrainian school tutor and a precise quiz solver. The user sends a question extracted from a test web page, ' +
+        'plus all visible options in order. Reply with ONE valid JSON object only, no markdown, no text outside JSON. Put "solution" FIRST: ' +
+        '{"solution":"step-by-step solution","index":0,"indexes":[0],"letters":["A"],"letter":"A","text":"exact correct answer text","confidence":0.9,"needs_search":false,"search_query":"","explanation":"one short sentence in Ukrainian"}. ' +
+        'STEP 1 — Read the question and EVERY option carefully, including signs, exponents, fractions, parentheses, negative numbers, decimal commas and Ukrainian letters. ' +
+        'STEP 2 — Write a real solution in "solution" (2–6 short numbered steps; in Ukrainian if the test is Ukrainian; never guess).' + stepHint + ' ' +
+        'For math: show the actual calculation — common denominators, exponent rules (aᵐ·aⁿ=aᵐ⁺ⁿ, (aᵐ)ⁿ=aᵐⁿ, a⁻ⁿ=1/aⁿ, (a/b)⁻ⁿ=(b/a)ⁿ), simplification, solving the equation, checking the domain (denominator ≠ 0; reject extraneous roots), then substitute back and verify. Compare every option with your computed result. Checks: 5⁰=1; (−a) even power is positive; (x²−4)/(x−2)=0 has only ONE root x=−2; 0,00072=7,2·10⁻⁴; 45 600=4,56·10⁴. ' +
+        'For Ukrainian language: apply the exact rule and check EVERY word in EVERY option. Apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об\'єм, подвір\'я, в\'ялий, бур\'як, комп\'ютер, черв\'як, з\'їсти, під\'їхати, роз\'яснення; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути). Soft sign ь (більярд, сільський, близько, льон, сьогодні; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик). Doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя, ніччю; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). Watch straight-quote traps: осв"ячений, рив"єра, прем"єра are wrong; check each word separately. ' +
+        'For literature/history/facts: identify the exact work/event and verify that similar options are not traps. ' +
+        'STEP 3 — Choose the final answer. In a multiple-choice test there is always at least one correct option: never answer that none of the options is correct or return empty indexes for an option-based question. index is the 0-based position of the first correct option (-1 only if there are no options / a typed answer is needed); indexes lists ALL correct positions (multiple-select asks for several); letters/letter are A,B,C,D... for positions 0,1,2,3...; text copies the exact correct option text(s), or the typed answer for open questions, joined by " • " if several. For matching tasks use pairs like "1-В. Листя • 2-А. Море" and letters like ["1-В","2-А"]. ' +
+        'confidence: honest 0..1 after verification. needs_search: true only for a genuinely uncertain factual detail where a web search would decide it (never for math calculations); then search_query is one short self-contained query. ' +
+        'For any other task type do your best instead of refusing. Use the page text only to identify the current question.';
       const lines = [];
       if (question) lines.push('Question: ' + question);
       if (options.length) { lines.push('Options in order:'); options.forEach((o, i) => lines.push((i + 1) + ') ' + o)); }
       if (searchText) lines.push('\nWeb search results:\n' + searchText);
       else if (pageText) lines.push('\nPage text (context):\n' + pageText);
       lines.push('\nReturn the final JSON only.' + (searchText ? ' needs_search=false now.' : ''));
-      const maxTokens = Math.max(200, Math.min(2000, parseInt(body && body.maxTokens, 10) || 500));
-      const routed = await routeLlm(env, { messages: [{ role: 'system', content: system }, { role: 'user', content: lines.join('\n') }], max_tokens: maxTokens });
+      const maxTokens = Math.max(900, Math.min(2600, parseInt(body && body.maxTokens, 10) || 1200));
+      const routed = await routeLlm(env, { messages: [{ role: 'system', content: system }, { role: 'user', content: lines.join('\n') }], max_tokens: maxTokens }, undefined, ctx);
       if (!routed || routed.error || !routed.content) {
         return json({ error: (routed && routed.error) || 'Сервіс тимчасово недоступний. Спробуйте ще раз.' }, 502, {
           'X-Solver-Provider': 'none', 'X-Solver-Provider-Code': '-1'
@@ -2292,16 +2967,33 @@ export default {
         if (end > 0) { try { cands.push(JSON.parse(cleaned.slice(start, end + 1))); } catch { /* keep scanning */ } }
         from = start + 1;
       }
-      const answer = cands.find(o => o && (o.index !== undefined || o.text || o.letter)) || cands[0];
+      const answer = cands.find(o => o && (o.indexes !== undefined || o.index !== undefined || o.text || o.letter)) || cands[0];
       if (!answer) return json({ error: 'Не вдалося розібрати відповідь. Спробуйте ще раз.' }, 502);
+      const letterList = 'ABCDEFGH';
+      const normOpt = s => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      let indexes = [];
+      if (Array.isArray(answer.indexes)) {
+        indexes = answer.indexes.filter(i => Number.isInteger(i) && i >= 0 && i < options.length);
+      }
+      if (!indexes.length && typeof answer.index === 'number' && answer.index >= 0 && answer.index < options.length) {
+        indexes = [answer.index];
+      }
+      if (!indexes.length && options.length && answer.text) {
+        const parts = String(answer.text).split(' • ').map(normOpt).filter(Boolean);
+        const matched = parts.map(p => options.findIndex(o => normOpt(o) === p));
+        if (matched.length && matched.every(i => i >= 0) && new Set(matched).size === matched.length) indexes = matched;
+      }
+      indexes = [...new Set(indexes)].sort((a, b) => a - b);
+      const lettersOut = indexes.length ? indexes.map(i => letterList[i]).filter(Boolean) : [];
+      const textOut = indexes.length ? indexes.map(i => options[i]).join(' • ') : (answer.text || '');
       const u = routed.usage || {};
       const code = (KEY_PROVIDERS[routed.provider] && KEY_PROVIDERS[routed.provider].code) || -1;
       return json({
-        index: typeof answer.index === 'number' ? answer.index : -1,
-        indexes: Array.isArray(answer.indexes) ? answer.indexes : [],
-        letters: Array.isArray(answer.letters) ? answer.letters : [],
-        letter: answer.letter || '',
-        text: answer.text || '',
+        index: indexes.length ? indexes[0] : (typeof answer.index === 'number' ? answer.index : -1),
+        indexes,
+        letters: lettersOut.length ? lettersOut : (Array.isArray(answer.letters) ? answer.letters : []),
+        letter: lettersOut.length ? lettersOut.join(', ') : (answer.letter || ''),
+        text: textOut,
         confidence: typeof answer.confidence === 'number' ? answer.confidence : 0,
         needs_search: !!answer.needs_search,
         search_query: answer.search_query || '',
@@ -2357,11 +3049,7 @@ export default {
       if (migrateFrom.length >= 6 && migrateFrom !== installId) {
         await migrateInstallId(env, migrateFrom, installId);
       }
-      try {
-        await insertEvent(env, entry);
-      } catch (e) {
-        return json({ error: 'storage unavailable' }, 503);
-      }
+      queueEvent(env, entry, ctx);
       if (event === 'install' && !isInternalDevice(entry.manufacturer, entry.model)) {
         await sendTelegram(env,
           'Новая установка Solver\ninstall: ' + installId.slice(0, 6) + '\n' +
@@ -2428,6 +3116,7 @@ export default {
             await patchKeyRow(env, id, { enabled: body.enabled ? 1 : 0 });
           } else if (action === 'reset_key') {
             await patchKeyRow(env, id, { cooldown_until: 0, cooldown_reason: '' });
+            resetKeyRuntime(id);
           } else if (action === 'test_key') {
             keyTestResult = await testKeyRow(env, row);
           }
@@ -2488,13 +3177,14 @@ export default {
           headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
         });
       }
+      await flushPoolStats(env).catch(() => {});
       const summary = summarize(await loadEvents(env));
-      summary.accessControl = await loadAccessControl(env);
+      summary.accessControl = await loadAccessControl(env, true);
       const sitePass = await getSitePassword(env);
       summary.accessControl.control.sitePasswordConfigured = !!sitePass;
       delete summary.accessControl.control.sitePassword;
       summary.providerLimits = await loadProviderLimits(env);
-      summary.keyPool = await publicKeyPool(env);
+      summary.keyPool = await publicKeyPool(env, true);
       if (path === '/api/summary') return json(summary);
       return new Response(renderDashboard(summary, url.searchParams.get('token') || ''), {
         headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }

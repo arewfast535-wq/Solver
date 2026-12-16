@@ -313,9 +313,16 @@ async function callPoolGateway(env, payload, searchText, maxTokens) {
   if (data && data.error) throw new Error(data.error);
   if (!data || typeof data !== 'object') throw new Error('Gateway empty answer');
   const code = parseInt(resp.headers.get('X-Solver-Provider-Code') || '', 10);
-  if (isFinite(code)) lastKeyIndex = code;
   const u = data.usage || {};
-  lastUsage = { prompt: u.prompt_tokens || 0, completion: u.completion_tokens || 0, total: u.total_tokens || 0 };
+  const meta = {
+    code: isFinite(code) ? code : -1,
+    usage: { prompt: u.prompt_tokens || 0, completion: u.completion_tokens || 0, total: u.total_tokens || 0 }
+  };
+  try {
+    Object.defineProperty(data, '__meta', { value: meta, enumerable: false, configurable: true });
+  } catch (_) { /* plain object fallback */ }
+  lastKeyIndex = meta.code;
+  lastUsage = meta.usage;
   return data;
 }
 
@@ -362,21 +369,19 @@ async function searchWeb(env, query) {
 }
 
 function buildPrompt(payload, searchText) {
-  const thinkLine = payload.thinking === 'deep'
-    ? ' Think through the question carefully step by step before answering; verify each option. '
-    : payload.thinking === 'fast'
-      ? ' Answer directly and concisely. '
-      : '';
   const system =
-    'You are a precise quiz solver. The user sends a question extracted from a test web page, ' +
-    'plus the list of visible options in order. Reply with ONE JSON object only, no markdown: ' +
-    '{"index":0,"indexes":[0],"letters":["A"],"letter":"A","text":"exact correct answer text","confidence":0.9,"needs_search":false,"search_query":""}. ' +
-    'index is the 0-based position of the first correct option, or -1 if there are no options / a typed answer is needed. ' +
-    'letter is A for index 0, B for 1, C for 2, D for 3 (continue E,F,G,H). ' +
-    'text is the exact correct answer text as shown in the options, or the text to type for open questions. ' +
+    'You are an expert Ukrainian school tutor and a precise quiz solver. The user sends a question extracted from a test web page, ' +
+    'plus all visible options in order. Reply with ONE valid JSON object only, no markdown. Put "solution" FIRST: ' +
+    '{"solution":"step-by-step solution","index":0,"indexes":[0],"letters":["A"],"letter":"A","text":"exact correct answer text","confidence":0.9,"needs_search":false,"search_query":""}. ' +
+    'STEP 1 — Read the question and EVERY option carefully, including signs, exponents, fractions, parentheses, negative numbers, decimal commas and Ukrainian letters. ' +
+    'STEP 2 — Write a real solution in "solution" (2–6 short numbered steps; in Ukrainian if the test is Ukrainian; never guess). ' +
+    'For math: show the actual calculation (common denominators, exponent rules, simplification, equation, domain check), verify by substitution and compare every option. ' +
+    'For Ukrainian language: apply the exact spelling rule and check every word in every option (apostrophe, soft sign, doubled letters, straight-quote traps). ' +
+    'STEP 3 — In a multiple-choice test there is always at least one correct option: never answer none/empty indexes. index is the 0-based position of the first correct option, or -1 only if there are no options / a typed answer is needed. ' +
+    'letter is A for index 0, B for 1, C for 2, D for 3 (continue E,F,G,H). text is the exact correct answer text as shown in the options, or the text to type for open questions. ' +
     'Copy option texts EXACTLY. If SEVERAL options are correct, return indexes with ALL correct positions, letters with ALL their letters, and text with ALL correct texts joined by " • " — never only the first correct option. The question may say "кілька правильних відповідей". ' +
     'For matching tasks return every pair in text like "1-В. Листя • 2-А. Море" and letters like ["1-В","2-А"]. ' +
-    'For any other task type do your best instead of refusing. ' + thinkLine +
+    'For any other task type do your best instead of refusing. ' +
     'needs_search: true only if you are genuinely unsure about a factual detail; then search_query is one short query. ' +
     'Use the page text only to identify the current question.';
   const userLines = [];
@@ -414,27 +419,86 @@ function deviceFromUA(ua) {
 }
 
 // Best-effort write into the shared stats table (same D1 as the stats worker).
-// Silently skipped when no DB binding is configured.
+// Silently skipped when no DB binding is configured. Events are buffered per
+// isolate and flushed in batches so iOS solving never waits for D1 per request.
+const statsQueue = [];
+let statsFlushInFlight = null;
+let statsFlushTimer = null;
+let statsFlushDirty = false;
+const STATS_FLUSH_DELAY_MS = 500;
+const STATS_QUEUE_MAX = 2000;
+
+function statsEventBinds(e) {
+  return [
+    e.install_id, e.event, e.ts, e.country || '', e.manufacturer || '', e.model || '',
+    e.android || '', e.app_version || '', e.mode || '', e.duration_ms || 0,
+    (typeof e.confidence === 'number' ? e.confidence : null),
+    e.search_used ? 1 : 0, e.error || '', (typeof e.key_index === 'number' ? e.key_index : -1),
+    e.question || '', e.answer_text || '', e.tokens || 0, e.prompt_tokens || 0,
+    e.completion_tokens || 0, e.options_count || 0,
+    e.options_json || '', e.answer_letter || '', e.explanation || '',
+    e.setting_key || '', e.setting_value || ''
+  ];
+}
+
 async function insertStatsEvent(env, e) {
   if (!env.DB) return;
   try {
     await env.DB.prepare(
       'INSERT INTO events (install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,key_index,question,answer_text,tokens,prompt_tokens,completion_tokens,options_count,options_json,answer_letter,explanation,setting_key,setting_value) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
-    ).bind(
-      e.install_id, e.event, e.ts, e.country || '', e.manufacturer || '', e.model || '',
-      e.android || '', e.app_version || '', e.mode || '', e.duration_ms || 0,
-      (typeof e.confidence === 'number' ? e.confidence : null),
-      e.search_used ? 1 : 0, e.error || '', (typeof e.key_index === 'number' ? e.key_index : -1),
-      e.question || '', e.answer_text || '', e.tokens || 0, e.prompt_tokens || 0,
-      e.completion_tokens || 0, e.options_count || 0,
-      e.options_json || '', e.answer_letter || '', e.explanation || '',
-      e.setting_key || '', e.setting_value || ''
-    ).run();
+    ).bind(...statsEventBinds(e)).run();
   } catch (_) { /* stats must never break solving */ }
 }
 
+function flushStatsQueue(env) {
+  if (statsFlushInFlight) return statsFlushInFlight;
+  const task = (async () => {
+    if (!env.DB) { statsQueue.length = 0; return; }
+    while (statsQueue.length || statsFlushDirty) {
+      statsFlushDirty = false;
+      if (!statsQueue.length) break;
+      const items = statsQueue.splice(0, Math.min(statsQueue.length, 80));
+      try {
+        const sql = 'INSERT INTO events (install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,key_index,question,answer_text,tokens,prompt_tokens,completion_tokens,options_count,options_json,answer_letter,explanation,setting_key,setting_value) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)';
+        const stmts = items.map(e => env.DB.prepare(sql).bind(...statsEventBinds(e)));
+        if (typeof env.DB.batch === 'function') await env.DB.batch(stmts);
+        else for (const st of stmts) await st.run();
+      } catch (_) { /* stats must never break solving */ }
+    }
+  })().finally(() => {
+    if (statsFlushInFlight === task) statsFlushInFlight = null;
+  });
+  statsFlushInFlight = task;
+  return task;
+}
+
+function queueStatsEvent(env, e, ctx) {
+  if (!env.DB) return;
+  statsQueue.push(e);
+  if (statsQueue.length > STATS_QUEUE_MAX) statsQueue.splice(0, statsQueue.length - STATS_QUEUE_MAX);
+  if (statsFlushInFlight) {
+    statsFlushDirty = true;
+    return;
+  }
+  if (statsQueue.length >= 30) {
+    const p = flushStatsQueue(env);
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p.catch(() => {}));
+    else p.catch(() => {});
+    return;
+  }
+  if (statsFlushTimer) return;
+  const wait = new Promise(resolve => {
+    statsFlushTimer = setTimeout(() => {
+      statsFlushTimer = null;
+      flushStatsQueue(env).catch(() => {}).finally(resolve);
+    }, STATS_FLUSH_DELAY_MS);
+  });
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(wait);
+  else wait.catch(() => {});
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS });
     }
@@ -447,6 +511,11 @@ export default {
 
     const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
     const now = Date.now();
+    if (hits.size > 4096) {
+      for (const [k, arr] of hits.entries()) {
+        if (!(arr || []).some(t => now - t < 60000)) hits.delete(k);
+      }
+    }
     const windowHits = (hits.get(ip) || []).filter(t => now - t < 60000);
     if (windowHits.length >= 30) return json({ error: 'Too many requests, wait a minute' }, 429);
     windowHits.push(now);
@@ -472,11 +541,11 @@ export default {
       if (payload.event !== 'install' && payload.event !== 'app_open') {
         return json({ error: 'invalid event' }, 400);
       }
-      await insertStatsEvent(env, {
+      queueStatsEvent(env, {
         install_id: installId, event: payload.event, ts: Date.now(), country,
         manufacturer: dev.manufacturer, model: dev.model, android: dev.android,
         app_version: 'ios-script'
-      });
+      }, ctx);
       return json({ ok: true });
     }
 
@@ -485,12 +554,15 @@ export default {
     }
     const startedMs = Date.now();
     let searchUsed = false;
+    let answerMeta = { code: -1, usage: { prompt: 0, completion: 0, total: 0 } };
     const solvePayload = { question: payload.question || '', options: Array.isArray(payload.options) ? payload.options : [], text: payload.text || '', thinking: payload.thinking || 'standard', installId };
 
     try {
-      const thinkBudgets = { fast: [350, 500], standard: [500, 700], deep: [1500, 1800] };
+      const thinkBudgets = { fast: [700, 900], standard: [900, 1300], deep: [1800, 2400] };
       const budget = thinkBudgets[payload.thinking] || thinkBudgets.standard;
       let answer = await callModel(env, buildPrompt(payload, ''), budget[0], installId, solvePayload, '');
+      if (answer && answer.__meta) answerMeta = answer.__meta;
+      else answerMeta = { code: lastKeyIndex, usage: lastUsage };
       // One optional verification round with web search, only when unsure.
       if (answer && answer.confidence < 0.75 && answer.needs_search) {
         let searchText = '';
@@ -515,7 +587,11 @@ export default {
         if (searchText) {
           searchUsed = true;
           const refined = await callModel(env, buildPrompt(payload, searchText), budget[1], installId, solvePayload, searchText);
-          if (refined && (typeof refined.index === 'number' || refined.text)) answer = refined;
+          if (refined && (typeof refined.index === 'number' || refined.text)) {
+            answer = refined;
+            if (refined.__meta) answerMeta = refined.__meta;
+            else answerMeta = { code: lastKeyIndex, usage: lastUsage };
+          }
         }
       }
       const options = Array.isArray(payload.options) ? payload.options : [];
@@ -549,31 +625,31 @@ export default {
         text: textOut,
         confidence: typeof answer.confidence === 'number' ? answer.confidence : 0
       };
-      await insertStatsEvent(env, {
+      queueStatsEvent(env, {
         install_id: installId, event: 'answer_success', ts: Date.now(), country,
         manufacturer: dev.manufacturer, model: dev.model, android: dev.android,
         app_version: 'ios-script', mode: 'IOS',
         duration_ms: Date.now() - startedMs, confidence: result.confidence,
-        search_used: searchUsed, key_index: lastKeyIndex,
+        search_used: searchUsed, key_index: answerMeta.code,
         question: String(payload.question || '').slice(0, 400),
         answer_text: String(result.text || '').slice(0, 300),
-        tokens: lastUsage.total, prompt_tokens: lastUsage.prompt,
-        completion_tokens: lastUsage.completion, options_count: options.length,
+        tokens: answerMeta.usage.total, prompt_tokens: answerMeta.usage.prompt,
+        completion_tokens: answerMeta.usage.completion, options_count: options.length,
         options_json: JSON.stringify(options.map(o => String(o).slice(0, 160))).slice(0, 2000),
         answer_letter: result.letter || '',
         explanation: String(answer.explanation || '').slice(0, 240)
-      });
+      }, ctx);
       return json(result);
     } catch (e) {
       console.error('solve failed:', e && e.message);
-      await insertStatsEvent(env, {
+      queueStatsEvent(env, {
         install_id: installId, event: 'answer_error', ts: Date.now(), country,
         manufacturer: dev.manufacturer, model: dev.model, android: dev.android,
         app_version: 'ios-script', mode: 'IOS',
         error: String((e && e.message) || 'error').slice(0, 100),
         question: String(payload.question || '').slice(0, 180),
-        key_index: lastKeyIndex
-      });
+        key_index: answerMeta.code
+      }, ctx);
       return json({ error: 'Server error: ' + (e && e.message ? e.message : 'unknown') }, 502);
     }
   }

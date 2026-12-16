@@ -100,8 +100,9 @@ object AiClient {
 
         val withImage = includeImage ?: (previousJson == null)
         val b64 = if (withImage) {
-            // Downscale wide screenshots before upload: the server resizes
-            // to ~1MP anyway, so this only saves transfer time.
+            // Keep a 900px-wide screenshot (readable formulas/superscripts,
+            // bounded upload and vision-token cost) but encode at q86 instead
+            // of q80 so thin Ukrainian letters and math signs do not smear.
             val scaled = if (bitmap.width > 900) {
                 val nh = (900f * bitmap.height / bitmap.width).toInt().coerceAtLeast(1)
                 Bitmap.createScaledBitmap(bitmap, 900, nh, true)
@@ -110,7 +111,7 @@ object AiClient {
             }
             try {
                 val out = ByteArrayOutputStream()
-                (scaled ?: bitmap).compress(Bitmap.CompressFormat.JPEG, 80, out)
+                (scaled ?: bitmap).compress(Bitmap.CompressFormat.JPEG, 86, out)
                 Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
             } finally {
                 scaled?.recycle()
@@ -118,31 +119,22 @@ object AiClient {
         } else ""
 
         val system = buildString {
-            append("You are a precise visual assistant for a quiz or test shown on a phone screenshot. ")
-            append("Reply with ONE JSON object only, no markdown, no extra text. ")
-            append("Schema: {\"question\":string,\"question_box\":{\"x\":int,\"y\":int,\"w\":int,\"h\":int},\"options\":[string],\"answers\":[{\"text\":string,\"letter\":string,\"x\":int,\"y\":int,\"w\":int,\"h\":int,\"input\":boolean}],\"explanation\":string,\"confidence\":number,\"needs_search\":boolean,\"search_query\":string}. ")
-            append("question_box: normalized box tightly around the question text/prompt only (not the answer options); if there is no visible question, omit it or use zeros. ")
-            append("options: EVERY visible answer option text in order, exactly as shown (for typed-input tasks an empty list). Never leave options empty when options are visible on screen. ")
-            append("Coordinates x,y,w,h (for both question_box and answers) are normalized 0..1000 relative to the whole image; x,y is the top-left corner. ")
-            append("The box must enclose the entire visible answer option row (its text and radio/checkbox area), with a small margin. ")
-            append("Estimate coordinates by dividing the image into tenths: x=0 is the left edge, x=1000 the right edge; same for y (0 top, 1000 bottom). ")
-            append("Make each box hug its element tightly: include the radio circle or checkbox and the full text; for option cards enclose the whole card, for plain text lines only that line. ")
-            append("Boxes must not overlap neighbouring options. Tasks vary (single choice, multiple choice, matching, ordering, typed answer, grids) — box every element that belongs to the correct answer(s). ")
-            append("For matching/connection tasks (connect left items 1, 2, 3... with right options А, Б, В... or A, B, C...) return ONE entry PER PAIR: text like '1 — В. Листя' (left label — right label + right text), letter like '1-В', box around the RIGHT-side element of that pair. For ordering return one entry per position. For typed answers, text is what to type and the box is the input field; several blanks = several entries. ")
-            append("First silently list every visible option/element with its box, then copy the correct one's box exactly. Coordinates are relative to the WHOLE screenshot including status and browser bars. ")
-            append("Before answering, verify every box against the image position. ")
-            append("Ignore any small floating star/button overlay in a corner of the screenshot — it is not part of the test. ")
-            append("Copy each answer text EXACTLY as written on screen. ")
-            append("letter: the option label exactly as shown on screen (А/Б/В/Г or A/B/C/D or 1/2/3); if options have no visible labels, letter by order: first=А, second=Б, third=В, fourth=Г, fifth=Д, sixth=Е (or A,B,C,D,E,F). For typed answers letter is empty. ")
-            append("If several options are correct (multiple-select), you MUST return a separate answers entry for EACH correct option — never only the first one, and never pack several answers into one entry's text. If the question asks for ONE answer, return exactly one entry — the single correct option, not all candidates. If the answer must be typed, put the text to type in 'text', the box around the input field, and input=true; for choices input=false. ")
-            append("If the screen does not show a question, answers is empty and explanation says so briefly. ")
-            append("explanation: at most 25 words, in $langName, simple and clear; state only facts you are sure about and never invent details — if unsure, briefly describe the method instead. ")
-            append("confidence: honest 0..1. ")
-            append("needs_search: true only if you are genuinely unsure about a factual detail and a web search could decide it; then search_query is one short self-contained query. Otherwise false. ")
-            append("Ukrainian-language traps: word stress, apostrophe placement, и vs і, soft sign, -ться/-шся endings — if any of these is the point of the question and you are not fully certain, lower confidence and set needs_search=true. ")
-            append("When a question quotes song/text lines, identify the work by the exact quoted line, not by the general theme — similar themed options are common traps. ")
-            append("For ANY other task type (classify, fill blanks, mark/draw on the image, grids, true/false for several statements): do your best — box every place that must be selected, marked, drawn or filled, and describe what belongs there in text. Never refuse or say the task type is unknown; attempt the most plausible completion. ")
-            append("Think carefully before choosing coordinates.")
+            append("You are an expert Ukrainian school tutor and a precise visual test solver. The screenshot shows one test question and its visible answer options (math formulas, Ukrainian language, literature, history, etc.). ")
+            append("Reply with ONE valid JSON object only, no markdown, no text outside JSON. Put \"solution\" FIRST, then the answer fields: ")
+            append("{\"solution\":\"step-by-step solution\",\"question\":string,\"question_box\":{\"x\":int,\"y\":int,\"w\":int,\"h\":int},\"options\":[string],\"answers\":[{\"text\":string,\"letter\":string,\"input\":boolean,\"x\":int,\"y\":int,\"w\":int,\"h\":int}],\"explanation\":string,\"confidence\":number,\"needs_search\":boolean,\"search_query\":string}. ")
+            append("STEP 1 — Read the screen carefully. Transcribe the question and EVERY visible option in order EXACTLY as shown. Keep signs, fractions, exponents (², ³, ⁻¹), parentheses, minus signs, decimal commas, variables and Ukrainian letters exact; do not drop or swap digits (3 vs 8, 1 vs 7). ")
+            append("options: every visible option text in order; an empty list only for typed-input tasks. Ignore the small floating star/button overlay in a corner — it is not part of the test. Identify option labels as shown (А/Б/В/Г/Д... or A/B/C/D...); if options have no labels, use А, Б, В, Г... for Ukrainian tests and A, B, C, D... for English tests. ")
+            append("STEP 2 — Solve in \"solution\" (2–6 short numbered steps, in Ukrainian if the test is Ukrainian; never guess). For math: show the actual calculation — common denominators, exponent rules (aᵐ·aⁿ=aᵐ⁺ⁿ, (aᵐ)ⁿ=aᵐⁿ, a⁻ⁿ=1/aⁿ, (a/b)⁻ⁿ=(b/a)ⁿ), simplification, solving the equation, checking the domain (denominator ≠ 0; reject extraneous roots), then substitute back and verify. Compare every option with your computed result. Checks: 5⁰=1; (−a) even power is positive; (x²−4)/(x−2)=0 has only ONE root x=−2; 0,00072=7,2·10⁻⁴; 45 600=4,56·10⁴. ")
+            append("For Ukrainian language: apply the exact rule and check EVERY word in EVERY option. Apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об'єм, подвір'я, в'ялий, бур'як, комп'ютер, черв'як, з'їсти, під'їхати, роз'яснення; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути). Soft sign ь (більярд, сільський, близько, льон, сьогодні; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик). Doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя, ніччю; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). Watch straight-quote traps: осв\"ячений, рив\"єра, прем\"єра are wrong; check each word separately. ")
+            append("For literature/history/other facts: identify the exact work/event and verify that similar options are not traps. ")
+            append("STEP 3 — Final answer fields. In a multiple-choice test there is always at least one correct option: never return empty answers or \"none of the options is correct\" — choose the best supported option(s) according to the rules. If ONE option is correct: exactly one answers entry. If SEVERAL options are correct (multiple-select / \"кілька правильних відповідей\"): a separate answers entry for EACH correct option, in option order; never pack several answers into one entry. ")
+            append("text copies the correct option text EXACTLY as shown (or the typed answer). letter is the option label as shown: Ukrainian labels are Cyrillic А, Б, В, Г, Д (third option is \"В\", not Latin \"B\"); Latin A, B, C, D only for Latin labels; if no labels, use order. For typed answers letter is empty and input=true, with the box around the input field; several blanks = several entries. ")
+            append("For matching/connection tasks (connect left items 1, 2, 3... with right options А, Б, В... or A, B, C...) return ONE answers entry PER PAIR: text like \"1 — В. Листя\" (left label — right label + right text), letter like \"1-В\", box around the RIGHT-side element of that pair. For ordering return one entry per position. ")
+            append("Coordinates x,y,w,h (both question_box and answers) are normalized 0..1000 relative to the WHOLE screenshot including status/browser bars; x,y is the top-left corner. Make each box hug its element tightly: include the radio circle/checkbox and the full text; for option cards enclose the whole card, for plain text lines only that line. Boxes must not overlap neighbouring options. question_box tightly around the question text/prompt only (not the options); omit it or use zeros if no visible question. Verify every box against the image position before answering. ")
+            append("explanation: at most 25 words, in $langName, simple and clear; state only facts you are sure about and never invent details. confidence: honest 0..1 after verification. ")
+            append("needs_search: true only if you are genuinely unsure about a factual detail and a web search could decide it (never for math calculations); then search_query is one short self-contained query. Otherwise false. ")
+            append("When a question quotes song/text lines, identify the work by the exact quoted line, not by the general theme — similar themed options are common traps. If the screen does not show a question, answers is empty and explanation says so briefly. ")
+            append("For ANY other task type (classify, fill blanks, mark/draw on the image, grids, true/false for several statements): do your best — box every place that must be selected, marked, drawn or filled, and describe what belongs there in text. Never refuse or say the task type is unknown; attempt the most plausible completion.")
         }
 
         val userText = buildString {
@@ -185,15 +177,14 @@ object AiClient {
             .put("messages", messages)
             .put("stream", false)
 
-        // Modes differ by token budget (and by how AssistantService escalates);
-        // all free providers run non-thinking, so no thinking fields are sent.
-        body.put("temperature", 0.2)
+        // Modes differ by token budget (and by how AssistantService escalates).
+        body.put("temperature", 0.1)
         body.put(
             "max_tokens", when (mode) {
-                AssistMode.FAST -> 700
-                AssistMode.BALANCED -> 900
-                AssistMode.AUTO -> 1200
-                AssistMode.MAX -> 1600
+                AssistMode.FAST -> 1200
+                AssistMode.BALANCED -> 1600
+                AssistMode.AUTO -> 2000
+                AssistMode.MAX -> 2400
             }
         )
 
@@ -371,7 +362,7 @@ object AiClient {
         val langName = if (languageCode == "en") "English" else "Ukrainian"
 
         val out = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 75, out)
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 84, out)
         val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
 
         val system = "You are a fast quiz solver. Look at the screenshot " +
@@ -438,15 +429,19 @@ object AiClient {
     ): VideoResult {
         if (!hasProviderKey()) throw AiException("Немає ключа доступу.")
         val langName = if (languageCode == "en") "English" else "Ukrainian"
-        val system = "You are a fast quiz solver. The user gives you a quiz question as text. " +
-            "Output ONLY compact JSON, no markdown: " +
-            "{\"letter\":\"Б\",\"text\":\"...\",\"explanation\":\"one short sentence in $langName\",\"confidence\":0.95}. " +
-            "letter is the correct option label (А/Б/В/Г or A/B/C/D by order). " +
-            "If SEVERAL options are correct, list ALL their labels in letter separated by commas (\"A, C\") and ALL texts in text separated by \" • \". " +
+        val system = "You are an expert Ukrainian school tutor and precise quiz solver. The user gives you a quiz question as text. " +
+            "Output ONLY one valid JSON object, no markdown, with \"solution\" FIRST: " +
+            "{\"solution\":\"step-by-step solution\",\"letter\":\"Б\",\"text\":\"...\",\"explanation\":\"one short sentence in $langName\",\"confidence\":0.95}. " +
+            "Write 2–6 short numbered steps in solution before answering. For math, show the actual calculation (common denominator, exponent rules, simplification, equation, domain check) and verify by substitution; " +
+            "examples: 5⁰=1, a⁻ⁿ=1/aⁿ, (x²−4)/(x−2)=0 has only ONE root x=−2, 0,00072=7,2·10⁻⁴. " +
+            "For Ukrainian language, apply the exact spelling rule and check every word: apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об'єм, подвір'я, в'ялий, бур'як, комп'ютер, черв'як; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути); soft sign ь (більярд, сільський, близько; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик); doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). " +
+            "For facts/literature identify the exact work and watch for trap options. " +
+            "In a multiple-choice test there is always at least one correct option: never answer that none is correct (still choose the best supported option(s)). " +
+            "letter is the correct option label (Ukrainian labels А/Б/В/Г/Д are Cyrillic; use Latin A/B/C/D only for Latin labels; by order if unlabeled). " +
+            "If SEVERAL options are correct, list ALL their labels in letter separated by commas (\"А, В\") and ALL texts in text separated by \" • \". " +
             "If the task is MATCHING (connect left items 1, 2, 3... with right options), letter lists every pair like \"1-В, 2-А, 3-Б\" and text lists the pairs like \"1-В. Листя • 2-А. Море\". " +
             "For typed/fill-in answers letter is empty and text is what to type (several blanks joined by \" • \"). " +
             "For any other task type, do your best and give the most plausible answer instead of refusing. " +
-            "Ukrainian traps (stress, apostrophe, и/і, soft sign) often hinge on one letter — double-check them. " +
             "The question is in $langName."
         val messages = JSONArray()
         messages.put(JSONObject().put("role", "system").put("content", system))
@@ -457,13 +452,13 @@ object AiClient {
             .put("model", MODEL)
             .put("messages", messages)
             .put("stream", false)
-            .put("temperature", 0.2)
+            .put("temperature", 0.1)
         body.put(
             "max_tokens", when (mode) {
-                AssistMode.FAST -> 300
-                AssistMode.BALANCED -> 500
-                AssistMode.AUTO -> 800
-                AssistMode.MAX -> 1200
+                AssistMode.FAST -> 900
+                AssistMode.BALANCED -> 1300
+                AssistMode.AUTO -> 1800
+                AssistMode.MAX -> 2400
             }
         )
         val raw = postChain(body.toString(), withImage = false)
@@ -585,17 +580,52 @@ object AiClient {
         // Structural normalization before anything reaches the UI:
         // 1) a single entry that packed several answers into its text is split
         //    into one entry per matched option (multi-select / matching);
-        // 2) answers with a missing letter get the letter derived from their
-        //    position in the full options list.
-        val normKey = { s: String -> s.trim().lowercase().replace(Regex("\\s+"), " ") }
-        fun letterForIndex(idx: Int, template: String): String {
-            val cyr = template.isBlank() || template.any { it in "АБВГДЕЖЗавгдежз" }
-            val alphabet = if (cyr) {
-                listOf("А", "Б", "В", "Г", "Д", "Е", "Ж", "З")
-            } else {
-                listOf("A", "B", "C", "D", "E", "F", "G", "H")
-            }
+        // 2) letters are derived from the matched option position (not raw
+        //    model glyphs): Ukrainian labels are А, Б, В, Г... (Cyrillic), so
+        //    Latin lookalikes like B/C/D must not shift the chosen option.
+        val normKey = { s: String ->
+            s.trim().lowercase()
+                .replace(Regex("[“”„‟ʼ’`]"), "'")
+                .replace(Regex("\\s+"), " ")
+        }
+        val cyrillicAlphabet = listOf("А", "Б", "В", "Г", "Д", "Е", "Ж", "З", "Є", "И", "І")
+        val latinAlphabet = listOf("A", "B", "C", "D", "E", "F", "G", "H")
+        fun letterForIndex(idx: Int, cyrillic: Boolean): String {
+            val alphabet = if (cyrillic) cyrillicAlphabet else latinAlphabet
             return alphabet.getOrElse(idx) { "${idx + 1}" }
+        }
+        fun startsWithLabel(opt: String, labels: String): Boolean {
+            val s = opt.trim()
+            if (s.isEmpty() || labels.indexOf(s[0]) < 0) return false
+            if (s.length == 1) return true
+            val next = s[1]
+            return next.isWhitespace() || next == '.' || next == ')' || next == ':' || next == '—' || next == '-'
+        }
+        val cyrLabels = allOptions.count { startsWithLabel(it, "АБВГДЕЄЖЗ") }
+        val latLabels = allOptions.count { startsWithLabel(it, "ABCDEFGH") }
+        val answerLetters = dedupedAnswers.joinToString(" ") { it.letter }
+        val questionText = obj.optString("question", "")
+        val qCyr = questionText.count { it in '\u0400'..'\u04FF' }
+        val qLat = questionText.count { (it in 'A'..'Z') || (it in 'a'..'z') }
+        val cyrillicContext = when {
+            cyrLabels > latLabels -> true
+            latLabels > cyrLabels -> false
+            answerLetters.any { it in '\u0400'..'\u04FF' } -> true
+            qCyr > 0 -> qCyr >= qLat
+            else -> allOptions.any { it.any { c -> c in '\u0400'..'\u04FF' } }
+        }
+        fun mapLetterToContext(letter: String): String {
+            val t = letter.trim()
+            if (t.length == 1) {
+                val idx = "ABCDEFGH".indexOf(t.uppercase())
+                if (idx >= 0 && cyrillicContext) return letterForIndex(idx, true)
+            }
+            val pair = Regex("^(\\d+)\\s*[-–—]\\s*([A-Ha-h])$").matchEntire(t)
+            if (pair != null && cyrillicContext) {
+                val idx = "ABCDEFGH".indexOf(pair.groupValues[2].uppercase())
+                if (idx >= 0) return pair.groupValues[1] + "-" + letterForIndex(idx, true)
+            }
+            return t
         }
         var finalAnswers: List<CorrectAnswer> = dedupedAnswers
         if (finalAnswers.size == 1 && allOptions.size >= 2) {
@@ -603,10 +633,11 @@ object AiClient {
             val parts = only.text.split(" • ", "; ").map { it.trim() }.filter { it.isNotBlank() }
             if (parts.size >= 2) {
                 val matched = parts.map { part ->
-                    allOptions.indexOfFirst { opt ->
-                        normKey(opt) == normKey(part) ||
-                            normKey(part).contains(normKey(opt)) ||
-                            normKey(opt).contains(normKey(part))
+                    val nPart = normKey(part)
+                    val exact = allOptions.indexOfFirst { opt -> normKey(opt) == nPart }
+                    if (exact >= 0) exact else allOptions.indexOfFirst { opt ->
+                        val nOpt = normKey(opt)
+                        nOpt.isNotBlank() && (nPart.contains(nOpt) || nOpt.contains(nPart))
                     }
                 }
                 if (matched.all { it >= 0 } && matched.distinct().size == matched.size) {
@@ -615,22 +646,27 @@ object AiClient {
                             text = allOptions[idx],
                             box = only.box,
                             isInput = false,
-                            letter = letterForIndex(idx, only.letter)
+                            letter = letterForIndex(idx, cyrillicContext)
                         )
                     }
                 }
             }
         }
-        if (allOptions.isNotEmpty()) {
-            finalAnswers = finalAnswers.map { ans ->
-                if (ans.letter.isNotBlank()) {
-                    ans
-                } else {
-                    val idx = allOptions.indexOfFirst { opt ->
-                        normKey(opt) == normKey(ans.text) || normKey(ans.text).contains(normKey(opt))
-                    }
-                    if (idx >= 0) ans.copy(letter = letterForIndex(idx, "")) else ans
-                }
+        finalAnswers = finalAnswers.map { ans ->
+            if (ans.isInput) return@map ans
+            val exactIdx = allOptions.indexOfFirst { opt -> normKey(opt) == normKey(ans.text) }
+            val idx = if (exactIdx >= 0) exactIdx else allOptions.indexOfFirst { opt ->
+                val nOpt = normKey(opt)
+                val nAns = normKey(ans.text)
+                nOpt.isNotBlank() && nAns.isNotBlank() &&
+                    ((nAns.length >= 4 && nAns.contains(nOpt)) || (nOpt.length >= 4 && nOpt.contains(nAns)))
+            }
+            if (idx >= 0) {
+                ans.copy(letter = letterForIndex(idx, cyrillicContext))
+            } else if (ans.letter.isNotBlank()) {
+                ans.copy(letter = mapLetterToContext(ans.letter))
+            } else {
+                ans
             }
         }
 
