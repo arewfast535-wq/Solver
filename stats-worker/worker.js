@@ -1962,9 +1962,9 @@ function accessDecision(access, installId, versionCode, versionName) {
     const reason = String(hit.reason || '').trim();
     return {
       blocked: true, code: 'version_blocked', version: hit.version, reason, tgChannelUrl: tg,
-      message: reason
-        ? 'Версію Solver ' + hit.version + ' заблоковано. Причина: ' + reason + '. Оновіть застосунок, щоб продовжити.'
-        : 'Версію Solver ' + hit.version + ' заблоковано адміністратором. Оновіть застосунок, щоб продовжити.'
+      // Reason is sent separately in `reason`; the Android dialog adds one
+      // "Причина: ..." line itself, so embedding it here doubled it.
+      message: 'Версію Solver ' + hit.version + ' заблоковано адміністратором. Оновіть застосунок, щоб продовжити користуватися.'
     };
   }
   if (row && row.banned) {
@@ -1991,7 +1991,11 @@ function accessDecision(access, installId, versionCode, versionName) {
 function serverAccessBlock(access, installId, versionCode, versionName) {
   const d = accessDecision(access, installId, versionCode, versionName);
   if (!d.blocked) return null;
-  return { code: d.code, message: d.message || 'Доступ обмежено адміністратором.' };
+  let message = d.message || 'Доступ обмежено адміністратором.';
+  if (d.code === 'version_blocked' && d.reason && !message.includes(d.reason)) {
+    message += ' Причина: ' + d.reason + '.';
+  }
+  return { code: d.code, message };
 }
 
 function parseTimeParam(v) {
