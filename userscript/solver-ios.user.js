@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.5.0
+// @version      0.5.1
 // @description  Плаваюча кнопка на сторінці тесту: читає питання і варіанти зі сторінки та показує літеру правильної відповіді.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*

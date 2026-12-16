@@ -719,7 +719,7 @@ class AssistantService : Service() {
                     mode != AssistMode.FAST &&
                     (result.confidence < escalateThreshold ||
                         (result.needsSearch && result.confidence < 0.92))
-                val exaKeyEarly = SettingsStore.searchKey()
+                val exaKeyEarly = if (AiClient.searchAvailable()) "gateway" else ""
                 val fallbackQueryEarly = result.searchQuery.ifBlank {
                     listOf(result.question, result.answers.joinToString(" ") { it.text })
                         .joinToString(" ")

@@ -14,6 +14,16 @@
 
 ---
 
+### 2026-12-16 — Ключі провайдерів на сервері (пул + шлюз) замість вшивання в APK
+
+- **Що:** `AiClient.kt` більше не містить жодного ключа провайдера і не звертається напряму до OpenRouter/DL.new/Kado/Packet/Vaaya/Exa. Усі запити йдуть на `STATS_URL/api/llm` (і `/api/search` для Exa) з `X-Stats-Token`; сервер обирає вільний ключ із пулу D1 `llm_keys`, ротує їх за найменшим використанням і сам ставить на паузу ключ, що віддав 429/401/403/402/мережу (cooldown з `retry-after` або до півночі UTC). Користувач не бачить помилок ключів: запит автоматично переходить на інший ключ або наступного провайдера. Додано панель «Ключі сервісів» у `/admin` (додати/вимкнути/видалити/перевірити/скинути паузу, лічильники й моделі) та пароль сайту (зберігається в D1 `control.site_password`, редагується з панелі, магістерський `ADMIN_TOKEN` завжди працює для відновлення; порожній пароль вимикає захист).
+- **Чому:** власник масово додав нові безкоштовні акаунти Gemini/Groq і хотів керувати ключами без перезбірки APK; старі ключі (OpenRouter Muse, Kado — усі забанені, Packet — модель видалена, DeepSeek1–4 — 402) більше не працюють, а нові ключі мають жорсткі ліміти (Gemini 3.1 Flash-Lite 500/день, Gemini 3 Flash Preview 20/день, Groq 100/день на ключ), тому потрібна ротація і прозорий fallback.
+- **Де:** `stats-worker/worker.js` (`/api/llm`, `/api/search`, `/api/gateway/solve`, `/api/gateway/search`, `routeLlm`, `/api/admin/control`, `renderDashboard`, `/login`), `stats-worker/schema.sql`, `stats-worker/migration4.sql`, `app/.../AiClient.kt`, `app/.../AssistantService.kt`, `app/.../SettingsStore.kt`, `app/.../Telemetry.kt`, `app/build.gradle.kts`, `worker/worker.js` (iOS-воркер тепер проксює в stats-gateway через service binding `STATS_GATEWAY`), `userscript/solver-ios.user.js` (0.5.1).
+- **Моделі:** vision — `qwen/qwen3.8-27b` (Groq) → `gemini-3.1-flash-lite` → `gemini-3-flash-preview` → `deepseek/deepseek-v4.1-flash-1017` (DL.new) → `google/gemma-4-26b-a4b-it:free` (Vaaya); текст — `openai/gpt-oss-120b` → `gemini-3.1-flash-lite` → `qwen/qwen3.8-27b` → `gpt-oss-20b` → DL.new → Vaaya → `gemini-3-flash-preview`. Обрано за бенчмарками на 8–9 синтетичних шкільних скріншотах: Groq Qwen 8/8, ~1.0 с; Gemini 3 Flash Preview 9/9 (але 20/день на ключ, тому другий ешелон); Gemini 3.1 Flash-Lite 7–8/9, ~2–8 с; DL.new стабільний, але ~3–9 с.
+- **Нюанс:** старі секрети провайдерів у Cloudflare видалені; `worker/worker.js` для iOS викликає stats-worker через service binding (прямий fetch на сусідній workers.dev у тому ж акаунті повертав Cloudflare error 1042 / 404).
+
+---
+
 ### 2026-12-15 — iOS userscript 0.5.0: «рідке скло», автоприховування і читабельний Ghost Mode
 
 - **Що:** `userscript/solver-ios.user.js` переписано візуально (скляна кнопка з іскрою, liquid-glass панель налаштувань, SVG-іконки, українські підписи). Додано налаштування автоприховування відповіді (0/10/25/60 с, типово 10 с). У Ghost Mode під час відповіді кнопка стає нейтральною скляною пігулкою з прозорістю ≥72% і не показує тост/підсвічування, а після автоприховування повертається до вибраної прозорості (5–100%). Провайдери — сітка 2×2; поля підключення ховаються для сервера Solver.

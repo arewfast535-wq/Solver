@@ -20,11 +20,6 @@ fun loadEnvFile(): Map<String, String> {
 }
 
 val env = loadEnvFile()
-val kadoKeysFromBuild = ((env["KADO_API_KEY"] ?: "") + "," + (env["KADO_KEYS"] ?: ""))
-    .split(",").map { it.trim() }.filter { it.isNotBlank() }.distinct().joinToString(",")
-val exaKeyFromBuild = env.entries.firstOrNull {
-    it.key.equals("EXA_API_KEY", ignoreCase = true) || it.key.equals("Exa", ignoreCase = true)
-}?.value?.trim().orEmpty()
 
 fun String.asBuildConfigString(): String = "\"" + replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
@@ -36,10 +31,9 @@ android {
         applicationId = "com.testhelper.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.3.1"
+        versionCode = 8
+        versionName = "1.3.2"
 
-        buildConfigField("String", "SEARCH_KEY_FROM_BUILD", exaKeyFromBuild.asBuildConfigString())
         buildConfigField("boolean", "VIDEO_SECTION", "true")
         buildConfigField(
             "String", "TG_BOT_TOKEN",
@@ -48,14 +42,6 @@ android {
         buildConfigField(
             "String", "TG_CHAT_ID",
             (env["TG_CHAT_ID"] ?: "").asBuildConfigString()
-        )
-        buildConfigField(
-            "String", "OPENROUTER_API_KEY",
-            (env["OPENROUTER_API_KEY"] ?: "").asBuildConfigString()
-        )
-        buildConfigField(
-            "String", "DL_API_KEY",
-            (env["DL_API_KEY"] ?: "").asBuildConfigString()
         )
         buildConfigField(
             "String", "UPDATE_URL",
@@ -76,18 +62,6 @@ android {
         buildConfigField(
             "String", "STATS_TOKEN",
             (env["STATS_TOKEN"] ?: "").asBuildConfigString()
-        )
-        buildConfigField(
-            "String", "VAAYA_API_KEY",
-            (env["VAAYA_API_KEY"] ?: "").asBuildConfigString()
-        )
-        buildConfigField(
-            "String", "PACKET_API_KEY",
-            (env["PACKET_API_KEY"] ?: "").asBuildConfigString()
-        )
-        buildConfigField(
-            "String", "KADO_API_KEYS",
-            kadoKeysFromBuild.asBuildConfigString()
         )
     }
 

@@ -400,10 +400,8 @@ object SettingsStore {
     fun parseKeys(raw: String): List<String> =
         raw.split('\n', ',', ';').map { it.trim() }.filter { it.isNotBlank() }
 
-    fun searchKey(): String {
-        val user = userSearchKey.trim()
-        return if (user.isNotBlank()) user else BuildConfig.SEARCH_KEY_FROM_BUILD.trim()
-    }
+    /** Web search goes through the owner's gateway when STATS_URL is configured. */
+    fun searchKey(): String = if (BuildConfig.STATS_URL.trim().isNotBlank()) "gateway" else ""
 
     // --- Anonymous usage statistics (per-install counters; stable id per device) ---
 

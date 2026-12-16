@@ -23,10 +23,10 @@ const ALLOWED_EVENTS = new Set([
   'setting_change', 'settings_snapshot'
 ]);
 
-function json(obj, status) {
+function json(obj, status, extraHeaders) {
   return new Response(JSON.stringify(obj), {
     status: status || 200,
-    headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }
+    headers: Object.assign({ 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }, extraHeaders || {})
   });
 }
 
@@ -93,7 +93,10 @@ async function loadEvents(env) {
 
 // ---------- Access control (bans, limits, force-update, kill switch) ----------
 const memoryAccess = {
-  control: { minVersionCode: 1, killSwitch: false, message: '', tgChannelUrl: 'https://t.me/qrewsolver' },
+  control: {
+    minVersionCode: 1, killSwitch: false, message: '', tgChannelUrl: 'https://t.me/qrewsolver',
+    sitePassword: ''
+  },
   bans: new Map()
 };
 
@@ -124,8 +127,10 @@ async function loadAccessControl(env) {
       };
     } catch { /* tables may not exist yet (migration3 not run) */ }
   }
+  const ctl = { ...memoryAccess.control };
+  delete ctl.sitePassword;
   return {
-    control: { ...memoryAccess.control },
+    control: ctl,
     bans: Array.from(memoryAccess.bans.values()).sort((a, b) => b.updatedAt - a.updatedAt)
   };
 }
@@ -143,6 +148,22 @@ async function setControlValue(env, key, value) {
   if (key === 'kill_switch') memoryAccess.control.killSwitch = value === '1';
   if (key === 'gate_message') memoryAccess.control.message = value;
   if (key === 'tg_channel_url') memoryAccess.control.tgChannelUrl = value;
+  if (key === 'site_password') memoryAccess.control.sitePassword = value;
+}
+
+// Site password lives in D1 control.site_password (editable from the dashboard)
+// or in the optional SITE_PASSWORD secret. Empty = login falls back to
+// ADMIN_TOKEN only. Never included in /api/summary or the dashboard HTML.
+async function getSitePassword(env) {
+  const fromEnv = (env.SITE_PASSWORD || '').trim();
+  if (fromEnv) return fromEnv;
+  if (env.DB) {
+    try {
+      const row = await env.DB.prepare("SELECT value FROM control WHERE key = 'site_password'").first();
+      if (row && row.value) return String(row.value).trim();
+    } catch { /* table may not exist yet */ }
+  }
+  return String(memoryAccess.control.sitePassword || '').trim();
 }
 
 async function upsertUserAccess(env, installId, patch) {
@@ -275,6 +296,472 @@ async function loadProviderLimits(env) {
   return out;
 }
 
+// ---------- Server-side LLM key pool + gateway (/api/llm, /api/search) ----------
+// Keys live in D1 `llm_keys` and are managed from the /admin dashboard; the
+// apps never bundle provider keys. Requests rotate across keys transparently:
+// a key that is disabled, cooling down (quota/auth), or over its daily limit
+// is skipped and the next key/provider answers without surfacing an error.
+
+const memoryKeys = [];
+let memoryKeyNextId = 1;
+
+const KEY_PROVIDERS = {
+  gemini: {
+    label: 'Google Gemini', code: 96, hint: 'AQ....',
+    endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+    dailyLimits: { 'gemini-3.1-flash-lite': 500, 'gemini-3-flash-preview': 20 }
+  },
+  groq: {
+    label: 'Groq', code: 97, hint: 'gsk_...',
+    endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+    dailyLimits: { 'qwen/qwen3.8-27b': 100, 'openai/gpt-oss-120b': 100, 'openai/gpt-oss-20b': 100 }
+  },
+  dlnew: {
+    label: 'DL.new', code: 95, hint: 'dl.new key',
+    endpoint: 'https://api.dl.new/v1/chat/completions',
+    dailyLimits: {}
+  },
+  vaaya: {
+    label: 'Vaaya', code: 91, hint: 'vaaya key',
+    endpoint: 'https://vaaya.ai/api/llm/v1/chat/completions',
+    dailyLimits: {}
+  },
+  exa: { label: 'Exa (веб-пошук)', code: 0, searchOnly: true, hint: 'exa key' }
+};
+
+// Order tried for a request. Every provider/model passes through all its keys
+// before the chain moves to the next entry.
+const VISION_CHAIN = [
+  ['groq', 'qwen/qwen3.8-27b'],
+  ['gemini', 'gemini-3.1-flash-lite'],
+  ['gemini', 'gemini-3-flash-preview'],
+  ['dlnew', 'deepseek/deepseek-v4.1-flash-1017'],
+  ['vaaya', 'google/gemma-4-26b-a4b-it:free']
+];
+const TEXT_CHAIN = [
+  ['groq', 'openai/gpt-oss-120b'],
+  ['gemini', 'gemini-3.1-flash-lite'],
+  ['groq', 'qwen/qwen3.8-27b'],
+  ['groq', 'openai/gpt-oss-20b'],
+  ['dlnew', 'deepseek/deepseek-v4.1-flash-1017'],
+  ['vaaya', 'deepseek/deepseek-v4-flash:free'],
+  ['gemini', 'gemini-3-flash-preview']
+];
+const MAX_GATEWAY_ATTEMPTS = 12;
+const GATEWAY_DEADLINE_MS = 28000;
+
+function todayUtcKey() { return new Date().toISOString().slice(0, 10); }
+
+function maskKey(k) {
+  const s = String(k || '');
+  if (s.length <= 12) return s.slice(0, 3) + '…' + s.slice(-2);
+  return s.slice(0, 7) + '…' + s.slice(-4);
+}
+
+function parseModelUsage(json) {
+  try {
+    const o = JSON.parse(json || '{}');
+    if (o && o.date === todayUtcKey() && o.models && typeof o.models === 'object') return o.models;
+  } catch { /* ignore */ }
+  return {};
+}
+
+function modelUsageJson(entry, models) {
+  return JSON.stringify({ date: todayUtcKey(), models: models || {} });
+}
+
+async function loadAllKeys(env) {
+  if (env.DB) {
+    try {
+      const { results } = await env.DB.prepare('SELECT * FROM llm_keys ORDER BY id').all();
+      return results || [];
+    } catch { return []; }
+  }
+  return memoryKeys.slice();
+}
+
+async function addKeyRow(env, provider, label, apiKey) {
+  const now = Date.now();
+  const cleanLabel = str(label, 60);
+  if (env.DB) {
+    await env.DB.prepare(
+      'INSERT INTO llm_keys (provider, label, api_key, enabled, created_at) VALUES (?, ?, ?, 1, ?) ' +
+      'ON CONFLICT(provider, api_key) DO UPDATE SET enabled = 1, label = excluded.label'
+    ).bind(provider, cleanLabel, apiKey, now).run();
+    return;
+  }
+  const existing = memoryKeys.find(k => k.provider === provider && k.api_key === apiKey);
+  if (existing) { existing.enabled = 1; existing.label = cleanLabel; return; }
+  memoryKeys.push({
+    id: memoryKeyNextId++, provider, label: cleanLabel, api_key: apiKey, enabled: 1, created_at: now,
+    cooldown_until: 0, cooldown_reason: '', last_used_ts: 0, last_ok_ts: 0, last_error_ts: 0,
+    last_error: '', success_count: 0, error_count: 0, usage_date: '', usage_count: 0,
+    model_usage: '', tokens_in: 0, tokens_out: 0
+  });
+}
+
+async function deleteKeyRow(env, id) {
+  if (env.DB) {
+    await env.DB.prepare('DELETE FROM llm_keys WHERE id = ?').bind(id).run();
+    return;
+  }
+  const i = memoryKeys.findIndex(k => k.id === id);
+  if (i >= 0) memoryKeys.splice(i, 1);
+}
+
+async function patchKeyRow(env, id, patch) {
+  if (env.DB) {
+    const cols = Object.keys(patch);
+    if (!cols.length) return;
+    const sql = 'UPDATE llm_keys SET ' + cols.map(c => c + ' = ?').join(', ') + ' WHERE id = ?';
+    await env.DB.prepare(sql).bind(...cols.map(c => patch[c]), id).run();
+    return;
+  }
+  const row = memoryKeys.find(k => k.id === id);
+  if (row) Object.assign(row, patch);
+}
+
+async function recordKeySuccess(env, row, durationMs, usage, inputLen) {
+  const now = Date.now();
+  const today = todayUtcKey();
+  const models = parseModelUsage(row.model_usage);
+  const model = row._model || '';
+  if (model) models[model] = (models[model] || 0) + 1;
+  const usageCount = row.usage_date === today ? (row.usage_count || 0) + 1 : 1;
+  await patchKeyRow(env, row.id, {
+    last_used_ts: now, last_ok_ts: now,
+    success_count: (row.success_count || 0) + 1,
+    cooldown_until: 0, cooldown_reason: '',
+    usage_date: today, usage_count: usageCount,
+    model_usage: modelUsageJson(row, models),
+    tokens_in: (row.tokens_in || 0) + (usage.prompt_tokens || 0),
+    tokens_out: (row.tokens_out || 0) + (usage.completion_tokens || 0),
+    last_error: ''
+  });
+}
+
+async function recordKeyFailure(env, row, reason, cooldownMs, errorText, disable) {
+  const now = Date.now();
+  const patch = {
+    last_used_ts: now, last_error_ts: now,
+    error_count: (row.error_count || 0) + 1,
+    last_error: str(errorText, 240),
+    cooldown_until: now + Math.max(0, cooldownMs || 0),
+    cooldown_reason: str(reason, 40)
+  };
+  if (disable) patch.enabled = 0;
+  await patchKeyRow(env, row.id, patch);
+}
+
+function parseRetryDelayMs(text, headers) {
+  try {
+    if (headers) {
+      const ra = headers.get('retry-after') || headers.get('Retry-After');
+      if (ra) {
+        const n = parseFloat(ra);
+        if (isFinite(n)) return n * 1000;
+      }
+    }
+  } catch { /* ignore */ }
+  const s = String(text || '');
+  // Gemini details: "retryDelay": "67131s"
+  let m = s.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/);
+  if (m) return Math.round(parseFloat(m[1]) * 1000);
+  // Gemini text: "Please retry in 18h38m51.44s"
+  m = s.match(/retry in ([0-9dhms.]+)/i) || s.match(/try again in ([0-9dhms.]+)/i);
+  if (m) {
+    let ms = 0, matchedAny = false;
+    for (const part of m[1].matchAll(/(\d+(?:\.\d+)?)(d|h|m|s)/gi)) {
+      matchedAny = true;
+      const v = parseFloat(part[1]);
+      const unit = part[2].toLowerCase();
+      ms += v * (unit === 'd' ? 86400000 : unit === 'h' ? 3600000 : unit === 'm' ? 60000 : 1000);
+    }
+    if (matchedAny && ms > 0) return Math.round(ms);
+  }
+  return 0;
+}
+
+function nextUtcMidnightMs() {
+  const d = new Date();
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+}
+
+function extractFirstJsonObject(raw) {
+  const cleaned = String(raw || '').replace(/```json/gi, '').replace(/```/g, '').trim();
+  let from = 0;
+  while (true) {
+    const start = cleaned.indexOf('{', from);
+    if (start < 0) return null;
+    let depth = 0, inString = false, escaped = false;
+    for (let i = start; i < cleaned.length; i++) {
+      const c = cleaned[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (c === '\\') escaped = true;
+        else if (c === '"') inString = false;
+      } else if (c === '"') inString = true;
+      else if (c === '{') depth++;
+      else if (c === '}') {
+        depth--;
+        if (depth === 0) {
+          const candidate = cleaned.slice(start, i + 1);
+          try { JSON.parse(candidate); return candidate; } catch { /* keep scanning */ }
+          break;
+        }
+      }
+    }
+    from = start + 1;
+  }
+}
+
+function upstreamBody(provider, model, incoming, hasImage) {
+  const body = {
+    model,
+    messages: incoming.messages,
+    stream: false,
+    temperature: typeof incoming.temperature === 'number' ? incoming.temperature : 0.2
+  };
+  let maxTokens = parseInt(incoming.max_tokens, 10) || 0;
+  body.thinking = { type: 'disabled' };
+  if (provider === 'dlnew') {
+    maxTokens = Math.max(maxTokens, 1600);
+  } else if (provider === 'gemini') {
+    delete body.thinking;
+    body.response_format = { type: 'json_object' };
+    body.reasoning_effort = 'none';
+    maxTokens = Math.max(maxTokens, 1400);
+  } else if (provider === 'groq') {
+    delete body.thinking;
+    body.response_format = { type: 'json_object' };
+    if (model.startsWith('openai/gpt-oss')) body.reasoning_effort = 'low';
+    maxTokens = Math.max(maxTokens, hasImage ? 1400 : 700);
+  } else if (provider === 'vaaya') {
+    maxTokens = Math.max(maxTokens, hasImage ? 900 : 500);
+  }
+  body.max_tokens = maxTokens;
+  return body;
+}
+
+function attemptTimeoutMs(provider, model) {
+  if (provider === 'gemini' && model === 'gemini-3-flash-preview') return 12000;
+  if (provider === 'dlnew') return 15000;
+  return 9000;
+}
+
+/**
+ * Sends the incoming OpenAI-style request through the provider/key chain.
+ * Returns { provider, model, keyId, content, usage, finish } or throws.
+ */
+async function routeLlm(env, incoming, excludeIds) {
+  const hasImage = JSON.stringify(incoming.messages || []).includes('"image_url"');
+  const chain = hasImage ? VISION_CHAIN : TEXT_CHAIN;
+  const exclude = excludeIds instanceof Set ? excludeIds : new Set();
+  const started = Date.now();
+  let attempts = 0;
+  let lastError = 'Сервіс тимчасово недоступний. Спробуйте ще раз.';
+
+  const allRows = await loadAllKeys(env);
+  for (const [provider, model] of chain) {
+    const cfg = KEY_PROVIDERS[provider];
+    if (!cfg) continue;
+    if (exclude.has(provider + ':' + model)) continue;
+    const rows = allRows.filter(r =>
+      r.provider === provider && r.enabled && !exclude.has(r.id));
+    if (!rows.length) continue;
+    const limit = cfg.dailyLimits && cfg.dailyLimits[model] ? cfg.dailyLimits[model] : 0;
+    const now = Date.now();
+    const today = todayUtcKey();
+    // Balance: least used today first, then least recently used.
+    const candidates = rows
+      .filter(r => (r.cooldown_until || 0) <= now)
+      .filter(r => {
+        if (!limit) return true;
+        const used = r.usage_date === today ? parseModelUsage(r.model_usage)[model] || 0 : 0;
+        return used < limit;
+      })
+      .sort((a, b) => {
+        const ua = a.usage_date === today ? (a.usage_count || 0) : 0;
+        const ub = b.usage_date === today ? (b.usage_count || 0) : 0;
+        return ua - ub || (a.last_used_ts || 0) - (b.last_used_ts || 0);
+      });
+
+    for (const row of candidates) {
+      if (attempts >= MAX_GATEWAY_ATTEMPTS) return { error: lastError };
+      if (Date.now() - started > GATEWAY_DEADLINE_MS) return { error: lastError };
+      attempts++;
+      row._model = model;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), attemptTimeoutMs(provider, model));
+      const t0 = Date.now();
+      try {
+        const resp = await fetch(cfg.endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + row.api_key },
+          body: JSON.stringify(upstreamBody(provider, model, incoming, hasImage)),
+          signal: controller.signal
+        });
+        const text = await resp.text();
+        const ms = Date.now() - t0;
+        if (!resp.ok) {
+          const detail = text.replace(/\s+/g, ' ').slice(0, 220);
+          let cooldown = 5 * 60 * 1000;
+          let reason = 'error';
+          if (resp.status === 401 || resp.status === 403) { cooldown = 24 * 3600 * 1000; reason = 'auth'; }
+          else if (resp.status === 404) { cooldown = 12 * 3600 * 1000; reason = 'model'; }
+          else if (resp.status === 402) { cooldown = nextUtcMidnightMs() - Date.now(); reason = 'quota'; }
+          else if (resp.status === 429) {
+            reason = 'quota';
+            cooldown = parseRetryDelayMs(text, resp.headers) || (60 * 1000);
+            if (/per day|PerDay|daily|RPD|TPD/i.test(text) && cooldown < 3600 * 1000) {
+              cooldown = Math.max(cooldown, nextUtcMidnightMs() - Date.now());
+            }
+            cooldown = Math.min(Math.max(cooldown, 20 * 1000), 36 * 3600 * 1000);
+          } else if (resp.status === 400) { cooldown = 2 * 60 * 1000; reason = 'bad_request'; }
+          await recordKeyFailure(env, row, reason, cooldown, `${resp.status} ${detail}`, false);
+          lastError = 'Сервіс тимчасово недоступний. Спробуйте ще раз.';
+          // Model-level refusal (renamed/removed model, or request shape the
+          // provider rejects): skip the remaining keys of this provider+model
+          // and fall through to the next link of the chain. Per-key limits
+          // (429) and auth errors only pause that single key.
+          if (reason === 'model' || reason === 'bad_request') {
+            exclude.add(provider + ':' + model);
+            break;
+          }
+          continue;
+        }
+        let data;
+        try { data = JSON.parse(text); } catch {
+          await recordKeyFailure(env, row, 'bad_json', 5 * 60 * 1000, 'invalid upstream JSON', false);
+          continue;
+        }
+        const msg = data.choices && data.choices[0] && data.choices[0].message;
+        const content = (msg && (msg.content || msg.reasoning_content)) || '';
+        if (!content || !extractFirstJsonObject(content)) {
+          const finish = (data.choices && data.choices[0] && data.choices[0].finish_reason) || '';
+          await recordKeyFailure(env, row, 'unparseable', 2 * 60 * 1000,
+            `unparseable answer (${finish}): ` + String(content).replace(/\s+/g, ' ').slice(0, 120), false);
+          if (finish === 'length') { exclude.add(provider + ':' + model); break; }
+          continue;
+        }
+        const usage = data.usage || {};
+        await recordKeySuccess(env, row, ms, usage, 0);
+        return {
+          provider, model, keyId: row.id, content,
+          usage, finish: (data.choices[0] && data.choices[0].finish_reason) || 'stop'
+        };
+      } catch (e) {
+        const aborted = e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')));
+        await recordKeyFailure(env, row, aborted ? 'timeout' : 'network', 3 * 60 * 1000,
+          aborted ? 'timeout' : String((e && e.message) || e), false);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+  return { error: lastError };
+}
+
+function publicKeyRow(r) {
+  const cfg = KEY_PROVIDERS[r.provider] || { label: r.provider };
+  const now = Date.now();
+  const today = todayUtcKey();
+  const models = parseModelUsage(r.model_usage);
+  const usageToday = r.usage_date === today ? (r.usage_count || 0) : 0;
+  let status = 'ready';
+  if (!r.enabled) status = 'disabled';
+  else if ((r.cooldown_until || 0) > now) status = 'cooldown';
+  return {
+    id: r.id, provider: r.provider, providerLabel: cfg.label || r.provider,
+    label: r.label || '', masked: maskKey(r.api_key), status,
+    cooldownUntil: r.cooldown_until || 0, cooldownReason: r.cooldown_reason || '',
+    usageToday, modelsText: Object.entries(models).map(([m, c]) => m.replace(/^.*\//, '') + ': ' + c).join(' · '),
+    lastUsedTs: r.last_used_ts || 0, lastOkTs: r.last_ok_ts || 0,
+    lastErrorTs: r.last_error_ts || 0, lastError: r.last_error || '',
+    successCount: r.success_count || 0, errorCount: r.error_count || 0,
+    tokensIn: r.tokens_in || 0, tokensOut: r.tokens_out || 0
+  };
+}
+
+async function publicKeyPool(env) {
+  const rows = await loadAllKeys(env);
+  return rows.map(publicKeyRow);
+}
+
+async function testKeyRow(env, row) {
+  const t0 = Date.now();
+  const cfg = KEY_PROVIDERS[row.provider];
+  try {
+    if (row.provider === 'gemini') {
+      const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?key=' + encodeURIComponent(row.api_key),
+        { signal: AbortSignal.timeout(12000) });
+      const text = await r.text();
+      const count = r.ok ? ((JSON.parse(text).models || []).length) : 0;
+      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail: r.ok ? `доступно моделей: ${count}` : text.replace(/\s+/g, ' ').slice(0, 160) };
+    }
+    if (row.provider === 'groq') {
+      const r = await fetch('https://api.groq.com/openai/v1/models', { headers: { Authorization: 'Bearer ' + row.api_key }, signal: AbortSignal.timeout(12000) });
+      const text = await r.text();
+      const count = r.ok ? ((JSON.parse(text).data || []).length) : 0;
+      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail: r.ok ? `доступно моделей: ${count}` : text.replace(/\s+/g, ' ').slice(0, 160) };
+    }
+    if (row.provider === 'dlnew') {
+      const r = await fetch('https://api.dl.new/v1/models', { headers: { Authorization: 'Bearer ' + row.api_key }, signal: AbortSignal.timeout(12000) });
+      const text = await r.text();
+      const count = r.ok ? ((JSON.parse(text).data || []).length) : 0;
+      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail: r.ok ? `доступно моделей: ${count}` : text.replace(/\s+/g, ' ').slice(0, 160) };
+    }
+    if (row.provider === 'exa') {
+      const r = await fetch('https://api.exa.ai/search', {
+        method: 'POST', headers: { 'x-api-key': row.api_key, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: 'test', numResults: 1 }), signal: AbortSignal.timeout(12000)
+      });
+      const text = await r.text();
+      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail: r.ok ? 'пошук працює' : text.replace(/\s+/g, ' ').slice(0, 160) };
+    }
+    return { ok: false, status: 0, ms: 0, detail: 'Невідомий провайдер' };
+  } catch (e) {
+    return { ok: false, status: 0, ms: Date.now() - t0, detail: String((e && e.message) || e).slice(0, 160) };
+  }
+}
+
+async function searchViaPool(env, query, numResults) {
+  const rows = (await loadAllKeys(env)).filter(r => r.provider === 'exa' && r.enabled && (r.cooldown_until || 0) <= Date.now());
+  if (!rows.length) return { error: 'Пошук тимчасово недоступний.' };
+  rows.sort((a, b) => (a.last_used_ts || 0) - (b.last_used_ts || 0));
+  let lastErr = 'Пошук тимчасово недоступний.';
+  for (const row of rows.slice(0, 4)) {
+    try {
+      const resp = await fetch('https://api.exa.ai/search', {
+        method: 'POST',
+        headers: { 'x-api-key': row.api_key, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query, numResults: numResults || 2, type: 'auto', contents: { highlights: true } }),
+        signal: AbortSignal.timeout(12000)
+      });
+      const text = await resp.text();
+      if (resp.ok) {
+        const now = Date.now();
+        await patchKeyRow(env, row.id, {
+          last_used_ts: now, last_ok_ts: now,
+          success_count: (row.success_count || 0) + 1,
+          usage_date: todayUtcKey(), usage_count: row.usage_date === todayUtcKey() ? (row.usage_count || 0) + 1 : 1
+        });
+        return { data: JSON.parse(text) };
+      }
+      if (resp.status === 429) {
+        const cd = parseRetryDelayMs(text, resp.headers) || 5 * 60 * 1000;
+        await recordKeyFailure(env, row, 'quota', cd, '429 ' + text.replace(/\s+/g, ' ').slice(0, 160), false);
+        continue;
+      }
+      await recordKeyFailure(env, row, 'error', 5 * 60 * 1000, resp.status + ' ' + text.replace(/\s+/g, ' ').slice(0, 160), false);
+      lastErr = 'Пошук тимчасово недоступний.';
+    } catch (e) {
+      await recordKeyFailure(env, row, 'network', 2 * 60 * 1000, String((e && e.message) || e), false);
+    }
+  }
+  return { error: lastErr };
+}
+
 function accessDecision(access, installId, versionCode) {
   const ctl = access.control || {};
   const row = (access.bans || []).find(b => b.installId === installId) || null;
@@ -357,6 +844,8 @@ function providerGroup(k) {
   if (k === 93) return { id: 'openrouter', label: 'OpenRouter Muse (free)' };
   if (k === 94) return { id: 'gptoss', label: 'Vaaya GPT-OSS (free)' };
   if (k === 95) return { id: 'dlnew', label: 'DL.new DeepSeek (free)' };
+  if (k === 96) return { id: 'gemini', label: 'Google Gemini (free)' };
+  if (k === 97) return { id: 'groq', label: 'Groq (free)' };
   if (typeof k === 'number' && k >= 0 && k <= 15) return { id: 'legacy', label: 'Старий основний шлюз' };
   return { id: 'service', label: 'Службові та старі записи' };
 }
@@ -506,7 +995,7 @@ function summarize(events) {
   }
 
   // Key health: healthy when it answered recently without fresh errors.
-  const providerOrder = ['openrouter', 'kado', 'packet', 'vaaya', 'gptoss', 'legacy', 'service'];
+  const providerOrder = ['groq', 'gemini', 'dlnew', 'openrouter', 'kado', 'packet', 'vaaya', 'gptoss', 'legacy', 'service'];
   const keysHealth = Array.from(keyStats.values()).map(ks => {
     let status = 'unknown';
     if (ks.key === 'legacy') status = 'closed';
@@ -917,10 +1406,13 @@ function renderDashboard(s, token) {
   };
 
   const providerInfo = {
+    'Groq (free)': 'Текст і картинки (Qwen 3.8 27B) + текст (GPT-OSS). Безкоштовні ключі в пулі на сервері, ротація автоматична.',
+    'Google Gemini (free)': 'Текст і картинки. Gemini 3.1 Flash-Lite (500 запитів/день на ключ) і Gemini 3 Flash Preview (20/день).',
     'OpenRouter Muse (free)': 'Текст і картинки. Безкоштовна акція до 16 грудня — зараз основний сервіс.',
     'Kado (free)': 'Текст і картинки. Запасний сервіс, денний ліміт на кожний ключ, ключі ходять по черзі.',
     'Packet (free)': 'Тільки текст, картинки не розуміє. Безкоштовний до 16 грудня.',
-    'Vaaya (free)': 'Запасний: Gemma — картинки, DeepSeek — текст.',
+    'Vaaya (free)': 'Запасний: Gemma — картинки, DeepSeek — текст. Денний ліміт на акаунт.',
+    'DL.new DeepSeek (free)': 'Текст і картинки. DeepSeek v4.1 Flash, тижнева квота на ключ.',
     'Vaaya GPT-OSS (free)': 'Запасний текстовий, спрацьовує лише при відмові Vaaya.',
     'Старий основний шлюз': 'Колишній сервіс (zro), усі його ключі 1–4 обʼєднано в цей рядок. Закритий, лишився для історії.',
     'Службові та старі записи': 'Не сервіс: сценарні відповіді відео та записи до розділення провайдерів в статистиці.'
@@ -950,9 +1442,43 @@ function renderDashboard(s, token) {
     }
     if (k.key === 'packet') return 'Безкоштовний період до 16 грудня, залишок невідомий';
     if (k.key === 'vaaya' || k.key === 'gptoss') return 'Ліміт 30 запитів/хв, залишок у хвилині не показується';
+    if (k.key === 'gemini') return 'Пул ключів на сервері, ротація автоматична (500/20 запитів на день на ключ)';
+    if (k.key === 'groq') return 'Пул ключів на сервері, ротація автоматична (100 запитів на день на ключ)';
+    if (k.key === 'dlnew') return 'Пул ключів на сервері, тижнева квота на ключ';
     return '—';
   };
 
+  const KEY_PROVIDERS_PUBLIC_JSON = Object.fromEntries(
+    Object.entries(KEY_PROVIDERS).filter(([id, p]) => !p.searchOnly).map(([id, p]) => [id, { label: p.label, hint: p.hint || '' }])
+  );
+  const pool = s.keyPool || [];
+  const poolStatusBadge = k => {
+    const map = {
+      ready: ['Готовий', '#4ADE80', 'rgba(74,222,128,.13)'],
+      cooldown: ['Пауза', '#FBBF24', 'rgba(251,191,36,.13)'],
+      disabled: ['Вимкнено', '#94A3B8', 'rgba(148,163,184,.13)']
+    };
+    const [label, color, bg] = map[k.status] || map.disabled;
+    return `<span class="badge" style="color:${color};background:${bg};border-color:${color}44">${label}</span>`;
+  };
+  const poolRows = pool.map(k => `<tr>
+    <td><b>${esc(k.providerLabel)}</b><br><span class="muted">${esc(k.label || '—')} · <span class="mono">${esc(k.masked)}</span></span></td>
+    <td>${poolStatusBadge(k)}${k.status === 'cooldown' && k.cooldownUntil ? '<br><span class="muted">до ' + esc(fmtTime(k.cooldownUntil)) + (k.cooldownReason ? ' · ' + esc(k.cooldownReason) : '') + '</span>' : ''}</td>
+    <td class="num">${k.usageToday}</td>
+    <td class="muted">${esc(k.modelsText || '—')}</td>
+    <td class="num">${k.successCount} / ${k.errorCount}</td>
+    <td class="num">${(k.tokensIn + k.tokensOut).toLocaleString('uk-UA')}</td>
+    <td>${fmtTime(k.lastOkTs)}</td>
+    <td class="muted">${esc(k.lastError || '—')}</td>
+    <td class="acts">
+      <button class="mini ghost" onclick="keyAction({action:'test_key',id:${k.id}})">Тест</button>
+      <button class="mini ghost" onclick="keyAction({action:'toggle_key',id:${k.id},enabled:${k.status === 'disabled' ? 'true' : 'false'}})">${k.status === 'disabled' ? 'Увімкнути' : 'Вимкнути'}</button>
+      <button class="mini ghost" onclick="keyAction({action:'reset_key',id:${k.id}})">Скинути паузу</button>
+      <button class="mini danger" onclick="if(confirm('Видалити ключ?'))keyAction({action:'delete_key',id:${k.id}})">Видалити</button>
+    </td>
+  </tr>`).join('');
+  const providerOptions = Object.entries(KEY_PROVIDERS_PUBLIC_JSON).map(([id, p]) =>
+    `<option value="${esc(id)}">${esc(p.label)} (${esc(id)}) — ${esc(p.hint || '')}</option>`).join('');
   const keyRows = visibleProviders.map(k => `<tr>
     <td><b>${esc(k.label)}</b> ${statusBadge(k.status)}<br><span class="muted">${esc(providerDesc(k.label))}</span></td>
     <td class="num">${k.success}</td><td class="num">${k.errors}</td>
@@ -1152,6 +1678,7 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
     <a href="#overview">Огляд</a>
     <a href="#devices">Пристрої</a>
     <a href="#access">Доступ</a>
+    <a href="#keypool">Ключі</a>
     <a href="#providers">Сервіси</a>
     <a href="#details">Налаштування та зміни</a>
   </nav>
@@ -1220,6 +1747,37 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
     </table></div>
   </div>
 
+  <h2 id="keypool">Ключі сервісів (пул на сервері)</h2>
+  <div class="panel">
+    <div class="muted" style="line-height:1.55;margin-bottom:8px">Ці ключі зберігаються в базі Cloudflare і підставляються у відповіді <b>без оновлення застосунку</b>. Мобільний застосунок більше не містить ключів провайдерів: він звертається до цього сервера, а сервер сам обирає вільний ключ. Якщо ключ вичерпав ліміт або відпав — він тимчасово ставиться на паузу, а запит автоматично йде на наступний ключ (користувач нічого не помічає).</div>
+    <div class="acform">
+      <label>Провайдер</label>
+      <select id="keyProvider">${providerOptions}</select>
+      <label>Підпис</label>
+      <input id="keyLabel" type="text" placeholder="напр. акаунт 3" style="width:150px">
+      <label>Ключ</label>
+      <input id="keyValue" type="text" placeholder="вставте ключ" style="flex:1;min-width:260px">
+      <button class="btn" onclick="addKey()">Додати ключ</button>
+    </div>
+    <div style="overflow-x:auto"><table>
+    <thead><tr><th>Провайдер / ключ</th><th>Стан</th><th>Запитів сьогодні</th><th>Моделі</th><th>Успіх / помилки</th><th>Токени</th><th>Останній успіх</th><th>Остання помилка</th><th>Дії</th></tr></thead>
+    <tbody>${poolRows || '<tr><td colspan="9" class="muted">Ключів ще немає — додайте перший ключ вище</td></tr>'}</tbody>
+    </table></div>
+    <div class="note"><b>Як додавати:</b> виберіть провайдера, вставте ключ і натисніть «Додати ключ». Ключ одразу почне ротуватися. «Тест» перевіряє ключ зараз, «Видалити» прибирає його з пулу. Ключі показуються замаскованими.</div>
+  </div>
+
+  <h2 id="password">Пароль для входу на сайт</h2>
+  <div class="panel">
+    <div class="muted" style="line-height:1.55;margin-bottom:8px">Сторінка <span class="mono">/admin</span> закрита паролем, щоб зайві люди не бачили статистику. Відомий адмін-токен із посилання <span class="mono">?token=…</span> завжди працює як майстер-ключ (відновлення). Якщо пароль стерти (порожнє поле) — сайт знову відкриватиметься без пароля.</div>
+    <div class="acform">
+      <label>Пароль</label>
+      <input id="sitePass" type="text" placeholder="новий пароль" value="" style="width:220px">
+      <button class="btn" onclick="saveSitePass()">Зберегти пароль</button>
+      <button class="btn ghost" onclick="clearSitePass()">Прибрати пароль (вхід без пароля)</button>
+      <span class="muted">Стан: ${ac.control.sitePasswordConfigured ? 'пароль увімкнено' : 'пароль вимкнено'}</span>
+    </div>
+  </div>
+
   <h2 id="providers">Сервіси відповідей</h2>
   <div class="panel" style="overflow-x:auto"><table>
   <thead><tr><th>Сервіс</th><th>Відповідей</th><th>Помилок</th><th>Пошук %</th><th>Токени (усього / запит / відповідь моделі)</th><th>Ліміт / залишок</th><th>Остання успішна</th><th>Остання помилка</th></tr></thead>
@@ -1274,6 +1832,7 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
 <script type="application/json" id="accessdata">${accessJson}</script>
 <script>
 const ADMIN_TOKEN = ${JSON.stringify(token)};
+const KEY_PROVIDERS_PUBLIC = ${JSON.stringify(KEY_PROVIDERS_PUBLIC_JSON)};
 const SETTING_LABELS = ${labelsJson};
 const DEVICES = JSON.parse(document.getElementById('devdata').textContent || '[]');
 const USERS = JSON.parse(document.getElementById('usersdata').textContent || '[]');
@@ -1323,6 +1882,50 @@ function copyId(id) {
   } else { toast(id); }
 }
 function quickUnban(id) { postAction({ action: 'unban', installId: id }); }
+async function adminPost(payload) {
+  try {
+    const resp = await fetch('/api/admin/control?token=' + encodeURIComponent(ADMIN_TOKEN), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await resp.json().catch(function () { return {}; });
+    return { ok: resp.ok, data: data };
+  } catch (e) { return { ok: false, data: { error: 'Помилка мережі: ' + e } }; }
+}
+async function keyAction(payload) {
+  const res = await adminPost(payload);
+  if (!res.ok) { toast('Помилка: ' + (res.data.error || 'невідомо')); return; }
+  if (payload.action === 'test_key' && res.data.test) {
+    toast((res.data.test.ok ? 'Ключ працює: ' : 'Ключ не працює: ') + res.data.test.detail);
+    return;
+  }
+  toast('Збережено');
+  setTimeout(function () { location.reload(); }, 650);
+}
+function addKey() {
+  var provider = document.getElementById('keyProvider').value;
+  var label = document.getElementById('keyLabel').value;
+  var apiKey = document.getElementById('keyValue').value.trim();
+  if (!apiKey) { toast('Вставте ключ'); return; }
+  keyAction({ action: 'add_key', provider: provider, label: label, apiKey: apiKey });
+}
+async function saveSitePass() {
+  var v = document.getElementById('sitePass').value;
+  if (!v) { toast('Введіть пароль'); return; }
+  const res = await adminPost({ action: 'set_site_password', password: v });
+  if (!res.ok) { toast('Помилка: ' + (res.data.error || 'невідомо')); return; }
+  toast('Пароль збережено');
+  setTimeout(function () { location.reload(); }, 650);
+}
+async function clearSitePass() {
+  if (!confirm('Прибрати пароль? Сайт відкриватиметься без нього.')) return;
+  const res = await adminPost({ action: 'set_site_password', password: '' });
+  if (!res.ok) { toast('Помилка: ' + (res.data.error || 'невідомо')); return; }
+  toast('Пароль прибрано');
+  setTimeout(function () { location.reload(); }, 650);
+}
+
 
 function applyFilter() {
   var q = (document.getElementById('devSearch').value || '').trim().toLowerCase();
@@ -1485,6 +2088,63 @@ function checkToken(request, env, header, queryParam) {
   return given === expected ? 'ok' : 'denied';
 }
 
+function cookieName() { return 'solver_admin'; }
+
+function getCookie(request, name) {
+  const raw = request.headers.get('cookie') || '';
+  for (const part of raw.split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    if (part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return '';
+}
+
+async function hmacHex(secret, message) {
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(String(secret || 'solver-admin')),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(String(message || '')));
+  return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function sessionCookieValue(env, password) {
+  const master = (env.ADMIN_TOKEN || 'solver-admin').trim() || 'solver-admin';
+  return hmacHex(master, 'solver-site-session:' + password);
+}
+
+async function adminGate(request, env) {
+  const gate = checkToken(request, env, 'x-admin-token', 'token');
+  if (gate === 'ok') return 'ok';
+  const sitePass = await getSitePassword(env);
+  if (!sitePass) return 'ok';
+  const cookie = getCookie(request, cookieName());
+  if (cookie && cookie === await sessionCookieValue(env, sitePass)) return 'ok';
+  return 'denied';
+}
+
+function renderLogin(error) {
+  return `<!doctype html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Solver — вхід</title>
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0B0E14;color:#E7ECF5;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.box{width:min(380px,92vw);background:#121826;border:1px solid #1E2A44;border-radius:20px;padding:26px;box-shadow:0 24px 70px rgba(0,0,0,.5)}
+.mark{width:46px;height:46px;border-radius:14px;background:linear-gradient(145deg,#FF5A2E,#FF8A3D);display:flex;align-items:center;justify-content:center;font-size:22px;margin-bottom:14px}
+h1{font-size:20px;margin:0 0 6px}p{color:#7C8DB0;font-size:13px;margin:0 0 16px;line-height:1.5}
+input{width:100%;background:#0D1526;border:1px solid #26334D;border-radius:11px;color:#E7ECF5;padding:11px 12px;font-size:14px;margin-bottom:10px}
+input:focus{outline:2px solid rgba(34,211,238,.5);border-color:#22D3EE}
+button{width:100%;background:#22D3EE;color:#04202B;border:none;border-radius:11px;padding:11px 14px;font-size:14px;font-weight:800;cursor:pointer}
+button:hover{background:#67E8F9}.err{color:#FCA5A5;font-size:12.5px;margin-bottom:10px}
+</style></head><body><form class="box" method="post" action="/login">
+<div class="mark">★</div><h1>Solver — вхід власника</h1>
+<p>Введіть пароль сайту. Це проста перевірка, щоб сторонні не потрапили в панель.</p>
+${error ? '<div class="err">Невірний пароль. Спробуйте ще раз.</div>' : ''}
+<input type="password" name="password" placeholder="Пароль" autofocus autocomplete="current-password">
+<button type="submit">Увійти</button>
+</form></body></html>`;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -1502,6 +2162,153 @@ export default {
     }
 
     if (path === '/health') return json({ ok: true });
+
+    if (path === '/login' && request.method === 'POST') {
+      let form = '';
+      try { form = await request.text(); } catch { form = ''; }
+      let given = '';
+      try { given = new URLSearchParams(form).get('password') || ''; } catch { given = ''; }
+      const sitePass = await getSitePassword(env);
+      if (!sitePass || given === sitePass) {
+        const headers = { Location: '/admin', 'Cache-Control': 'no-store' };
+        if (sitePass) {
+          const token = await sessionCookieValue(env, sitePass);
+          headers['Set-Cookie'] = cookieName() + '=' + encodeURIComponent(token) + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000';
+        }
+        return new Response(null, { status: 303, headers });
+      }
+      return new Response(renderLogin(true), { status: 401, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    }
+
+    if (path === '/api/llm' && request.method === 'POST') {
+      if (checkToken(request, env, 'x-stats-token', 'token') !== 'ok') {
+        return json({ error: { message: 'unauthorized' } }, 401);
+      }
+      let body;
+      try { body = await request.json(); } catch { return json({ error: { message: 'invalid json' } }, 400); }
+      if (!body || !Array.isArray(body.messages) || !body.messages.length) {
+        return json({ error: { message: 'messages required' } }, 400);
+      }
+      const routed = await routeLlm(env, body);
+      if (!routed || routed.error || !routed.content) {
+        return json({ error: { message: (routed && routed.error) || 'Сервіс тимчасово недоступний. Спробуйте ще раз.' } }, 502, {
+          'X-Solver-Provider': 'none', 'X-Solver-Provider-Code': '-1'
+        });
+      }
+      const u = routed.usage || {};
+      const promptTokens = u.prompt_tokens || 0;
+      const completionTokens = u.completion_tokens || 0;
+      const totalTokens = u.total_tokens || (promptTokens + completionTokens);
+      const out = {
+        id: 'solver-' + Date.now().toString(36),
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model: routed.model,
+        choices: [{ index: 0, message: { role: 'assistant', content: routed.content }, finish_reason: routed.finish || 'stop' }],
+        usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: totalTokens }
+      };
+      const code = (KEY_PROVIDERS[routed.provider] && KEY_PROVIDERS[routed.provider].code) || -1;
+      return json(out, 200, {
+        'X-Solver-Provider': routed.provider,
+        'X-Solver-Provider-Code': String(code),
+        'X-Solver-Key-Id': String(routed.keyId || '')
+      });
+    }
+
+    if (path === '/api/search' && request.method === 'POST') {
+      if (checkToken(request, env, 'x-stats-token', 'token') !== 'ok') {
+        return json({ error: 'unauthorized' }, 401);
+      }
+      let body;
+      try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
+      const found = await searchViaPool(env, str(body && body.query, 300), Math.min(5, Math.max(1, parseInt(body && body.numResults, 10) || 2)));
+      if (found.error) return json({ error: found.error, results: [] }, 200);
+      return json(found.data || { results: [] });
+    }
+
+    // iOS userscript gateway (worker/worker.js forwards /solve here). The
+    // scoring prompt lives here so the iOS worker only forwards the payload.
+    if ((path === '/api/gateway/solve' || path === '/api/gateway/search') && request.method === 'POST') {
+      const expected = (env.GATEWAY_TOKEN || env.STATS_TOKEN || '').trim();
+      const given = (request.headers.get('X-Gateway-Token') || '').trim();
+      if (expected && given !== expected) return json({ error: 'unauthorized' }, 401);
+      let body;
+      try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
+      if (path === '/api/gateway/search') {
+        const query = str(body && body.query, 300);
+        if (!query) return json({ error: 'query required' }, 400);
+        const found = await searchViaPool(env, query, Math.min(5, Math.max(1, parseInt(body && body.numResults, 10) || 2)));
+        if (found.error) return json({ error: found.error, results: [] }, 200);
+        return json(found.data || { results: [] });
+      }
+      const options = Array.isArray(body && body.options) ? body.options.map(o => String(o).slice(0, 300)).slice(0, 12) : [];
+      const question = str(body && body.question, 4000);
+      const pageText = str(body && body.text, 4000);
+      const searchText = str(body && body.searchText, 2500);
+      const thinking = str(body && body.thinking, 20);
+      if (!question && !pageText) return json({ error: 'question required' }, 400);
+      const thinkLine = thinking === 'deep'
+        ? ' Think through the question carefully step by step before answering; verify each option. '
+        : thinking === 'fast'
+          ? ' Answer directly and concisely. '
+          : '';
+      const system =
+        'You are a precise quiz solver. The user sends a question extracted from a test web page, ' +
+        'plus the list of visible options in order. Reply with ONE JSON object only, no markdown: ' +
+        '{"index":0,"indexes":[0],"letters":["A"],"letter":"A","text":"exact correct answer text","confidence":0.9,"needs_search":false,"search_query":"","explanation":"one short sentence in Ukrainian"}. ' +
+        'index is the 0-based position of the first correct option, or -1 if there are no options / a typed answer is needed. ' +
+        'letter is A for index 0, B for 1, C for 2, D for 3 (continue E,F,G,H). ' +
+        'text is the exact correct answer text as shown in the options, or the text to type for open questions. ' +
+        'Copy option texts EXACTLY. If SEVERAL options are correct, return indexes with ALL correct positions, letters with ALL their letters, and text with ALL correct texts joined by " • " — never only the first correct option. The question may say "кілька правильних відповідей". ' +
+        'For matching tasks return every pair in text like "1-В. Листя • 2-А. Море" and letters like ["1-В","2-А"]. ' +
+        'For any other task type do your best instead of refusing. ' + thinkLine +
+        'needs_search: true only if you are genuinely unsure about a factual detail; then search_query is one short query. ' +
+        'Use the page text only to identify the current question.';
+      const lines = [];
+      if (question) lines.push('Question: ' + question);
+      if (options.length) { lines.push('Options in order:'); options.forEach((o, i) => lines.push((i + 1) + ') ' + o)); }
+      if (searchText) lines.push('\nWeb search results:\n' + searchText);
+      else if (pageText) lines.push('\nPage text (context):\n' + pageText);
+      lines.push('\nReturn the final JSON only.' + (searchText ? ' needs_search=false now.' : ''));
+      const maxTokens = Math.max(200, Math.min(2000, parseInt(body && body.maxTokens, 10) || 500));
+      const routed = await routeLlm(env, { messages: [{ role: 'system', content: system }, { role: 'user', content: lines.join('\n') }], max_tokens: maxTokens });
+      if (!routed || routed.error || !routed.content) {
+        return json({ error: (routed && routed.error) || 'Сервіс тимчасово недоступний. Спробуйте ще раз.' }, 502, {
+          'X-Solver-Provider': 'none', 'X-Solver-Provider-Code': '-1'
+        });
+      }
+      const cands = [];
+      const cleaned = String(routed.content).replace(/```json/gi, '').replace(/```/g, '').trim();
+      let from = 0;
+      while (true) {
+        const start = cleaned.indexOf('{', from);
+        if (start < 0) break;
+        let depth = 0, inStr = false, esc = false, end = -1;
+        for (let i = start; i < cleaned.length; i++) {
+          const c = cleaned[i];
+          if (inStr) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false; }
+          else if (c === '"') inStr = true; else if (c === '{') depth++; else if (c === '}') { depth--; if (depth === 0) { end = i; break; } }
+        }
+        if (end > 0) { try { cands.push(JSON.parse(cleaned.slice(start, end + 1))); } catch { /* keep scanning */ } }
+        from = start + 1;
+      }
+      const answer = cands.find(o => o && (o.index !== undefined || o.text || o.letter)) || cands[0];
+      if (!answer) return json({ error: 'Не вдалося розібрати відповідь. Спробуйте ще раз.' }, 502);
+      const u = routed.usage || {};
+      const code = (KEY_PROVIDERS[routed.provider] && KEY_PROVIDERS[routed.provider].code) || -1;
+      return json({
+        index: typeof answer.index === 'number' ? answer.index : -1,
+        indexes: Array.isArray(answer.indexes) ? answer.indexes : [],
+        letters: Array.isArray(answer.letters) ? answer.letters : [],
+        letter: answer.letter || '',
+        text: answer.text || '',
+        confidence: typeof answer.confidence === 'number' ? answer.confidence : 0,
+        needs_search: !!answer.needs_search,
+        search_query: answer.search_query || '',
+        explanation: answer.explanation || '',
+        usage: { prompt_tokens: u.prompt_tokens || 0, completion_tokens: u.completion_tokens || 0, total_tokens: u.total_tokens || 0 }
+      }, 200, { 'X-Solver-Provider': routed.provider, 'X-Solver-Provider-Code': String(code) });
+    }
 
     if (path === '/event' && request.method === 'POST') {
       if (checkToken(request, env, 'x-stats-token', 'token') !== 'ok') {
@@ -1568,15 +2375,20 @@ export default {
       const installId = str(url.searchParams.get('installId') || url.searchParams.get('install_id'), 80);
       const vc = url.searchParams.get('vc') || url.searchParams.get('versionCode') || '';
       const access = await loadAccessControl(env);
-      return json(accessDecision(access, installId, vc));
+      const decision = accessDecision(access, installId, vc);
+      const keys = await loadAllKeys(env);
+      decision.llmGateway = keys.some(k => k.enabled && k.provider !== 'exa');
+      decision.searchGateway = keys.some(k => k.enabled && k.provider === 'exa');
+      return json(decision);
     }
 
     if (path === '/api/admin/control' && request.method === 'POST') {
-      const gate = checkToken(request, env, 'x-admin-token', 'token');
+      const gate = await adminGate(request, env);
       if (gate !== 'ok') return json({ error: 'unauthorized' }, 401);
       let body;
       try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
       const action = str(body.action, 40);
+      let keyTestResult = null;
       try {
         if (action === 'set_min_version') {
           const v = Math.max(1, parseInt(body.minVersionCode, 10) || 1);
@@ -1587,6 +2399,38 @@ export default {
           await setControlValue(env, 'gate_message', str(body.message, 500));
         } else if (action === 'set_channel') {
           await setControlValue(env, 'tg_channel_url', str(body.tgChannelUrl, 200));
+        } else if (action === 'set_site_password') {
+          const pass = str(body.password, 100);
+          await setControlValue(env, 'site_password', pass);
+          return json({ ok: true, sitePasswordConfigured: !!pass });
+        } else if (action === 'add_key') {
+          const provider = str(body.provider, 20);
+          if (!KEY_PROVIDERS[provider]) return json({ error: 'unknown provider' }, 400);
+          const raw = String(body.apiKey || '').trim();
+          if (!raw) return json({ error: 'apiKey required' }, 400);
+          const keys = raw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean).slice(0, 50);
+          let added = 0;
+          for (const one of keys) {
+            if (one.length < 8) continue;
+            await addKeyRow(env, provider, str(body.label, 60), one);
+            added++;
+          }
+          if (!added) return json({ error: 'key is too short' }, 400);
+          return json({ ok: true, added: added, keyPool: await publicKeyPool(env) });
+        } else if (['delete_key', 'toggle_key', 'reset_key', 'test_key'].includes(action)) {
+          const id = parseInt(body.id, 10) || 0;
+          const rows = await loadAllKeys(env);
+          const row = rows.find(r => r.id === id);
+          if (!row) return json({ error: 'key not found' }, 404);
+          if (action === 'delete_key') {
+            await deleteKeyRow(env, id);
+          } else if (action === 'toggle_key') {
+            await patchKeyRow(env, id, { enabled: body.enabled ? 1 : 0 });
+          } else if (action === 'reset_key') {
+            await patchKeyRow(env, id, { cooldown_until: 0, cooldown_reason: '' });
+          } else if (action === 'test_key') {
+            keyTestResult = await testKeyRow(env, row);
+          }
         } else if (['ban', 'unban', 'set_limit', 'clear'].includes(action)) {
           const installId = await resolveInstallId(env, body.installId);
           if (!installId) return json({ error: 'install not found (use full ID or unique prefix)' }, 400);
@@ -1606,14 +2450,11 @@ export default {
       } catch (e) {
         return json({ error: 'storage unavailable' }, 503);
       }
-      return json({ ok: true, accessControl: await loadAccessControl(env) });
+      return json({ ok: true, test: keyTestResult, accessControl: await loadAccessControl(env), keyPool: await publicKeyPool(env) });
     }
 
     if (path === '/api/export') {
-      const gate = checkToken(request, env, 'x-admin-token', 'token');
-      if (gate === 'not-configured') {
-        return json({ error: 'ADMIN_TOKEN is not configured on the server' }, 503);
-      }
+      const gate = await adminGate(request, env);
       if (gate !== 'ok') return json({ error: 'unauthorized' }, 401);
       const typeParam = url.searchParams.get('type');
       const type = ['answers', 'events', 'settings'].includes(typeParam) ? typeParam : 'answers';
@@ -1639,17 +2480,24 @@ export default {
     }
 
     if (path === '/admin' || path === '/' || path === '/api/summary') {
-      const gate = checkToken(request, env, 'x-admin-token', 'token');
-      if (gate === 'not-configured') {
-        return json({ error: 'ADMIN_TOKEN is not configured on the server' }, 503);
+      const gate = await adminGate(request, env);
+      if (gate !== 'ok') {
+        if (path === '/api/summary') return json({ error: 'unauthorized' }, 401);
+        return new Response(renderLogin(url.searchParams.get('e') === '1'), {
+          status: 401,
+          headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
+        });
       }
-      if (gate !== 'ok') return json({ error: 'unauthorized' }, 401);
       const summary = summarize(await loadEvents(env));
       summary.accessControl = await loadAccessControl(env);
+      const sitePass = await getSitePassword(env);
+      summary.accessControl.control.sitePasswordConfigured = !!sitePass;
+      delete summary.accessControl.control.sitePassword;
       summary.providerLimits = await loadProviderLimits(env);
+      summary.keyPool = await publicKeyPool(env);
       if (path === '/api/summary') return json(summary);
       return new Response(renderDashboard(summary, url.searchParams.get('token') || ''), {
-        headers: { 'Content-Type': 'text/html; charset=utf-8' }
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
       });
     }
 

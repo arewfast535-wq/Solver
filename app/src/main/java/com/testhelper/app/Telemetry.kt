@@ -236,7 +236,14 @@ object Telemetry {
             if (total != 1 && total % 10 != 0) return
             val keyLabel = when (keyIndex) {
                 in 0..7 -> "ключ ${keyIndex + 1}"
-                in 90..94 -> "ключ ${keyIndex - 89}"
+                90 -> "Packet"
+                91 -> "Vaaya"
+                92 -> "Kado"
+                93 -> "OpenRouter"
+                94 -> "Vaaya GPT-OSS"
+                95 -> "DL.new"
+                96 -> "Gemini"
+                97 -> "Groq"
                 else -> "сценарий"
             }
             val header = if (total == 1) "Первая победа! Использовал ответ #1 ($keyLabel)" else "Использовал ответ #$total ($keyLabel)"

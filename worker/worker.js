@@ -278,21 +278,58 @@ async function callPacket(env, messages, maxTokens) {
   throw new Error(lastError);
 }
 
-async function callModel(env, messages, maxTokens, installId) {
-  let lastError = 'No provider configured';
-  if ((env.OPENROUTER_API_KEY || '').trim() && Date.now() < OR_UNTIL_MS) {
-    try {
-      return await callOpenRouter(env, messages, maxTokens);
-    } catch (e) { lastError = e.message; }
+// iOS userscript gateway: forwards the solve request to the owner's stats
+// worker (/api/gateway/solve), which routes through the server-side key pool
+// (Gemini, Groq, DL.new, Vaaya) and never exposes keys to this worker.
+// STATS_GATEWAY_URL is required; GATEWAY_TOKEN is the shared X-Gateway-Token secret.
+function gatewayRequest(env, path, body) {
+  // Prefer the Cloudflare service binding (Worker-to-Worker): same-zone
+  // workers.dev fetches are blocked with error 1042. Fall back to the URL.
+  const headers = { 'Content-Type': 'application/json' };
+  if (env.GATEWAY_TOKEN) headers['X-Gateway-Token'] = env.GATEWAY_TOKEN;
+  const init = { method: 'POST', headers, body: JSON.stringify(body) };
+  if (env.STATS_GATEWAY && typeof env.STATS_GATEWAY.fetch === 'function') {
+    return env.STATS_GATEWAY.fetch(new Request('https://gateway.internal' + path, init));
   }
+  const base = (env.STATS_GATEWAY_URL || '').trim().replace(/\/+$/, '');
+  if (!base) throw new Error('Gateway not configured');
+  return fetch(base + path, init);
+}
+
+async function callPoolGateway(env, payload, searchText, maxTokens) {
+  const body = {
+    question: payload.question || '',
+    options: Array.isArray(payload.options) ? payload.options : [],
+    text: payload.text || '',
+    thinking: payload.thinking || 'standard',
+    searchText: searchText || '',
+    maxTokens: maxTokens || 500,
+    installId: payload.installId || 'ios-unknown'
+  };
+  const resp = await gatewayRequest(env, '/api/gateway/solve', body);
+  const txt = await resp.text();
+  if (!resp.ok) throw new Error('Gateway error ' + resp.status);
+  const data = JSON.parse(txt);
+  if (data && data.error) throw new Error(data.error);
+  if (!data || typeof data !== 'object') throw new Error('Gateway empty answer');
+  const code = parseInt(resp.headers.get('X-Solver-Provider-Code') || '', 10);
+  if (isFinite(code)) lastKeyIndex = code;
+  const u = data.usage || {};
+  lastUsage = { prompt: u.prompt_tokens || 0, completion: u.completion_tokens || 0, total: u.total_tokens || 0 };
+  return data;
+}
+
+async function callModel(env, messages, maxTokens, installId, payload, searchText) {
+  // Server-side pool via stats worker is the primary path when configured.
+  if ((env.STATS_GATEWAY || (env.STATS_GATEWAY_URL || '').trim()) && payload) {
+    return await callPoolGateway(env, payload, searchText || '', maxTokens);
+  }
+  let lastError = 'No provider configured';
+  // Fallbacks below use the legacy per-worker secrets; they stay only as a
+  // safety net until the stats gateway is configured.
   if (kadoKeysOf(env).length) {
     try {
       return await callKado(env, messages, maxTokens, installId);
-    } catch (e) { lastError = e.message; }
-  }
-  if ((env.PACKET_API_KEY || '').trim() && Date.now() < PACKET_UNTIL_MS) {
-    try {
-      return await callPacket(env, messages, maxTokens);
     } catch (e) { lastError = e.message; }
   }
   if ((env.VAAYA_API_KEY || '').trim()) return callVaaya(env, messages, maxTokens);
@@ -448,18 +485,36 @@ export default {
     }
     const startedMs = Date.now();
     let searchUsed = false;
+    const solvePayload = { question: payload.question || '', options: Array.isArray(payload.options) ? payload.options : [], text: payload.text || '', thinking: payload.thinking || 'standard', installId };
 
     try {
       const thinkBudgets = { fast: [350, 500], standard: [500, 700], deep: [1500, 1800] };
       const budget = thinkBudgets[payload.thinking] || thinkBudgets.standard;
-      let answer = await callModel(env, buildPrompt(payload, ''), budget[0], installId);
+      let answer = await callModel(env, buildPrompt(payload, ''), budget[0], installId, solvePayload, '');
       // One optional verification round with web search, only when unsure.
-      if (answer && answer.confidence < 0.75 && answer.needs_search && env.EXA_API_KEY) {
-        const query = answer.search_query || payload.question || '';
-        const searchText = await searchWeb(env, query);
+      if (answer && answer.confidence < 0.75 && answer.needs_search) {
+        let searchText = '';
+        if (env.STATS_GATEWAY || (env.STATS_GATEWAY_URL || '').trim()) {
+          // Search goes through the stats gateway pool (no EXA_API_KEY here).
+          try {
+            const sresp = await gatewayRequest(env, '/api/gateway/search', {
+              query: answer.search_query || payload.question || '', numResults: 2
+            });
+            if (sresp.ok) {
+              const sj = await sresp.json();
+              const results = sj.results || [];
+              searchText = results.map(r => {
+                const hl = (r.highlights || []).slice(0, 2).join('\n');
+                return '- ' + (r.title || '') + '\n' + (hl || r.text || '').slice(0, 550);
+              }).join('\n\n').slice(0, 1800);
+            }
+          } catch { /* search is best-effort */ }
+        } else if (env.EXA_API_KEY) {
+          searchText = await searchWeb(env, answer.search_query || payload.question || '');
+        }
         if (searchText) {
           searchUsed = true;
-          const refined = await callModel(env, buildPrompt(payload, searchText), budget[1], installId);
+          const refined = await callModel(env, buildPrompt(payload, searchText), budget[1], installId, solvePayload, searchText);
           if (refined && (typeof refined.index === 'number' || refined.text)) answer = refined;
         }
       }

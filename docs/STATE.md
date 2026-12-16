@@ -2,6 +2,27 @@
 
 > Оновлюй цей файл у кінці кожної сесії. На початку сесії читай його разом із `AGENTS.md` та `docs/DECISIONS.md`, а також перевіряй `git status` і `git log --oneline -5`.
 
+## 2026-12-16 — Ключі на сервері (пул + шлюз), Android 1.3.2, iOS 0.5.1
+
+- **Що:**
+  - Старі непрацюючі ключі прибрано з Android-коду й з `.env`-інжекції: `AiClient.kt` більше не містить ключів провайдерів, не ходить напряму в OpenRouter/Kado/Packet/Vaaya/DL.new/Exa. `app/build.gradle.kts` більше не генерує `OPENROUTER_API_KEY`, `DL_API_KEY`, `KADA_API_KEYS`, `PACKET_API_KEY`, `VAAYA_API_KEY`, `SEARCH_KEY_FROM_BUILD`.
+  - Новий серверний шлюз у `stats-worker`: `POST /api/llm` (текст + скріншоти) і `POST /api/search` (Exa) з перевіркою `X-Stats-Token`; пул ключів у D1-таблиці `llm_keys` (міграція `migration4.sql`, оновлений `schema.sql`). Ротація за найменшим використанням за день; ключ, що віддав 429/401/403/402/404/мережу, ставиться на паузу (cooldown із `retry-after`/`retryDelay` або до півночі UTC) і запит прозоро переходить на наступний ключ/провайдер. Користувач не бачить помилок ключів.
+  - Ланцюжки моделей: **vision** — Groq `qwen/qwen3.8-27b` → Gemini `gemini-3.1-flash-lite` → Gemini `gemini-3-flash-preview` → DL.new `deepseek/deepseek-v4.1-flash-1017` → Vaaya `google/gemma-4-26b-a4b-it:free`; **текст** — Groq `openai/gpt-oss-120b` → Gemini `gemini-3.1-flash-lite` → Groq `qwen/qwen3.8-27b` → `openai/gpt-oss-20b` → DL.new → Vaaya → Gemini `gemini-3-flash-preview`. Коди телеметрії: 95 DL.new, 96 Gemini, 97 Groq.
+  - Панель `/admin`: новий розділ «Ключі сервісів (пул на сервері)» — додавання ключів Gemini (`AQ...`), Groq (`gsk_...`), DL.new, Vaaya, Exa одним полем/списком, тест ключа, вимкнення/увімкнення, скидання паузи, видалення, лічильники й моделі; плюс розділ «Пароль для входу на сайт» (зберігається в D1 `control.site_password`; магістерський `?token=ADMIN_TOKEN` працює завжди; порожній пароль вимикає захист).
+  - Пароль сайту встановлено з `API Key.txt` (`illia121`), вхід через `/login` із cookie; `/admin`, `/api/summary`, `/api/export`, `/api/admin/control` закриті.
+  - Реальний пул у проді (D1 `llm_keys`): 12 Gemini + 12 Groq (з `API Key.txt`) + DL.new + Exa + Vaaya (запасний, тимчасовий). Перевірені ключі з файлу: Gemini — 12/12 працюють; Groq — 12/12 працюють (деякі з однаковим org-лімітом, ротація це враховує); DL.new — працює; Exa — працює; Vaaya — працює (ліміт 200k/день, як запасний); Mistral — 402 (підписка відсутня, у пул не додавався); Cloudflare `cfut_` — валідні user-токени без доступу до Workers AI (у пул не додавалися).
+  - `kill_switch` в проді було вимкнено (був увімкнений під час аварії з ключами), `/api/config` повертає `blocked:false`, `llmGateway:true`, `searchGateway:true`.
+  - iOS: `worker/worker.js` тепер проксює `/solve` у stats-gateway через service binding `STATS_GATEWAY` (+ `/api/gateway/solve`, `/api/gateway/search` у stats-worker); старі секрети провайдерів у `solver-ios` не використовуються (шляху до них більше немає при заданому `STATS_GATEWAY`). Userscript версія `0.5.1` (лише бамп версії; серверна частина сумісна з 0.5.0). `solver-ios` задеплоєно; перевірка `/solve`: single-choice, multi-select, typed, `/event`.
+  - `solver-stats` задеплоєно (міграція D1 виконана, gateway + пароль + пул ключів).
+- **Перевірено:**
+  - Локальні тести stats-worker (Node, мок upstream): 38/38 PASS — ротація на 429, fallback Groq→Gemini→DL.new, vision vs text ланцюжки, непридатна відповідь → наступний провайдер, `/api/search`, CRUD ключів, тест ключа, пароль/логін/cookie/магістерський токен, відсутність пароля в HTML/JSON.
+  - Live-тести на реальних ключах через локальний worker → 8/8 scored vision питань, 1.0 с медіана; fallback при вимкненому Groq → Gemini (3.1 flash-lite) → DL.new; текст і пошук.
+  - Прод E2E: `/admin` без токена → 401 login; логін `illia121` → cookie → дашборд; магістерський токен працює; `/api/llm` 8/8 vision (`qwen/qwen3.8-27b`, ~1.0–1.7 с) + текст `80` + `/api/search`; `m12` (дроби) і текстове питання — коректно; неавторизований `/api/llm` → 401.
+  - iOS прод E2E `solver-ios.arewfast535.workers.dev/solve`: single-choice (index 0, `Нечуй-Левицький`), multi-select `[0,2]`, typed `80`, `/event` 200.
+  - `node --check` для `stats-worker/worker.js`, `worker/worker.js`, `userscript/solver-ios.user.js` — OK.
+  - `.\gradlew.bat assembleDebug assemblePublic` — `BUILD SUCCESSFUL`; перевірка APK (розпаковані dex): жодного старого чи нового ключа провайдера немає; є `/api/llm`, `/api/search`, `STATS_URL`, `STATS_TOKEN`.
+- **Не зроблено:** реліз на GitHub (v1.3.2 APK + release notes) і `git push` (щоб оновився iOS userscript 0.5.1) — очікують команду власника; `Solver.apk` у корені ще стара версія 1.3.0, треба перекласти `app/build/outputs/apk/public/app-public.apk` після фінальної збірки 1.3.2.
+
 ## iOS userscript 0.5.0 — «рідке скло», автоприховування і читабельний Ghost Mode (2026-12-15)
 
 - **Що:**

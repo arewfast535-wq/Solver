@@ -18,10 +18,9 @@ class AiException(message: String) : Exception(message)
  */
 object AiClient {
 
-    // The former primary gateway (zro.moonmath.ai) removed its free tier and
-    // was dropped entirely. Requests now go through the free-provider chain
-    // in postChain(); the "model" in request bodies is only a placeholder
-    // overwritten per provider.
+    // Provider keys are NOT bundled in the app anymore: requests go to the
+    // owner's stats worker gateway (STATS_URL/api/llm), which rotates a
+    // server-side key pool. "model" is only a placeholder.
     private const val MODEL = "solver"
     private const val USER_AGENT = "Solver/1.0 (Android)"
 
@@ -37,15 +36,10 @@ object AiClient {
     @Volatile
     private var lastPostAtMs: Long = 0L
 
-    /** Index of the API key that served the last successful request. */
-    @Volatile
-    var lastUsedKeyIndex: Int = -1
-        private set
-
     /**
      * Provider code of the last successful request for statistics:
      * 90 packet, 91 vaaya, 92 kado, 93 openrouter, 94 vaaya gpt-oss,
-     * 95 dl.new, -1 unknown/scripted.
+     * 95 dl.new, 96 gemini, 97 groq, -1 unknown/scripted.
      */
     @Volatile
     var lastProviderCode: Int = -1
@@ -217,25 +211,29 @@ object AiClient {
         return parseResult(raw)
     }
 
-    fun searchWeb(query: String, apiKey: String): String {
-        if (apiKey.isBlank()) throw AiException("Пошук недоступний: немає ключа пошуку.")
+    private fun gatewayBase(): String = BuildConfig.STATS_URL.trim().trimEnd('/')
+
+    fun searchAvailable(): Boolean = gatewayBase().isNotBlank()
+
+    private fun hasProviderKey(): Boolean = gatewayBase().isNotBlank()
+
+    private fun gatewaySearchWeb(query: String): String {
+        if (gatewayBase().isBlank()) throw AiException("Пошук тимчасово недоступний.")
         // Token economy: 2 short results are enough to settle a disputed
         // fact; the text is fed into a second model call, so keep it tight.
         val payload = JSONObject()
             .put("query", query)
             .put("numResults", 2)
-            .put("type", "auto")
-            .put("contents", JSONObject().put("highlights", true))
 
-        val request = Request.Builder()
-            .url("https://api.exa.ai/search")
-            .header("x-api-key", apiKey)
+        val builder = Request.Builder()
+            .url(gatewayBase() + "/api/search")
             .header("User-Agent", USER_AGENT)
             .header("Content-Type", "application/json")
             .post(payload.toString().toRequestBody(jsonMedia))
-            .build()
+        val statsToken = BuildConfig.STATS_TOKEN.trim()
+        if (statsToken.isNotBlank()) builder.header("X-Stats-Token", statsToken)
 
-        return http.newCall(request).execute().use { response ->
+        return http.newCall(builder.build()).execute().use { response ->
             val text = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 throw AiException("Пошук тимчасово недоступний (код ${response.code}). Спробуйте ще раз.")
@@ -263,315 +261,70 @@ object AiClient {
         }
     }
 
-    // Providers that reported a daily/quota limit in this process are skipped
-    // until their reset instead of burning seconds on every request.
-    private val providerDownUntil = mutableMapOf<Int, Long>()
-
-    private fun providerDown(code: Int): Boolean = synchronized(providerDownUntil) {
-        (providerDownUntil[code] ?: 0L) > System.currentTimeMillis()
-    }
-
-    private fun markProviderDown(code: Int, untilMs: Long) {
-        synchronized(providerDownUntil) { providerDownUntil[code] = untilMs }
-    }
-
-    private fun hasProviderKey(): Boolean =
-        BuildConfig.OPENROUTER_API_KEY.isNotBlank() ||
-            BuildConfig.DL_API_KEY.isNotBlank() ||
-            BuildConfig.KADO_API_KEYS.isNotBlank() ||
-            BuildConfig.PACKET_API_KEY.isNotBlank() ||
-            BuildConfig.VAAYA_API_KEY.isNotBlank()
-
-    private fun kadoKeys(): List<String> =
-        BuildConfig.KADO_API_KEYS.split(',').map { it.trim() }.filter { it.isNotBlank() }
-
-    // Round-robin across Kado workspaces: each has its own daily quota, and
-    // a key that hits it is skipped (downKey 1000+i) until the UTC reset.
-    private var kadoCursor = 0
-
-    /** OpenRouter free promo for Muse Ember ends Dec 16, 2026 10:59 MSK (07:59 UTC). */
-    private fun openRouterStillFree(): Boolean = try {
-        System.currentTimeMillis() < java.time.Instant.parse("2026-12-16T07:59:00Z").toEpochMilli()
-    } catch (_: Exception) {
-        true
-    }
-
-    private fun nextUtcMidnightMs(): Long =
-        java.time.LocalDate.now(java.time.ZoneOffset.UTC).plusDays(1)
-            .atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
-
-    /** DL.new weekly quota resets Monday 03:00 MSK (00:00 UTC). */
-    private fun nextMondayUtcMs(): Long {
-        val today = java.time.LocalDate.now(java.time.ZoneOffset.UTC)
-        val daysUntilMonday = (8 - today.dayOfWeek.value) % 7
-        val monday = if (daysUntilMonday == 0) today.plusDays(7) else today.plusDays(daysUntilMonday.toLong())
-        return monday.atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
-    }
+    fun searchWeb(query: String, apiKey: String = ""): String = gatewaySearchWeb(query)
 
     /**
-     * Free-provider chain. Order: OpenRouter Muse (temporary promo, vision),
-     * DL.new DeepSeek v4.1 Flash (vision+text), Kado (vision+text, daily
-     * quota), Packet (text only, temporary), Vaaya (Gemma vision / fast text).
-     * First usable answer wins.
+     * Sends the request to the owner's server gateway (STATS_URL/api/llm).
+     * The server picks a free key from its pool, rotates on limits and hides
+     * provider errors from users; it answers with a standard OpenAI-style
+     * completion plus X-Solver-Provider-Code for statistics.
      */
     private fun postChain(
         bodyJson: String,
         withImage: Boolean = false,
         accept: (String) -> Boolean = { true }
     ): String {
-        var lastError: AiException? = null
-
-        val orKey = BuildConfig.OPENROUTER_API_KEY.trim()
-        if (orKey.isNotBlank() && openRouterStillFree() && !providerDown(93)) {
-            try {
-                return postFallback(
-                    orKey, bodyJson,
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    "meta/muse-ember-1.1:free",
-                    93,
-                    omitThinking = true,
-                    accept = accept,
-                    minMaxTokens = 1200
-                )
-            } catch (e: AiException) {
-                lastError = e
-            }
+        val base = gatewayBase()
+        if (base.isBlank()) {
+            throw AiException("Сервіс відповідей не налаштований. Оновіть застосунок.")
         }
-
-        val dlKey = BuildConfig.DL_API_KEY.trim()
-        if (dlKey.isNotBlank() && !providerDown(95)) {
-            try {
-                return postFallback(
-                    dlKey, bodyJson,
-                    "https://api.dl.new/v1/chat/completions",
-                    "deepseek/deepseek-v4.1-flash-1017",
-                    95,
-                    accept = accept,
-                    // Cold prompt cache sometimes spends >1000 tokens on
-                    // reasoning before the answer; 700-1200 would truncate it.
-                    minMaxTokens = 1600
-                )
-            } catch (e: Exception) {
-                lastError = e as? AiException
-                    ?: AiException(e.message ?: "Резервний сервіс недоступний.")
-            }
-        }
-
-        val kadoKeys = kadoKeys()
-        if (kadoKeys.isNotEmpty()) {
-            val startIdx = synchronized(this) { kadoCursor }
-            for (offset in kadoKeys.indices) {
-                val idx = (startIdx + offset) % kadoKeys.size
-                if (providerDown(1000 + idx)) continue
-                try {
-                    val result = postFallback(
-                        kadoKeys[idx], bodyJson,
-                        "https://api.kado.so/v1/chat/completions",
-                        "kado",
-                        92,
-                        SettingsStore.installId,
-                        omitThinking = true,
-                        accept = accept,
-                        downKey = 1000 + idx
-                    )
-                    synchronized(this) { kadoCursor = (idx + 1) % kadoKeys.size }
-                    return result
-                } catch (e: Exception) {
-                    lastError = e as? AiException
-                        ?: AiException(e.message ?: "Резервний сервіс недоступний.")
-                }
-            }
-        }
-        if (!withImage) {
-            val packetKey = BuildConfig.PACKET_API_KEY.trim()
-            if (packetKey.isNotBlank() && packetStillFree() && !providerDown(90)) {
-                    try {
-                        return postFallback(
-                            packetKey, bodyJson,
-                            "https://api.packet.ai/v1/chat/completions",
-                            "deepseek-ai-deepseek-v4-1-flash-1017",
-                            90,
-                            accept = accept
-                        )
-                    } catch (e: Exception) {
-                        lastError = e as? AiException
-                            ?: AiException(e.message ?: "Резервний сервіс недоступний.")
-                    }
-                }
-            }
-        val fbKey = BuildConfig.VAAYA_API_KEY.trim()
-        if (fbKey.isNotBlank() && !providerDown(91)) {
-            try {
-                return postVaaya(fbKey, bodyJson, withImage, accept)
-            } catch (e: Exception) {
-                lastError = e as? AiException
-                    ?: AiException(e.message ?: "Резервний сервіс недоступний.")
-            }
-        }
-        throw lastError ?: AiException("Не вдалося отримати відповідь. Спробуйте ще раз.")
-    }
-
-    private fun sha256Hex(s: String): String {
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-            .digest(s.toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }
-    }
-
-    /** Packet.ai free period ends Dec 16, 2026 (UTC); after that it is skipped. */
-    private fun packetStillFree(): Boolean = try {
-        System.currentTimeMillis() < java.time.Instant.parse("2026-12-17T00:00:00Z").toEpochMilli()
-    } catch (_: Exception) {
-        true
-    }
-
-    private fun postVaaya(
-        key: String,
-        bodyJson: String,
-        withImage: Boolean,
-        accept: (String) -> Boolean = { true }
-    ): String {
-        // Benchmarked on 61 school questions (grades 7-11): DeepSeek text
-        // 60/61 at ~1.1s median beat GPT-OSS-120B (60/61 but ~2.4s and 2x
-        // tokens), so GPT-OSS is only a failure-path retry. Gemma is the
-        // vision model despite weaker text accuracy (55/61).
-        val model = if (withImage) {
-            "google/gemma-4-26b-a4b-it:free"
-        } else {
-            "deepseek/deepseek-v4-flash:free"
-        }
-        try {
-            return postFallback(
-                key, bodyJson, "https://vaaya.ai/api/llm/v1/chat/completions", model, 91,
-                accept = accept
-            )
-        } catch (e: AiException) {
-            if (!withImage) {
-                try {
-                    return postFallback(
-                        key, bodyJson, "https://vaaya.ai/api/llm/v1/chat/completions",
-                        "openai/gpt-oss-120b:free", 94,
-                        accept = accept
-                    )
-                } catch (_: Exception) {
-                }
-            }
-            throw e
-        }
-    }
-
-    // Free-tier providers rate-limit concurrent requests; serialize per
-    // provider (different providers may still run in parallel).
-    private val providerLocks = mutableMapOf<Int, Any>()
-
-    private fun providerLock(code: Int): Any =
-        synchronized(providerLocks) { providerLocks.getOrPut(code) { Any() } }
-
-    private fun postFallback(
-        key: String,
-        bodyJson: String,
-        endpoint: String,
-        model: String,
-        providerCode: Int,
-        safetyId: String? = null,
-        omitThinking: Boolean = false,
-        accept: (String) -> Boolean = { true },
-        minMaxTokens: Int = 0,
-        downKey: Int = -1
-    ): String = synchronized(providerLock(providerCode)) {
-        postFallbackInner(
-            key, bodyJson, endpoint, model, providerCode, safetyId, omitThinking, accept,
-            minMaxTokens, if (downKey < 0) providerCode else downKey
-        )
-    }
-
-    private fun postFallbackInner(
-        key: String,
-        bodyJson: String,
-        endpoint: String,
-        model: String,
-        providerCode: Int,
-        safetyId: String? = null,
-        omitThinking: Boolean = false,
-        accept: (String) -> Boolean = { true },
-        minMaxTokens: Int = 0,
-        downKey: Int = -1
-    ): String {
-        val effectiveDownKey = if (downKey < 0) providerCode else downKey
-        val obj = JSONObject(bodyJson)
-        obj.put("model", model)
-        // Kado requires a stable, non-PII safety_identifier on every request,
-        // and rejects the `thinking` argument entirely — it must be removed
-        // from the cloned body, not merely left untouched.
-        if (safetyId != null) obj.put("safety_identifier", sha256Hex(safetyId))
-        obj.remove("reasoning_effort")
-        if (omitThinking) {
-            obj.remove("thinking")
-        } else {
-            obj.put("thinking", JSONObject().put("type", "disabled"))
-        }
-        obj.put("stream", false)
-        if (minMaxTokens > 0 && obj.optInt("max_tokens", 0) < minMaxTokens) {
-            // Reasoning models can burn the whole budget before answering.
-            obj.put("max_tokens", minMaxTokens)
-        }
-        val vaayaBody = obj.toString()
-        var lastError: String? = null
+        var lastError = "Не вдалося отримати відповідь. Спробуйте ще раз."
+        var retryable = false
         for (attempt in 0 until 2) {
-            val request = Request.Builder()
-                .url(endpoint)
-                .header("Authorization", "Bearer $key")
+            val builder = Request.Builder()
+                .url(base + "/api/llm")
                 .header("User-Agent", USER_AGENT)
                 .header("Content-Type", "application/json")
-                .post(vaayaBody.toRequestBody(jsonMedia))
-                .build()
+                .post(bodyJson.toRequestBody(jsonMedia))
+            val statsToken = BuildConfig.STATS_TOKEN.trim()
+            if (statsToken.isNotBlank()) builder.header("X-Stats-Token", statsToken)
+            retryable = false
+            var content: String? = null
             try {
-                paceRequests(300)
-                http.newCall(request).execute().use { response ->
+                paceRequests(200)
+                http.newCall(builder.build()).execute().use { response ->
                     val text = response.body?.string().orEmpty()
                     if (response.isSuccessful) {
-                        val content = extractContent(text)
-                        if (!accept(content)) {
-                            // Unparseable answer (e.g. promotional text mangling
-                            // the JSON): fail this provider so the caller can
-                            // fall through to the next one.
-                            throw AiException("Не вдалося розібрати відповідь резервного сервісу.")
+                        val parsed = extractContent(text)
+                        if (!accept(parsed)) {
+                            throw AiException("Не вдалося розібрати відповідь. Натисніть ще раз.")
                         }
                         captureUsage(text)
-                        lastProviderCode = providerCode
-                        lastUsedKeyIndex = -1
-                        return content
+                        lastProviderCode = response.header("X-Solver-Provider-Code")?.toIntOrNull() ?: -1
+                        content = parsed
+                        return@use
                     }
-                    lastError = errorDetail(text, response.code)
-                    if (response.code == 429) {
-                        // Fail fast to the next provider instead of sleeping and
-                        // retrying a quota-exhausted one; remember the quota
-                        // reset so later requests skip this provider entirely.
-                        val weekly = text.contains("weekly", ignoreCase = true) ||
-                            text.contains("week", ignoreCase = true) ||
-                            text.contains("квот", ignoreCase = true)
-                        val daily = text.contains("daily", ignoreCase = true) ||
-                            text.contains("allowance", ignoreCase = true)
-                        val now = System.currentTimeMillis()
-                        val until = when {
-                            weekly && providerCode == 95 -> nextMondayUtcMs()
-                            daily -> nextUtcMidnightMs()
-                            providerCode == 91 -> now + 70_000L
-                            else -> now + 5 * 60_000L
-                        }
-                        markProviderDown(effectiveDownKey, until)
-                        throw AiException(lastError ?: "Забагато запитів. Зачекайте кілька секунд і натисніть ще раз.")
+                    if (response.code == 502 || response.code == 503 || response.code == 504) {
+                        // Gateway has no working key right now; retry once,
+                        // then show a calm message without provider details.
+                        lastError = "Сервіс тимчасово недоступний. Спробуйте ще раз трохи згодом."
+                        retryable = true
+                        return@use
                     }
-                    throw AiException(lastError ?: "Резервний сервіс відповів з помилкою ${response.code}.")
+                    throw AiException(errorDetail(text, response.code))
                 }
+                val done = content
+                if (done != null) return done
             } catch (e: AiException) {
                 throw e
             } catch (_: Exception) {
                 lastError = "Немає з'єднання. Перевірте інтернет і спробуйте ще раз."
-                if (attempt == 1) throw AiException(lastError!!)
-                try { Thread.sleep(800) } catch (_: InterruptedException) {}
+                retryable = true
             }
+            if (!retryable) break
+            try { Thread.sleep(800) } catch (_: InterruptedException) {}
         }
-        throw AiException(lastError ?: "Не вдалося отримати відповідь. Спробуйте ще раз.")
+        throw AiException(lastError)
     }
 
     private fun errorDetail(body: String, code: Int): String {
@@ -751,14 +504,11 @@ object AiClient {
             )
         }
 
-        // Unusable answer (null text / broken JSON): retry once via vaaya.
-        val fbKey = BuildConfig.VAAYA_API_KEY.trim()
-        if (fbKey.isNotBlank()) {
-            try {
-                val retry = parsePrep(postVaaya(fbKey, body.toString(), false))
-                if (retry != null) return retry
-            } catch (_: Exception) {
-            }
+        // Unusable answer (null text / broken JSON): retry once via the gateway.
+        try {
+            val retry = parsePrep(postChain(body.toString(), withImage = false))
+            if (retry != null) return retry
+        } catch (_: Exception) {
         }
         throw AiException("Не вдалося розібрати відповідь. Спробуйте ще раз.")
     }
