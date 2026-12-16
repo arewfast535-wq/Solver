@@ -198,18 +198,34 @@ async function loadEvents(env) {
 const memoryAccess = {
   control: {
     minVersionCode: 1, killSwitch: false, message: '', tgChannelUrl: 'https://t.me/qrewsolver',
-    sitePassword: ''
+    sitePassword: '', blockedVersions: []
   },
   bans: new Map()
 };
 
+function parseBlockedVersions(raw) {
+  try {
+    const arr = JSON.parse(raw || '[]');
+    if (!Array.isArray(arr)) return [];
+    return arr.map(x => ({
+      version: str(x && (x.version || x.v), 30),
+      reason: str(x && x.reason, 300),
+      blockedAt: num(x && x.blockedAt) || 0
+    })).filter(x => x.version);
+  } catch { return []; }
+}
+
 function controlFromRows(rows) {
-  const ctl = { minVersionCode: 1, killSwitch: false, message: '', tgChannelUrl: 'https://t.me/qrewsolver' };
+  const ctl = {
+    minVersionCode: 1, killSwitch: false, message: '', tgChannelUrl: 'https://t.me/qrewsolver',
+    blockedVersions: []
+  };
   for (const r of rows || []) {
     if (r.key === 'min_version_code') ctl.minVersionCode = parseInt(r.value || '1', 10) || 1;
     if (r.key === 'kill_switch') ctl.killSwitch = r.value === '1';
     if (r.key === 'gate_message') ctl.message = r.value || '';
     if (r.key === 'tg_channel_url') ctl.tgChannelUrl = r.value || ctl.tgChannelUrl;
+    if (r.key === 'blocked_versions') ctl.blockedVersions = parseBlockedVersions(r.value);
   }
   return ctl;
 }
@@ -241,7 +257,7 @@ async function loadAccessControl(env, force) {
       return value;
     } catch { /* tables may not exist yet (migration3 not run) */ }
   }
-  const ctl = { ...memoryAccess.control };
+  const ctl = { ...memoryAccess.control, blockedVersions: (memoryAccess.control.blockedVersions || []).slice() };
   delete ctl.sitePassword;
   const value = {
     control: ctl,
@@ -266,6 +282,7 @@ async function setControlValue(env, key, value) {
   if (key === 'gate_message') memoryAccess.control.message = value;
   if (key === 'tg_channel_url') memoryAccess.control.tgChannelUrl = value;
   if (key === 'site_password') memoryAccess.control.sitePassword = value;
+  if (key === 'blocked_versions') memoryAccess.control.blockedVersions = parseBlockedVersions(value);
 }
 
 // Site password lives in D1 control.site_password (editable from the dashboard)
@@ -1465,9 +1482,25 @@ async function testKeyRow(env, row) {
       return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail: r.ok ? 'пошук працює' : text.replace(/\s+/g, ' ').slice(0, 160) };
     }
     if (row.provider === 'vaaya') {
-      const r = await fetch('https://vaaya.ai/api/llm/v1/models', { headers: { Authorization: 'Bearer ' + row.api_key }, signal: AbortSignal.timeout(12000) });
+      const r = await fetch('https://vaaya.ai/api/llm/v1/chat/completions', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + row.api_key, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'deepseek/deepseek-v4-flash:free',
+          messages: [{ role: 'user', content: 'Reply OK' }],
+          stream: false, max_tokens: 8, thinking: { type: 'disabled' }
+        }),
+        signal: AbortSignal.timeout(15000)
+      });
       const text = await r.text();
-      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail: r.ok ? 'Vaaya доступна' : text.replace(/\s+/g, ' ').slice(0, 160) };
+      let detail = r.ok ? 'Vaaya працює' : text.replace(/\s+/g, ' ').slice(0, 160);
+      if (!r.ok) {
+        try {
+          const j = JSON.parse(text);
+          const msg = j && j.error && (j.error.message || j.error);
+          if (msg) detail = String(msg).slice(0, 160);
+        } catch { /* raw detail */ }
+      }
+      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail };
     }
     return { ok: false, status: 0, ms: 0, detail: 'Невідомий провайдер' };
   } catch (e) {
@@ -1509,7 +1542,404 @@ async function searchViaPool(env, query, numResults, ctx) {
   return { error: lastErr };
 }
 
-function accessDecision(access, installId, versionCode) {
+const KNOWN_VERSION_CODES = {
+  '1.3.2': 8, '1.3.1': 7, '1.3.0': 6, '1.2.2': 5,
+  '1.2.1': 4, '1.2': 3, '1.1': 2, '1.0': 1
+};
+
+const MEANINGFUL_EVENTS = new Set([
+  'overlay_allowed', 'assistant_started', 'answer_success', 'answer_error',
+  'prep_used', 'setting_change', 'icon_changed', 'bubble_color_changed', 'stealth_changed'
+]);
+
+// Model code -> marketing device name (subset generated from the Apache-2.0
+// bsthen/device-models dataset, sourced from Google Play supported devices).
+const DEVICE_NAMES = {
+  "21121119SC": "Redmi Note 11 4G",
+  "21121119SG": "Redmi 10 2022",
+  "2201117PG": "POCO M4 Pro",
+  "2201117SY": "Redmi Note 11S",
+  "2201117TY": "Redmi Note 11",
+  "2201123G": "Xiaomi 12",
+  "220233L2G": "Redmi 9A",
+  "220333QNY": "Redmi 10C",
+  "22071219CG": "POCO M5",
+  "2209116AG": "Redmi Note 12 Pro",
+  "22101316G": "Redmi Note 12 Pro 5G",
+  "22101320G": "POCO X5 Pro 5G",
+  "22120RN86G": "Redmi 12C",
+  "22126RN91Y": "Redmi 12C",
+  "2212ARNC4L": "Redmi 12C",
+  "23021RAA2Y": "Redmi Note 12",
+  "23030RAC7Y": "Redmi Note 12S",
+  "23043RP34G": "Xiaomi pad 6",
+  "23053RN02Y": "Redmi 12",
+  "2306EPN60G": "Xiaomi 13T",
+  "23090RA98G": "Redmi Note 13 Pro+ 5G",
+  "23108RN04Y": "Redmi 13C",
+  "2310FPCA4G": "POCO C65",
+  "23113RKC6G": "POCO F6 Pro",
+  "23117RA68G": "Redmi Note 13 Pro",
+  "2311DRK48G": "POCO X6 Pro 5G",
+  "23122PCD1G": "POCO X6 5G",
+  "23124RA7EO": "Redmi Note 13",
+  "23129RN51X": "Redmi A3",
+  "2312DRA50G": "Redmi Note 13 Pro 5G",
+  "2312DRAABG": "Redmi Note 13 5G",
+  "2312FPCA6G": "POCO M6 Pro",
+  "24040RN64Y": "Redmi 13x",
+  "2405CRPFDG": "Redmi Pad Pro",
+  "2406APNFAG": "Xiaomi 14T",
+  "24090RA29G": "Redmi Note 14 Pro 5G",
+  "24095PCADG": "POCO X7",
+  "2409BRN2CA": "Redmi 14C",
+  "2409BRN2CY": "Redmi 14C",
+  "2409FPCC4G": "Poco M7 Pro 5G",
+  "2410FPCC5G": "POCO C75",
+  "24115RA8EG": "Redmi Note 14 Pro+ 5G",
+  "24117RN76E": "Redmi Note 14",
+  "24117RN76O": "Redmi Note 14",
+  "24129PN74G": "Xiaomi 15",
+  "2412DPC0AG": "POCO X7 Pro",
+  "25028RN03Y": "Redmi A5",
+  "2502FRA65G": "Redmi Note 14S",
+  "25040RP0AE": "Redmi Pad 2",
+  "25040RP0AG": "Redmi Pad 2",
+  "25053PC47G": "Poco F7",
+  "25057RN09E": "Redmi 15 5G",
+  "25062PC34G": "POCO M7",
+  "25062RN2DE": "Redmi 15",
+  "25062RN2DY": "Redmi 15",
+  "25069PTEBG": "Xiaomi 15T",
+  "2506BPN68G": "Xiaomi 15T Pro",
+  "25078PC3EE": "POCO C85",
+  "25078PC3EG": "POCO C85",
+  "25078RA3EE": "Redmi 15C",
+  "25078RA3EY": "Redmi 15C",
+  "25080RABDG": "REDMI Note 15 Pro 5G",
+  "25099RP13G": "Redmi Pad 2 Pro",
+  "25100RA69G": "REDMI Note 15 Pro",
+  "2510DRA23E": "REDMI Note 15",
+  "2510EPC8BG": "POCO M8 Pro 5G",
+  "25118PC98G": "POCO M8 5G",
+  "2511FPC34G": "POCO X8 Pro",
+  "25128RN17Y": "REDMI A7 Pro",
+  "26012RN62Y": "REDMI Note 17",
+  "2602DPT53G": "Xiaomi 17T",
+  "2606FRN72Y": "REDMI 17",
+  "2607DPC18G": "POCO X8",
+  "ARMOR 24": "Armor 24",
+  "BRP-NX1M": "HONOR Magic7 Lite",
+  "C80": "C80",
+  "CPH2179": "CPH2179",
+  "CPH2197": "OPPO A74 5G",
+  "CPH2239": "CPH2239",
+  "CPH2411": "OnePlus 10R 5G",
+  "CPH2481": "OPPO Reno8 T",
+  "CPH2557": "A79 5G",
+  "CPH2565": "A78",
+  "CPH2577": "A58",
+  "CPH2581": "OnePlus 12",
+  "CPH2631": "A60",
+  "CPH2637": "Reno12 F/FS 5G",
+  "CPH2669": "A40/A40m",
+  "CPH2687": "Reno12 F",
+  "CPH2689": "Reno13 5G",
+  "CPH2701": "Reno13 F",
+  "CPH2727": "A5/A5m",
+  "CPH2743": "Reno14 F 5G/Reno14 FS 5G",
+  "CPH2799": "A6 Pro",
+  "CPH2801": "Reno15 FS 5G/Reno15 F 5G",
+  "CPH2817": "A6",
+  "CPH2819": "A6x",
+  "G1": "G1",
+  "HMD PULSE PRO": "HMD Pulse Pro",
+  "INFINIX X6525": "Infinix SMART 8 HD",
+  "INFINIX X6526": "SMART 8 Plus",
+  "INFINIX X669D": "Infinix HOT 30i",
+  "INFINIX X6725": "SMART Series",
+  "INFINIX X6728": "Infinix HOT 60i",
+  "INFINIX X6840B": "SMART 20",
+  "INFINIX X6881": "Infinix HOT 50 Pro",
+  "INFINIX X6882": "Infinix HOT 50",
+  "INFINIX X6885": "Infinix HOT 60 Pro",
+  "KINGKONG 8": "KINGKONG 8",
+  "LENOVO TB128XU": "Lenovo Tab M10 Plus 3rd Gen",
+  "M2003J15SC": "Redmi Note 9",
+  "M2004J19C": "Redmi 9 Prime",
+  "M2006C3LG": "Redmi 9A",
+  "M2006C3MNG": "Redmi 9C NFC",
+  "M2101K6G": "Redmi Note 10 Pro",
+  "M2101K7BG": "Redmi Note 10S",
+  "M2101K7BNY": "Redmi Note 10S",
+  "M2102J20SG": "POCO X3 Pro",
+  "M2103K19G": "Redmi Note 10 5G",
+  "M50 PRO": "M50Pro_ROW",
+  "M50_ROW": "M50_ROW",
+  "MEGA 2": "MEGA 2",
+  "MI 9T": "Mi 9T",
+  "MODERN 8": "MODERN 8",
+  "MOTO E13": "moto e13",
+  "MOTO G05": "moto g06 power",
+  "MOTO G06": "moto g06",
+  "MOTO G06 POWER": "moto g06 power",
+  "MOTO G14": "moto g14",
+  "MOTO G23": "moto g23",
+  "MOTO G24": "moto g24",
+  "MOTO G24 POWER": "moto g24 power",
+  "MOTO G32": "moto g32",
+  "MOTO G54 5G": "moto g66j 5G",
+  "MOTO G55 5G": "moto g55 5G",
+  "MOTO G72": "moto g72",
+  "MOTO G84 5G": "moto g84 5G",
+  "MOTO G86 5G": "moto g86 5G",
+  "MOTOROLA EDGE (2021)": "motorola edge (2021)",
+  "MOTOROLA EDGE 50 FUSION": "Motorola Edge 50 Fusion",
+  "MOTOROLA EDGE 50 NEO": "motorola edge 60 neo",
+  "NOKIA G22": "Nokia G22",
+  "NUBIA 8150N": "nubia Neo 5G",
+  "ONEPLUS A6013": "OnePlus6T",
+  "ONEPLUS8PRO": "OnePlus 8 Pro",
+  "PIXEL 6 PRO": "Pixel 6 Pro",
+  "PIXEL 7 PRO": "Pixel 7 Pro",
+  "PIXEL 8 PRO": "Pixel 8 Pro",
+  "PJX110": "Oneplus Ace 3 Pro",
+  "REDMI 5 PLUS": "Redmi 5 Plus",
+  "REDMI NOTE 8 PRO": "Redmi Note 8 Pro",
+  "REDMI NOTE 8T": "Redmi Note 8T",
+  "REDMI NOTE 9 PRO": "Redmi Note 9 Pro",
+  "REDMI NOTE 9S": "Redmi Note 9S",
+  "RMX3231": "realme C11 2021",
+  "RMX3263": "realme C21-Y",
+  "RMX3430": "realme narzo 50A",
+  "RMX3493": "realme 9i",
+  "RMX3709": "realme GT3 240W",
+  "RMX3710": "realme C55",
+  "RMX3760": "realme C53",
+  "RMX3871": "realme 12",
+  "RMX3930": "realme C61",
+  "RMX3938": "realme Note 60x",
+  "RMX3941": "realme C75",
+  "RMX5111": "realme 15T",
+  "RMX5303": "realme C71",
+  "RMX5313": "realme Note 70T",
+  "RMX5566": "realme C85",
+  "SM-A032F": "Galaxy A03 Core",
+  "SM-A037F": "Galaxy A03s",
+  "SM-A045F": "Galaxy A04",
+  "SM-A055F": "Galaxy A05",
+  "SM-A057G": "Galaxy A05s",
+  "SM-A065F": "Galaxy A06",
+  "SM-A075F": "Galaxy A07",
+  "SM-A127F": "Galaxy A12",
+  "SM-A135F": "Galaxy A13",
+  "SM-A145F": "Galaxy A14",
+  "SM-A155F": "Galaxy A15",
+  "SM-A165F": "Galaxy A16",
+  "SM-A175F": "Galaxy A17",
+  "SM-A176B": "Galaxy A17 5G",
+  "SM-A225F": "Galaxy A22",
+  "SM-A235F": "Galaxy A23",
+  "SM-A245F": "Galaxy A24",
+  "SM-A256B": "Galaxy A25 5G",
+  "SM-A266B": "Galaxy A26 5G",
+  "SM-A266M": "Galaxy A26 5G",
+  "SM-A276B": "Galaxy A27 5G",
+  "SM-A325F": "Galaxy A32",
+  "SM-A346E": "Galaxy A34 5G",
+  "SM-A356B": "Galaxy A35 5G",
+  "SM-A366B": "Galaxy A36 5G",
+  "SM-A515F": "Galaxy A51",
+  "SM-A546E": "Galaxy A54 5G",
+  "SM-A556B": "Galaxy A55 5G",
+  "SM-A566B": "Galaxy A56 5G",
+  "SM-A576B": "Galaxy A57 5G",
+  "SM-A6060": "Galaxy A60",
+  "SM-A715F": "Galaxy A71",
+  "SM-A736B": "Galaxy A73 5G",
+  "SM-G780G": "Galaxy S20 FE",
+  "SM-G975F": "Galaxy S10+",
+  "SM-G998B": "Galaxy S21 Ultra 5G",
+  "SM-M127F": "Galaxy M12",
+  "SM-M135F": "Galaxy M13",
+  "SM-M325FV": "Galaxy M32",
+  "SM-M336B": "Galaxy M33 5G",
+  "SM-M356B": "Galaxy M35 5G",
+  "SM-S721B": "Galaxy S24 FE",
+  "SM-S731B": "Galaxy S25 FE",
+  "SM-S741B": "Galaxy S26 FE",
+  "SM-S901E": "Galaxy S22",
+  "SM-S911B": "Galaxy S23",
+  "SM-S911W": "Galaxy S23",
+  "SM-S921B": "Galaxy S24",
+  "SM-S928N": "Galaxy S24 Ultra",
+  "SM-S938B": "Galaxy S25 Ultra",
+  "SM-S942B": "Galaxy S26",
+  "SM-T220": "Galaxy Tab A7 Lite",
+  "SM-X200": "Galaxy Tab A8",
+  "SM-X230": "Galaxy Tab A11+",
+  "TAB 90": "Tab 90",
+  "TAB A11 PRO": "Tab A11 Pro",
+  "TB330XU": "Lenovo Tab M11",
+  "TB336FU": "联想平板电脑 昭阳K11",
+  "TB351FU": "Lenovo Tab Plus",
+  "TECNO BD4I": "POP 5 LTE",
+  "TECNO BG6": "TECNO SPARK Go 2024",
+  "TECNO CK7N": "CAMON 20 Pro",
+  "TECNO KG5K": "TECNO SPARK 8C",
+  "TECNO KI7": "TECNO SPARK 10 Pro",
+  "TECNO KJ6": "TECNO SPARK 20 Pro",
+  "TECNO KL4": "TECNO SPARK Go 1",
+  "TECNO KL5N": "TECNO SPARK 30C",
+  "TECNO KL6": "TECNO SPARK 30",
+  "TECNO KL7": "TECNO SPARK 30 Pro",
+  "V2352A": "iQOO Z9 Turbo",
+  "V2514": "X300 Pro",
+  "Z2352N": "nubia Neo 2 5G",
+  "Z2356": "nubia V60",
+  "Z2450": "Z2450",
+  "Z2459": "Z2459",
+  "Z2464N": "nubia Neo 3 5G",
+  "Z2465N": "nubia Neo 3 GT 5G",
+  "Z2474": "nubia A76",
+  "Z2570N": "Z2570N",
+  "ZTE 2050": "ZTE 2050",
+  "ZTE A7050": "ZTE Blade V41 Smart"
+};
+
+function prettyManufacturer(mf) {
+  const s = String(mf || '').trim();
+  if (!s) return '';
+  const low = s.toLowerCase();
+  const map = {
+    'samsung': 'Samsung', 'xiaomi': 'Xiaomi', 'oppo': 'OPPO', 'vivo': 'vivo',
+    'realme': 'realme', 'oneplus': 'OnePlus', 'google': 'Google', 'motorola': 'Motorola',
+    'infinix': 'Infinix', 'tecno': 'TECNO', 'tecno mobile limited': 'TECNO',
+    'hmd global': 'HMD Global', 'lenovo': 'Lenovo', 'zte': 'ZTE', 'nubia': 'nubia',
+    'honor': 'HONOR', 'oscal': 'OSCAL', 'ulefone': 'Ulefone', 'oukitel': 'OUKITEL',
+    'cubot': 'CUBOT', 'blackview': 'Blackview', 'teclast': 'Teclast', 'apple': 'Apple'
+  };
+  return map[low] || (s.charAt(0).toUpperCase() + s.slice(1));
+}
+
+function friendlyDeviceName(manufacturer, model) {
+  const mf = String(manufacturer || '').trim();
+  const md = String(model || '').replace(/\s+/g, ' ').trim();
+  if (/sdk_gphone|emulator|android sdk/i.test(md)) return 'Емулятор Android';
+  if (!mf && /^iPhone/i.test(md)) return 'Apple iPhone (Safari)';
+  if (!mf && /^iPad/i.test(md)) return 'Apple iPad (Safari)';
+  if (mf.toLowerCase() === 'apple') return md ? 'Apple ' + md : 'Apple iPhone';
+  const prettyMf = prettyManufacturer(mf);
+  if (!md) return prettyMf || 'Невідомий пристрій';
+  if (/^Web \(Safari\)$|^Android \(browser\)$/i.test(md)) return md;
+  const mapped = DEVICE_NAMES[md.toUpperCase()] || DEVICE_NAMES[md] || '';
+  if (!mapped) return [prettyMf, md].filter(Boolean).join(' ');
+  const lowMapped = mapped.toLowerCase();
+  const lowMf = mf.toLowerCase();
+  const brandInName = lowMf && lowMapped.includes(lowMf);
+  if (brandInName) return mapped;
+  if (lowMf === 'xiaomi' && /^(redmi|poco)/i.test(mapped)) return mapped;
+  if (lowMf === 'samsung' && /^galaxy/i.test(mapped)) return 'Samsung ' + mapped;
+  if (lowMf === 'google' && /^pixel/i.test(mapped)) return 'Google ' + mapped;
+  if (lowMf === 'oppo' && /^[a-z0-9]/i.test(mapped)) return 'OPPO ' + mapped;
+  if (lowMf === 'vivo' && /^[a-z0-9]/i.test(mapped)) return 'vivo ' + mapped;
+  if (lowMf === 'motorola' && /^moto/i.test(mapped)) return 'Motorola ' + mapped;
+  if (lowMf === 'oneplus' && /^oneplus/i.test(mapped)) return mapped;
+  if (lowMf === 'realme' && /^realme/i.test(mapped)) return mapped;
+  if (lowMf === 'infinix' && /^infinix/i.test(mapped)) return mapped;
+  if (lowMf === 'tecno' && /^tecno/i.test(mapped)) return mapped;
+  if (lowMf === 'honor' && /^honor/i.test(mapped)) return mapped;
+  if (lowMf === 'lenovo' && /^lenovo/i.test(mapped)) return mapped;
+  return prettyMf ? prettyMf + ' ' + mapped : mapped;
+}
+
+function normalizeDevice(manufacturer, model) {
+  return friendlyDeviceName(manufacturer, model);
+}
+
+const INTERNAL_DEVICE_RE = /24116RACCG|sdk_gphone|emulator|Android SDK built for|Android-x86_64|generic_x86|vbox86|goldfish|ranchu|AOSP on IA|Web \(Safari\)|Android \(browser\)/i;
+
+function isInternalDevice(manufacturer, model) {
+  const text = String(manufacturer || '') + ' ' + String(model || '');
+  return INTERNAL_DEVICE_RE.test(text);
+}
+
+function internalInstallIds(events) {
+  const ids = new Set();
+  for (const e of events || []) {
+    if (e.install_id && isInternalDevice(e.manufacturer, e.model)) ids.add(e.install_id);
+  }
+  return ids;
+}
+
+const KYIV_TZ = 'Europe/Kyiv';
+let kyivFormatter = null;
+try {
+  kyivFormatter = new Intl.DateTimeFormat('uk-UA', {
+    timeZone: KYIV_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, hourCycle: 'h23'
+  });
+} catch { kyivFormatter = null; }
+
+function fmtKyiv(ms) {
+  if (!ms) return '—';
+  try {
+    if (kyivFormatter) return kyivFormatter.format(new Date(ms)).replace(',', '');
+  } catch { /* fallback below */ }
+  const d = new Date(ms);
+  const p = n => String(n).padStart(2, '0');
+  return p(d.getUTCDate()) + '.' + p(d.getUTCMonth() + 1) + '.' + d.getUTCFullYear() + ' ' +
+    p(d.getUTCHours()) + ':' + p(d.getUTCMinutes()) + ':' + p(d.getUTCSeconds()) + ' UTC';
+}
+
+const kyivOffsetCache = new Map();
+function kyivOffsetMinutes(ms) {
+  const d = new Date(ms);
+  const key = d.toISOString().slice(0, 10);
+  if (kyivOffsetCache.has(key)) return kyivOffsetCache.get(key);
+  let off = 120;
+  try {
+    const f = new Intl.DateTimeFormat('en-US', {
+      timeZone: KYIV_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, hourCycle: 'h23'
+    });
+    const parts = {};
+    for (const p of f.formatToParts(d)) parts[p.type] = p.value;
+    const localAsUtc = Date.UTC(+parts.year, +parts.month - 1, +parts.day, (+parts.hour) % 24, +parts.minute, +parts.second);
+    off = Math.round((localAsUtc - d.getTime()) / 60000);
+  } catch { /* use +02:00 fallback */ }
+  if (kyivOffsetCache.size > 400) kyivOffsetCache.clear();
+  kyivOffsetCache.set(key, off);
+  return off;
+}
+
+function kyivDate(ms) {
+  return new Date(ms + kyivOffsetMinutes(ms) * 60000);
+}
+
+function kyivDayKey(ms) {
+  return kyivDate(ms).toISOString().slice(0, 10);
+}
+
+function kyivHour(ms) {
+  return kyivDate(ms).getUTCHours();
+}
+
+function fmtKyivBucket(ts, bucketMs) {
+  const d = kyivDate(ts);
+  const p = n => String(n).padStart(2, '0');
+  const date = p(d.getUTCDate()) + '.' + p(d.getUTCMonth() + 1);
+  const time = p(d.getUTCHours()) + ':' + p(d.getUTCMinutes());
+  if (bucketMs <= 60000) return date + ' ' + time + ':' + p(d.getUTCSeconds());
+  if (bucketMs <= 3600000) return date + ' ' + time;
+  return date + '.' + d.getUTCFullYear();
+}
+
+function versionCodeOf(version) {
+  return KNOWN_VERSION_CODES[String(version || '').trim()] || 0;
+}
+
+function accessDecision(access, installId, versionCode, versionName) {
   const ctl = access.control || {};
   const row = (access.bans || []).find(b => b.installId === installId) || null;
   const tg = ctl.tgChannelUrl || 'https://t.me/qrewsolver';
@@ -1517,6 +1947,24 @@ function accessDecision(access, installId, versionCode) {
     return {
       blocked: true, code: 'kill_switch', tgChannelUrl: tg,
       message: ctl.message || 'Сервіс тимчасово зупинено власником. Спробуйте пізніше або слідкуйте за каналом.'
+    };
+  }
+  const vn = String(versionName || '').trim();
+  let vc = parseInt(versionCode || '0', 10) || 0;
+  if (!vc && vn) vc = versionCodeOf(vn);
+  const blockedList = Array.isArray(ctl.blockedVersions) ? ctl.blockedVersions : [];
+  const hit = blockedList.find(b => {
+    if (vn && String(b.version || '').toLowerCase() === vn.toLowerCase()) return true;
+    const bc = versionCodeOf(b.version);
+    return vc > 0 && bc > 0 && bc === vc;
+  });
+  if (hit) {
+    const reason = String(hit.reason || '').trim();
+    return {
+      blocked: true, code: 'version_blocked', version: hit.version, reason, tgChannelUrl: tg,
+      message: reason
+        ? 'Версію Solver ' + hit.version + ' заблоковано. Причина: ' + reason + '. Оновіть застосунок, щоб продовжити.'
+        : 'Версію Solver ' + hit.version + ' заблоковано адміністратором. Оновіть застосунок, щоб продовжити.'
     };
   }
   if (row && row.banned) {
@@ -1528,7 +1976,6 @@ function accessDecision(access, installId, versionCode) {
     };
   }
   const minVc = ctl.minVersionCode || 1;
-  const vc = parseInt(versionCode || '0', 10) || 0;
   if (vc > 0 && vc < minVc) {
     return {
       blocked: true, code: 'outdated', minVersionCode: minVc, tgChannelUrl: tg,
@@ -1538,6 +1985,58 @@ function accessDecision(access, installId, versionCode) {
   return {
     blocked: false, code: 'ok', minVersionCode: minVc, tgChannelUrl: tg,
     dailyLimit: row ? (row.dailyLimit || 0) : 0
+  };
+}
+
+function serverAccessBlock(access, installId, versionCode, versionName) {
+  const d = accessDecision(access, installId, versionCode, versionName);
+  if (!d.blocked) return null;
+  return { code: d.code, message: d.message || 'Доступ обмежено адміністратором.' };
+}
+
+function parseTimeParam(v) {
+  if (v == null) return null;
+  const s = String(v).trim();
+  if (!s) return null;
+  if (/^\d{10,}$/.test(s)) {
+    let n = parseInt(s, 10);
+    if (n < 1e12) n *= 1000;
+    return isFinite(n) ? n : null;
+  }
+  const t = Date.parse(s);
+  return isFinite(t) ? t : null;
+}
+
+function resolveRange(opts, minTs, now) {
+  let fromMs = opts && opts.fromMs != null ? opts.fromMs : null;
+  let toMs = opts && opts.toMs != null ? opts.toMs : null;
+  const allTime = fromMs == null && toMs == null;
+  if (toMs == null) toMs = now;
+  if (fromMs == null) fromMs = (minTs != null && minTs < toMs) ? minTs : toMs - 86400000;
+  if (fromMs > toMs) { const tmp = fromMs; fromMs = toMs; toMs = tmp; }
+  const durationMs = Math.max(1, toMs - fromMs);
+  const unitMs = { second: 1000, minute: 60000, hour: 3600000, day: 86400000 };
+  let requested = opts && opts.bucket ? String(opts.bucket) : 'auto';
+  if (!['auto', 'second', 'minute', 'hour', 'day'].includes(requested)) requested = 'auto';
+  let bucket = requested;
+  if (bucket === 'auto') {
+    if (durationMs <= 3 * 60000) bucket = 'second';
+    else if (durationMs <= 6 * 3600000) bucket = 'minute';
+    else if (durationMs <= 14 * 86400000) bucket = 'hour';
+    else bucket = 'day';
+  }
+  const order = ['second', 'minute', 'hour', 'day'];
+  let bucketMs = unitMs[bucket];
+  let coerced = false;
+  while (durationMs / bucketMs > 2880 && bucket !== 'day') {
+    bucket = order[order.indexOf(bucket) + 1];
+    bucketMs = unitMs[bucket];
+    coerced = true;
+  }
+  return {
+    fromMs, toMs, durationMs, bucket, bucketMs, bucketCoerced: coerced, allTime,
+    fromIso: new Date(fromMs).toISOString(), toIso: new Date(toMs).toISOString(),
+    label: fmtKyiv(fromMs) + ' — ' + fmtKyiv(toMs)
   };
 }
 
@@ -1557,31 +2056,11 @@ function median(nums) {
   return s[Math.floor(s.length / 2)];
 }
 
-function normalizeDevice(manufacturer, model) {
-  const mf = String(manufacturer || '').trim();
-  const md = String(model || '').replace(/\s+/g, ' ').trim();
-  if (/sdk_gphone|emulator|android sdk/i.test(md)) return 'Емулятор Android';
-  if (!mf && /^iPhone/i.test(md)) return 'Apple iPhone (Safari)';
-  if (!mf && /^iPad/i.test(md)) return 'Apple iPad (Safari)';
-  const prettyMf = mf ? mf.charAt(0).toUpperCase() + mf.slice(1).toLowerCase() : '';
-  return [prettyMf, md].filter(Boolean).join(' ') || 'Невідомий пристрій';
-}
-
-// Owner/emulator devices stay visible in a separate "internal" filter for
-// debugging, but never count toward public statistics, exports or alerts.
-const INTERNAL_DEVICE_RE = /24116RACCG|sdk_gphone|emulator|Android SDK built for|Android-x86_64|generic_x86|vbox86|goldfish|ranchu|AOSP on IA/i;
-
-function isInternalDevice(manufacturer, model) {
-  const text = String(manufacturer || '') + ' ' + String(model || '');
-  return INTERNAL_DEVICE_RE.test(text);
-}
-
-function internalInstallIds(events) {
-  const ids = new Set();
-  for (const e of events || []) {
-    if (e.install_id && isInternalDevice(e.manufacturer, e.model)) ids.add(e.install_id);
-  }
-  return ids;
+function percentile(nums, p) {
+  if (!nums.length) return 0;
+  const s = nums.slice().sort((x, y) => x - y);
+  const idx = Math.min(s.length - 1, Math.max(0, Math.ceil(p * s.length) - 1));
+  return s[idx];
 }
 
 function providerGroup(k) {
@@ -1601,22 +2080,25 @@ function keyLabel(k) {
   return providerGroup(k).label;
 }
 
-function summarize(events) {
+function summarize(allEventsInput, rangeOpts, blockedVersions) {
   const now = Date.now();
-  const today = dayKey(now);
+  const today = kyivDayKey(now);
+  const allEventsRaw = Array.isArray(allEventsInput) ? allEventsInput : [];
+  const internalIds = internalInstallIds(allEventsRaw);
+  const filteredEvents = allEventsRaw.filter(e =>
+    e && e.install_id && !internalIds.has(e.install_id) && !isInternalDevice(e.manufacturer, e.model));
   const installs = new Map();
 
-  for (const e of events) {
+  for (const e of filteredEvents) {
     const id = e.install_id;
-    if (!id) continue;
     let u = installs.get(id);
     if (!u) {
       u = {
         id, firstTs: e.ts, lastTs: e.ts, country: '', manufacturer: '', model: '',
         android: '', appVersion: '', launches: 0, answers: 0, errors: 0,
         activeDays: new Set(), modes: {}, lastMode: '', durations: [], confs: [],
-        hasOverlay: false, hasStarted: false, hasAnswer: false, keys: {},
-        tokens: 0, lastQuestion: '', settings: {}, settingsTs: {},
+        hasOverlay: false, hasStarted: false, hasAnswer: false, hasPrep: false, meaningful: false,
+        keys: {}, tokens: 0, lastQuestion: '', settings: {}, settingsTs: {},
         lastProvider: '', lastAnswer: ''
       };
       installs.set(id, u);
@@ -1631,10 +2113,12 @@ function summarize(events) {
       if (e.mode && e.event === 'answer_success') u.lastMode = e.mode;
     }
     if (!u.country && e.country) u.country = e.country;
-    u.activeDays.add(dayKey(e.ts));
+    u.activeDays.add(kyivDayKey(e.ts));
+    if (MEANINGFUL_EVENTS.has(e.event)) u.meaningful = true;
     if (e.event === 'app_open' || e.event === 'install') u.launches++;
     if (e.event === 'overlay_allowed') u.hasOverlay = true;
     if (e.event === 'assistant_started') u.hasStarted = true;
+    if (e.event === 'prep_used') u.hasPrep = true;
     if (e.event === 'answer_success') {
       u.answers++;
       u.hasAnswer = true;
@@ -1668,10 +2152,9 @@ function summarize(events) {
   }
 
   const allUsers = Array.from(installs.values());
-  const internalIds = internalInstallIds(events);
-  const internalUsers = allUsers.filter(u => internalIds.has(u.id));
-  const users = allUsers.filter(u => !internalIds.has(u.id));
-  const realEvents = events.filter(e => !internalIds.has(e.install_id));
+  const users = allUsers.filter(u => u.meaningful);
+  const activeIds = new Set(users.map(u => u.id));
+  const events = filteredEvents.filter(e => activeIds.has(e.install_id));
   const totalInstalls = users.length;
   const activeToday = users.filter(u => u.activeDays.has(today)).length;
   const since7 = new Set();
@@ -1685,11 +2168,11 @@ function summarize(events) {
   }
 
   let answersTotal = 0, errorsTotal = 0, tokensTotal = 0, searchUsedTotal = 0;
-  const modeCounts = {}, errorCounts = {}, deviceCounts = {}, androidCounts = {}, versionCounts = {};
+  const modeCounts = {}, errorCounts = {}, deviceCounts = {}, androidCounts = {}, versionCounts = {}, countryCounts = {};
   const platformCounts = { android: 0, ios: 0, other: 0 };
   const allDurations = [];
+  const allConfs = [];
   const keyStats = new Map();
-
   function keyStat(k) {
     const group = providerGroup(typeof k === 'number' ? k : -1);
     if (!keyStats.has(group.id)) {
@@ -1703,11 +2186,41 @@ function summarize(events) {
     return keyStats.get(group.id);
   }
 
-  for (const e of realEvents) {
+  const versionStats = new Map();
+  for (const e of filteredEvents) {
+    if (!activeIds.has(e.install_id)) continue;
+    const v = String(e.app_version || '').trim() || '(невідома)';
+    let vs = versionStats.get(v);
+    if (!vs) { vs = { version: v, installs: new Set(), answers: 0, errors: 0, launches: 0, firstTs: e.ts, lastTs: e.ts }; versionStats.set(v, vs); }
+    vs.installs.add(e.install_id);
+    vs.firstTs = Math.min(vs.firstTs, e.ts);
+    vs.lastTs = Math.max(vs.lastTs, e.ts);
+    if (e.event === 'answer_success') vs.answers++;
+    if (e.event === 'answer_error') vs.errors++;
+    if (e.event === 'app_open' || e.event === 'install') vs.launches++;
+  }
+  for (const b of (blockedVersions || [])) {
+    const v = String(b.version || '').trim(); if (!v) continue;
+    if (!versionStats.has(v)) versionStats.set(v, { version: v, installs: new Set(), answers: 0, errors: 0, launches: 0, firstTs: 0, lastTs: 0 });
+  }
+  const blockedMap = new Map((blockedVersions || []).map(b => [String(b.version || '').toLowerCase(), b]));
+  const versions = Array.from(versionStats.values()).map(v => {
+    const b = blockedMap.get(v.version.toLowerCase());
+    return {
+      version: v.version, code: versionCodeOf(v.version),
+      installs: v.installs.size, answers: v.answers, errors: v.errors, launches: v.launches,
+      firstTs: v.firstTs, lastTs: v.lastTs,
+      firstSeen: v.firstTs ? fmtKyiv(v.firstTs) : '—', lastSeen: v.lastTs ? fmtKyiv(v.lastTs) : '—',
+      blocked: !!b, reason: b ? (b.reason || '') : '', blockedAt: b ? (b.blockedAt || 0) : 0
+    };
+  }).sort((a, b) => (b.code || 0) - (a.code || 0) || (b.lastTs || 0) - (a.lastTs || 0) || a.version.localeCompare(b.version));
+
+  for (const e of events) {
     if (e.event === 'answer_success') {
       answersTotal++;
       if (e.mode) modeCounts[e.mode] = (modeCounts[e.mode] || 0) + 1;
       if (e.duration_ms > 0) allDurations.push(e.duration_ms);
+      if (typeof e.confidence === 'number') allConfs.push(e.confidence);
       if (e.search_used) searchUsedTotal++;
       const toks = num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens));
       tokensTotal += toks;
@@ -1732,17 +2245,17 @@ function summarize(events) {
     }
   }
   for (const u of users) {
-    const devKey = normalizeDevice(u.manufacturer, u.model);
+    const devKey = friendlyDeviceName(u.manufacturer, u.model);
     deviceCounts[devKey] = (deviceCounts[devKey] || 0) + 1;
     if (u.android) androidCounts[u.android] = (androidCounts[u.android] || 0) + 1;
     if (u.appVersion) versionCounts[u.appVersion] = (versionCounts[u.appVersion] || 0) + 1;
     if (u.manufacturer === 'Apple') platformCounts.ios++;
     else if (u.manufacturer) platformCounts.android++;
     else platformCounts.other++;
+    if (u.country) countryCounts[u.country] = (countryCounts[u.country] || 0) + 1;
   }
 
-  // Key health: healthy when it answered recently without fresh errors.
-  const providerOrder = ['groq', 'gemini', 'dlnew', 'openrouter', 'kado', 'packet', 'vaaya', 'gptoss', 'legacy', 'service'];
+  const providerOrder = ['gemini', 'groq', 'dlnew', 'vaaya', 'gptoss', 'openrouter', 'kado', 'packet', 'legacy', 'service'];
   const keysHealth = Array.from(keyStats.values()).map(ks => {
     let status = 'unknown';
     if (ks.key === 'legacy') status = 'closed';
@@ -1765,41 +2278,44 @@ function summarize(events) {
     return b.success - a.success;
   });
 
+  const pct = (n, d) => d > 0 ? Math.round(n * 1000 / d) / 10 : 0;
+  const round2 = n => Math.round(n * 100) / 100;
+  const round4 = n => Math.round(n * 10000) / 10000;
   const funnel = {
     installs: totalInstalls,
     overlay: users.filter(u => u.hasOverlay).length,
     started: users.filter(u => u.hasStarted).length,
     answered: users.filter(u => u.hasAnswer).length
   };
-  const pct = (n, d) => d > 0 ? Math.round(n * 1000 / d) / 10 : 0;
-
   let eligible1 = 0, retained1 = 0, eligible7 = 0, retained7 = 0;
   for (const u of users) {
     const d1 = dayDiff(u.firstTs, now);
     if (d1 >= 1) {
       eligible1++;
-      if (u.activeDays.has(dayKey(u.firstTs + 86400000))) retained1++;
+      if (u.activeDays.has(kyivDayKey(u.firstTs + 86400000))) retained1++;
     }
     if (d1 >= 7) {
       eligible7++;
-      if (u.activeDays.has(dayKey(u.firstTs + 7 * 86400000))) retained7++;
+      if (u.activeDays.has(kyivDayKey(u.firstTs + 7 * 86400000))) retained7++;
     }
   }
 
   const series = [];
+  const eventByDay = new Map();
+  for (const e of events) {
+    const k = kyivDayKey(e.ts);
+    let d = eventByDay.get(k);
+    if (!d) { d = { ans: 0, opens: 0, errs: 0, toks: 0 }; eventByDay.set(k, d); }
+    if (e.event === 'answer_success') { d.ans++; d.toks += num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)); }
+    if (e.event === 'app_open' || e.event === 'install') d.opens++;
+    if (e.event === 'answer_error') d.errs++;
+  }
   for (let i = 13; i >= 0; i--) {
-    const day = dayKey(now - i * 86400000);
-    let ans = 0, opens = 0, errs = 0, toks = 0;
-    for (const e of realEvents) {
-      if (dayKey(e.ts) !== day) continue;
-      if (e.event === 'answer_success') { ans++; toks += num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)); }
-      if (e.event === 'app_open' || e.event === 'install') opens++;
-      if (e.event === 'answer_error') errs++;
-    }
-    series.push({ day, answers: ans, opens, errors: errs, tokens: toks });
+    const day = kyivDayKey(now - i * 86400000);
+    const d = eventByDay.get(day) || { ans: 0, opens: 0, errs: 0, toks: 0 };
+    series.push({ day, answers: d.ans, opens: d.opens, errors: d.errs, tokens: d.toks });
   }
 
-  // Duration buckets: is Solver thinking long on simple questions?
   const buckets = [
     { label: '< 2 c', n: 0 }, { label: '2–5 c', n: 0 }, { label: '5–15 c', n: 0 },
     { label: '15–30 c', n: 0 }, { label: '30+ c', n: 0 }
@@ -1812,7 +2328,7 @@ function summarize(events) {
     else buckets[4].n++;
   }
 
-  const answerEvents = realEvents.filter(e => e.event === 'answer_success');
+  const answerEvents = events.filter(e => e.event === 'answer_success');
   const answerView = e => ({
     ts: e.ts, question: e.question || '', answerText: e.answer_text || '',
     answerLetter: e.answer_letter || '', options: parseOptions(e),
@@ -1823,27 +2339,12 @@ function summarize(events) {
     promptTokens: num(e.prompt_tokens), completionTokens: num(e.completion_tokens),
     optionsCount: e.options_count || 0, searchUsed: !!e.search_used,
     installShort: (e.install_id || '').slice(0, 8),
-    device: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown'
+    device: friendlyDeviceName(e.manufacturer, e.model) || 'unknown',
+    rawDevice: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown'
   });
-  const slowAnswers = answerEvents
-    .slice()
-    .sort((a, b) => (b.duration_ms || 0) - (a.duration_ms || 0))
-    .slice(0, 20)
-    .map(answerView);
-
-  const recentQuestions = answerEvents
-    .filter(e => e.mode !== 'VIDEO_SCRIPT')
-    .slice()
-    .sort((a, b) => b.ts - a.ts)
-    .slice(0, 100)
-    .map(answerView);
-
-  const lowConfidence = answerEvents
-    .filter(e => typeof e.confidence === 'number' && e.confidence < 0.6 && e.mode !== 'VIDEO_SCRIPT')
-    .slice()
-    .sort((a, b) => b.ts - a.ts)
-    .slice(0, 30)
-    .map(answerView);
+  const slowAnswers = answerEvents.slice().sort((a, b) => (b.duration_ms || 0) - (a.duration_ms || 0)).slice(0, 20).map(answerView);
+  const recentQuestions = answerEvents.filter(e => e.mode !== 'VIDEO_SCRIPT').slice().sort((a, b) => b.ts - a.ts).slice(0, 100).map(answerView);
+  const lowConfidence = answerEvents.filter(e => typeof e.confidence === 'number' && e.confidence < 0.6 && e.mode !== 'VIDEO_SCRIPT').slice().sort((a, b) => b.ts - a.ts).slice(0, 30).map(answerView);
 
   const settingsDistribution = {};
   for (const u of users) {
@@ -1853,43 +2354,186 @@ function summarize(events) {
     }
   }
 
-  const recentSettingChanges = realEvents
-    .filter(e => e.event === 'setting_change')
-    .slice()
-    .sort((a, b) => b.ts - a.ts)
-    .slice(0, 100)
+  const recentSettingChanges = events
+    .filter(e => e.event === 'setting_change').slice().sort((a, b) => b.ts - a.ts).slice(0, 100)
     .map(e => ({
       ts: e.ts, userShort: (e.install_id || '').slice(0, 8),
       key: e.setting_key || '', value: e.setting_value || '',
-      device: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown'
+      device: friendlyDeviceName(e.manufacturer, e.model) || 'unknown'
     }));
 
-  const perUser = allUsers
+  const minTs = events.length ? Math.min(...events.map(e => e.ts)) : now;
+  const range = resolveRange(rangeOpts || {}, minTs, now);
+  const periodEvents = events.filter(e => e.ts >= range.fromMs && e.ts <= range.toMs);
+  const periodUsers = new Set();
+  const periodModes = {}, periodErrors = {}, periodEventCounts = {};
+  const periodDurations = [], periodConfs = [];
+  let pLaunches = 0, pAnswers = 0, pErrors = 0, pTokens = 0, pSearchUsed = 0;
+  const reqEvents = [];
+  const periodByUser = new Map();
+  const hourAgg = Array.from({ length: 24 }, (_, h) => ({ hour: h, requests: 0, success: 0, errors: 0, tokens: 0, users: new Set() }));
+  const weekLabels = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Нд'];
+  const weekAgg = weekLabels.map((label, i) => ({ day: i, label, requests: 0, success: 0, errors: 0, tokens: 0, users: new Set() }));
+  const peakMaps = { second: new Map(), minute: new Map(), hour: new Map(), day: new Map() };
+
+  for (const e of periodEvents) {
+    periodUsers.add(e.install_id);
+    periodEventCounts[e.event] = (periodEventCounts[e.event] || 0) + 1;
+    const ts = e.ts;
+    const dt = kyivDate(ts);
+    const h = dt.getUTCHours();
+    const wd = (dt.getUTCDay() + 6) % 7;
+    hourAgg[h].users.add(e.install_id);
+    weekAgg[wd].users.add(e.install_id);
+    if (e.event === 'app_open' || e.event === 'install') pLaunches++;
+    if (e.event === 'answer_success' || e.event === 'answer_error') {
+      reqEvents.push(e);
+      const isOk = e.event === 'answer_success';
+      const toks = isOk ? (num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens))) : 0;
+      if (isOk) {
+        pAnswers++;
+        if (e.mode) periodModes[e.mode] = (periodModes[e.mode] || 0) + 1;
+        if (e.duration_ms > 0) periodDurations.push(e.duration_ms);
+        if (typeof e.confidence === 'number') periodConfs.push(e.confidence);
+        if (e.search_used) pSearchUsed++;
+        pTokens += toks;
+      } else {
+        pErrors++;
+        const k = e.error || 'error';
+        periodErrors[k] = (periodErrors[k] || 0) + 1;
+      }
+      hourAgg[h].requests++; hourAgg[h].success += isOk ? 1 : 0; hourAgg[h].errors += isOk ? 0 : 1; hourAgg[h].tokens += toks;
+      weekAgg[wd].requests++; weekAgg[wd].success += isOk ? 1 : 0; weekAgg[wd].errors += isOk ? 0 : 1; weekAgg[wd].tokens += toks;
+      let pu = periodByUser.get(e.install_id);
+      if (!pu) { pu = { id: e.install_id, requests: 0, answers: 0, errors: 0, tokens: 0, hours: {}, lastTs: 0 }; periodByUser.set(e.install_id, pu); }
+      pu.requests++;
+      if (isOk) { pu.answers++; pu.tokens += toks; } else pu.errors++;
+      pu.hours[h] = (pu.hours[h] || 0) + 1;
+      if (ts > pu.lastTs) pu.lastTs = ts;
+      const pSec = Math.floor(ts / 1000) * 1000;
+      const pMin = Math.floor(ts / 60000) * 60000;
+      const pHour = Math.floor(ts / 3600000) * 3600000;
+      const pDay = kyivDayKey(ts);
+      peakMaps.second.set(pSec, (peakMaps.second.get(pSec) || 0) + 1);
+      peakMaps.minute.set(pMin, (peakMaps.minute.get(pMin) || 0) + 1);
+      peakMaps.hour.set(pHour, (peakMaps.hour.get(pHour) || 0) + 1);
+      if (!peakMaps.day.has(pDay)) peakMaps.day.set(pDay, { count: 0, ts });
+      const pd = peakMaps.day.get(pDay); pd.count++;
+    }
+  }
+  const topPeak = map => {
+    let best = { count: 0, ts: 0 };
+    for (const [k, v] of map.entries()) {
+      const count = typeof v === 'number' ? v : v.count;
+      const ts = typeof v === 'number' ? k : v.ts;
+      if (count > best.count) best = { count, ts };
+    }
+    return best;
+  };
+  const dayPeak = topPeak(peakMaps.day);
+  const peaks = {
+    second: topPeak(peakMaps.second),
+    minute: topPeak(peakMaps.minute),
+    hour: topPeak(peakMaps.hour),
+    day: dayPeak
+  };
+
+  const bucketStart = Math.floor(range.fromMs / range.bucketMs) * range.bucketMs;
+  const bucketCount = Math.max(1, Math.min(2880, Math.floor((range.toMs - bucketStart) / range.bucketMs) + 1));
+  const rateBuckets = Array.from({ length: bucketCount }, (_, i) => ({
+    ts: bucketStart + i * range.bucketMs, requests: 0, success: 0, errors: 0, tokens: 0, users: new Set()
+  }));
+  for (const e of periodEvents) {
+    const idx = Math.floor((e.ts - bucketStart) / range.bucketMs);
+    if (idx < 0 || idx >= bucketCount) continue;
+    const b = rateBuckets[idx];
+    b.users.add(e.install_id);
+    if (e.event === 'answer_success') { b.requests++; b.success++; b.tokens += num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)); }
+    else if (e.event === 'answer_error') { b.requests++; b.errors++; }
+  }
+  const rateSeries = rateBuckets.map(b => ({
+    ts: b.ts, label: fmtKyivBucket(b.ts, range.bucketMs),
+    requests: b.requests, success: b.success, errors: b.errors, tokens: b.tokens, users: b.users.size
+  }));
+  const byHour = hourAgg.map(x => ({ hour: x.hour, requests: x.requests, success: x.success, errors: x.errors, tokens: x.tokens, users: x.users.size }));
+  const byWeekday = weekAgg.map(x => ({ day: x.day, label: x.label, requests: x.requests, success: x.success, errors: x.errors, tokens: x.tokens, users: x.users.size }));
+
+  const rangeDurationSec = Math.max(1, range.durationMs / 1000);
+  const rates = {
+    perSecond: round4(reqEvents.length / rangeDurationSec),
+    perMinute: round2(reqEvents.length / (rangeDurationSec / 60)),
+    perHour: round2(reqEvents.length / (rangeDurationSec / 3600)),
+    perDay: round2(reqEvents.length / (rangeDurationSec / 86400)),
+    durationSeconds: Math.round(range.durationMs / 1000)
+  };
+
+  const topUsers = Array.from(periodByUser.values()).map(pu => {
+    const u = installs.get(pu.id);
+    let peakHour = null, peakHourCount = 0;
+    for (const [h, c] of Object.entries(pu.hours)) if (c > peakHourCount) { peakHourCount = c; peakHour = parseInt(h, 10); }
+    return {
+      installId: pu.id, idShort: pu.id.slice(0, 8),
+      device: u ? friendlyDeviceName(u.manufacturer, u.model) : 'unknown',
+      rawDevice: u ? [u.manufacturer, u.model].filter(Boolean).join(' ') : 'unknown',
+      country: u ? u.country : '', appVersion: u ? u.appVersion : '',
+      requests: pu.requests, answers: pu.answers, errors: pu.errors, tokens: pu.tokens,
+      lastTs: pu.lastTs, lastSeen: pu.lastTs ? fmtKyiv(pu.lastTs) : '—',
+      peakHour, peakHourLabel: peakHour != null ? String(peakHour).padStart(2, '0') + ':00–' + String(peakHour).padStart(2, '0') + ':59' : '—',
+      peakHourCount
+    };
+  }).sort((a, b) => b.requests - a.requests || b.answers - a.answers || b.lastTs - a.lastTs).slice(0, 30);
+
+  const newUsersInRange = users.filter(u => u.firstTs >= range.fromMs && u.firstTs <= range.toMs).length;
+  const period = {
+    range,
+    totals: {
+      installsNew: newUsersInRange,
+      activeUsers: periodUsers.size,
+      launches: pLaunches,
+      requests: reqEvents.length,
+      answers: pAnswers,
+      errors: pErrors,
+      errorRatePct: (pAnswers + pErrors) > 0 ? pct(pErrors, pAnswers + pErrors) : 0,
+      tokensTotal: pTokens,
+      avgTokensPerRequest: pAnswers ? Math.round(pTokens / pAnswers) : 0,
+      medianDurationMs: median(periodDurations),
+      avgDurationMs: periodDurations.length ? Math.round(periodDurations.reduce((a, b) => a + b, 0) / periodDurations.length) : 0,
+      p95DurationMs: percentile(periodDurations, 0.95),
+      avgConfidence: periodConfs.length ? Math.round(periodConfs.reduce((a, b) => a + b, 0) / periodConfs.length * 100) / 100 : 0,
+      searchUsedTotal: pSearchUsed,
+      searchPct: pAnswers ? pct(pSearchUsed, pAnswers) : 0,
+      avgRequestsPerActiveUser: periodUsers.size ? Math.round(reqEvents.length / periodUsers.size * 10) / 10 : 0,
+      avgAnswersPerUser: periodUsers.size ? Math.round(pAnswers / periodUsers.size * 10) / 10 : 0
+    },
+    rates,
+    peaks,
+    byMode: periodModes,
+    byError: periodErrors,
+    eventCounts: periodEventCounts,
+    byHour,
+    byWeekday,
+    rateSeries
+  };
+
+  const perUser = users
     .map(u => ({
-      idShort: u.id.slice(0, 8),
-      idFull: u.id,
-      internal: internalIds.has(u.id),
-      country: u.country,
-      manufacturer: u.manufacturer,
-      device: normalizeDevice(u.manufacturer, u.model),
-      android: u.android,
-      appVersion: u.appVersion,
-      firstSeen: dayKey(u.firstTs),
-      lastSeen: dayKey(u.lastTs),
+      idShort: u.id.slice(0, 8), idFull: u.id,
+      country: u.country, manufacturer: u.manufacturer,
+      device: friendlyDeviceName(u.manufacturer, u.model),
+      rawDevice: [u.manufacturer, u.model].filter(Boolean).join(' ') || '',
+      android: u.android, appVersion: u.appVersion,
+      firstTs: u.firstTs, lastTs: u.lastTs,
+      firstSeen: fmtKyiv(u.firstTs), lastSeen: fmtKyiv(u.lastTs),
       activeDays: u.activeDays.size,
-      launches: u.launches,
-      answers: u.answers,
-      errors: u.errors,
+      launches: u.launches, answers: u.answers, errors: u.errors, requests: u.answers + u.errors,
       tokens: u.tokens,
       avgConfidence: u.confs.length ? Math.round(u.confs.reduce((a, b) => a + b, 0) / u.confs.length * 100) / 100 : 0,
-      lastMode: u.lastMode,
-      lastProvider: u.lastProvider, lastAnswer: u.lastAnswer,
-      settings: u.settings || {},
-      lastQuestion: u.lastQuestion,
+      lastMode: u.lastMode, lastProvider: u.lastProvider, lastAnswer: u.lastAnswer,
+      settings: u.settings || {}, lastQuestion: u.lastQuestion,
       avgDurationMs: u.durations.length ? Math.round(u.durations.reduce((a, b) => a + b, 0) / u.durations.length) : 0
     }))
-    .sort((a, b) => (a.internal ? 1 : 0) - (b.internal ? 1 : 0) || b.lastSeen.localeCompare(a.lastSeen))
-    .slice(0, 500);
+    .sort((a, b) => b.lastTs - a.lastTs)
+    .slice(0, 1000);
 
   const timelineItem = e => {
     const base = { ts: e.ts, kind: '', title: '', detail: '', provider: '', confidence: null, ansText: '', ansLetter: '' };
@@ -1899,17 +2543,11 @@ function summarize(events) {
     if (e.event === 'assistant_started') return { ...base, kind: 'Помічник', title: 'Помічника запущено' };
     if (e.event === 'overlay_allowed') return { ...base, kind: 'Дозвіл', title: 'Дозволено показ поверх вікон' };
     if (e.event === 'prep_used') return { ...base, kind: 'Перевірка себе', title: 'Використано «Перевір себе»' };
-    if (e.event === 'setting_change') {
-      return { ...base, kind: 'Налаштування', title: e.setting_key || '', detail: e.setting_value || '' };
-    }
-    if (e.event === 'answer_error') {
-      return { ...base, kind: 'Помилка', title: e.error || 'Помилка відповіді' };
-    }
+    if (e.event === 'setting_change') return { ...base, kind: 'Налаштування', title: e.setting_key || '', detail: e.setting_value || '' };
+    if (e.event === 'answer_error') return { ...base, kind: 'Помилка', title: e.error || 'Помилка відповіді' };
     if (e.event === 'answer_success') {
       const opts = parseOptions(e);
-      const detail = opts.length
-        ? 'Варіанти: ' + opts.map((o, i) => ('ABCD'[i] || (i + 1)) + ') ' + o).join(' · ').slice(0, 280)
-        : '';
+      const detail = opts.length ? 'Варіанти: ' + opts.map((o, i) => ('ABCD'[i] || (i + 1)) + ') ' + o).join(' · ').slice(0, 280) : '';
       return {
         ...base, kind: 'Відповідь',
         title: e.question || '(питання без тексту)',
@@ -1921,90 +2559,58 @@ function summarize(events) {
     }
     return { ...base, kind: e.event, title: e.event };
   };
-
   const timelineByInstall = new Map();
   for (const e of events) {
-    if (!installs.has(e.install_id)) continue;
     const item = timelineItem(e);
     if (!item) continue;
     if (!timelineByInstall.has(e.install_id)) timelineByInstall.set(e.install_id, []);
     timelineByInstall.get(e.install_id).push(item);
   }
 
-  const sortedAllUsers = allUsers.slice().sort((a, b) => b.lastTs - a.lastTs);
-  const detailUsers = sortedAllUsers
-    .filter(u => internalIds.has(u.id))
-    .concat(sortedAllUsers.filter(u => !internalIds.has(u.id)).slice(0, 60));
-  const deviceDetails = detailUsers
-    .map(u => ({
-      installId: u.id,
-      idShort: u.id.slice(0, 8),
-      internal: internalIds.has(u.id),
-      manufacturer: u.manufacturer || '',
-      device: normalizeDevice(u.manufacturer, u.model),
-      country: u.country,
-      android: u.android,
-      appVersion: u.appVersion,
-      firstSeen: dayKey(u.firstTs),
-      lastSeen: dayKey(u.lastTs),
-      launches: u.launches,
-      answers: u.answers,
-      errors: u.errors,
-      tokens: u.tokens,
-      settings: u.settings || {},
-      timeline: (timelineByInstall.get(u.id) || [])
-        .sort((a, b) => b.ts - a.ts)
-        .slice(0, 120)
-    }));
-
-  const newInstallsToday = users.filter(u => dayKey(u.firstTs) === today).length;
+  const sortedUsers = users.slice().sort((a, b) => b.lastTs - a.lastTs);
+  const detailSet = new Set(sortedUsers.slice(0, 40).map(u => u.id));
+  for (const tu of topUsers.slice(0, 20)) detailSet.add(tu.installId);
+  const detailUsers = sortedUsers.filter(u => detailSet.has(u.id));
+  const deviceDetails = detailUsers.map(u => ({
+    installId: u.id, idShort: u.id.slice(0, 8),
+    manufacturer: u.manufacturer || '',
+    device: friendlyDeviceName(u.manufacturer, u.model),
+    rawDevice: [u.manufacturer, u.model].filter(Boolean).join(' ') || '',
+    country: u.country, android: u.android, appVersion: u.appVersion,
+    firstTs: u.firstTs, lastTs: u.lastTs,
+    firstSeen: fmtKyiv(u.firstTs), lastSeen: fmtKyiv(u.lastTs),
+    launches: u.launches, answers: u.answers, errors: u.errors, tokens: u.tokens,
+    settings: u.settings || {},
+    timeline: (timelineByInstall.get(u.id) || []).sort((a, b) => b.ts - a.ts).slice(0, 100)
+  }));
 
   return {
     generatedAt: new Date(now).toISOString(),
-    internal: {
-      devices: internalUsers.length,
-      events: events.length - realEvents.length
-    },
+    range,
     totals: {
       installs: totalInstalls,
-      newToday: newInstallsToday,
+      newToday: users.filter(u => kyivDayKey(u.firstTs) === today).length,
       activeToday, active7d: since7.size, active30d: since30.size,
-      launches: realEvents.filter(e => e.event === 'app_open' || e.event === 'install').length,
+      launches: events.filter(e => e.event === 'app_open' || e.event === 'install').length,
       answers: answersTotal,
       errors: errorsTotal,
+      requests: answersTotal + errorsTotal,
       errorRatePct: (answersTotal + errorsTotal) > 0 ? pct(errorsTotal, answersTotal + errorsTotal) : 0,
       avgAnswersPerUser: totalInstalls ? Math.round(answersTotal * 10 / totalInstalls) / 10 : 0,
       medianDurationMs: median(allDurations),
       avgDurationMs: allDurations.length ? Math.round(allDurations.reduce((a, b) => a + b, 0) / allDurations.length) : 0,
+      p95DurationMs: percentile(allDurations, 0.95),
+      avgConfidence: allConfs.length ? Math.round(allConfs.reduce((a, b) => a + b, 0) / allConfs.length * 100) / 100 : 0,
       tokensTotal, searchUsedTotal,
       searchUsedPct: answersTotal ? pct(searchUsedTotal, answersTotal) : 0
     },
-    funnel: {
-      ...funnel,
-      overlayPct: pct(funnel.overlay, funnel.installs),
-      startedPct: pct(funnel.started, funnel.installs),
-      answeredPct: pct(funnel.answered, funnel.installs)
-    },
-    retention: {
-      d1Pct: pct(retained1, eligible1), d1Base: eligible1,
-      d7Pct: pct(retained7, eligible7), d7Base: eligible7
-    },
+    funnel: { ...funnel, overlayPct: pct(funnel.overlay, funnel.installs), startedPct: pct(funnel.started, funnel.installs), answeredPct: pct(funnel.answered, funnel.installs) },
+    retention: { d1Pct: pct(retained1, eligible1), d1Base: eligible1, d7Pct: pct(retained7, eligible7), d7Base: eligible7 },
     platform: platformCounts,
-    byMode: modeCounts,
-    byError: errorCounts,
-    byDevice: deviceCounts,
-    byAndroid: androidCounts,
-    byVersion: versionCounts,
-    keys: keysHealth,
-    durationBuckets: buckets,
-    slowAnswers,
-    recentQuestions,
-    lowConfidence,
-    settingsDistribution,
-    recentSettingChanges,
-    deviceDetails,
-    series,
-    perUser
+    byMode: modeCounts, byError: errorCounts, byDevice: deviceCounts, byAndroid: androidCounts, byVersion: versionCounts, byCountry: countryCounts,
+    keys: keysHealth, durationBuckets: buckets, slowAnswers, recentQuestions, lowConfidence,
+    settingsDistribution, recentSettingChanges, deviceDetails, series, perUser,
+    versions, period, rateSeries, peaks, rates, byHour, byWeekday, topUsers
   };
 }
 
@@ -2026,11 +2632,18 @@ function fmtDur(ms) {
 }
 
 function fmtTime(ms) {
-  if (!ms) return '—';
-  const d = new Date(ms);
-  const today = dayKey(Date.now());
-  const time = String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0');
-  return dayKey(ms) === today ? time : dayKey(ms) + ' ' + time;
+  return fmtKyiv(ms);
+}
+
+function activeInstallIdsForExport(allEvents) {
+  const internal = internalInstallIds(allEvents);
+  const meaningful = new Set();
+  for (const e of allEvents || []) {
+    if (!e || !e.install_id || internal.has(e.install_id)) continue;
+    if (isInternalDevice(e.manufacturer, e.model)) continue;
+    if (MEANINGFUL_EVENTS.has(e.event)) meaningful.add(e.install_id);
+  }
+  return meaningful;
 }
 
 function csvCell(v) {
@@ -2041,8 +2654,8 @@ function csvCell(v) {
 function exportPayload(allEvents, type, days) {
   const now = Date.now();
   const since = days > 0 ? now - days * 86400000 : 0;
-  const internalIds = internalInstallIds(allEvents);
-  const events = allEvents.filter(e => !internalIds.has(e.install_id));
+  const activeIds = activeInstallIdsForExport(allEvents);
+  const events = (allEvents || []).filter(e => activeIds.has(e.install_id));
   const inRange = e => !since || e.ts >= since;
   if (type === 'answers') {
     const rows = events
@@ -2065,7 +2678,8 @@ function exportPayload(allEvents, type, days) {
         promptTokens: num(e.prompt_tokens),
         completionTokens: num(e.completion_tokens),
         searchUsed: !!e.search_used,
-        device: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown',
+        device: friendlyDeviceName(e.manufacturer, e.model) || 'unknown',
+        rawDevice: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown',
         android: e.android || '', appVersion: e.app_version || '', country: e.country || ''
       }));
     // Collapse consecutive duplicates (same user re-asking the same screen
@@ -2097,7 +2711,7 @@ function exportPayload(allEvents, type, days) {
         ts: new Date(e.ts).toISOString(), event: e.event,
         installId: e.install_id || '',
         settingKey: e.setting_key || '', settingValue: e.setting_value || '',
-        device: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown',
+        device: friendlyDeviceName(e.manufacturer, e.model) || 'unknown',
         appVersion: e.app_version || ''
       }));
     return { kind: 'settings-events', generatedAt: new Date(now).toISOString(), days: days || 'all', count: rows.length, events: rows };
@@ -2120,10 +2734,17 @@ function answersCsv(payload) {
   return lines.join('\n');
 }
 
-function renderDashboard(s, token) {
+function renderDashboard(s, token, queryParams) {
   const t = s.totals;
+  const p = s.period;
+  const pt = p.totals;
+  const range = s.range || p.range;
+  const rates = p.rates || {};
+  const peaks = p.peaks || { second: {}, minute: {}, hour: {}, day: {} };
   const f = s.funnel;
   const ac = s.accessControl || { control: {}, bans: [] };
+  const ctl = ac.control || {};
+  const blockedVersions = ctl.blockedVersions || [];
   const maxDay = Math.max(1, ...s.series.map(x => Math.max(x.opens, x.answers)));
   const bars = s.series.map(x => {
     const ho = Math.max(2, Math.round(x.opens * 100 / maxDay));
@@ -2139,6 +2760,38 @@ function renderDashboard(s, token) {
       ? items.map(([k, v]) => `<div class="lrow"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')
       : `<div class="muted">${empty}</div>`;
 
+  const shortRateLabel = l => {
+    const str = String(l || '');
+    if (str.includes(' ')) return str.split(' ')[1].slice(0, 5);
+    return str.slice(0, 5);
+  };
+  const rateSeries = p.rateSeries || [];
+  const maxRate = Math.max(1, ...rateSeries.map(x => Math.max(x.requests, x.users || 0, x.errors || 0)));
+  const labelEvery = Math.max(1, Math.ceil(rateSeries.length / 24));
+  const rateBars = rateSeries.map((x, i) => {
+    const hr = Math.max(0, Math.round(x.requests * 100 / maxRate));
+    const hu = Math.max(0, Math.round((x.users || 0) * 100 / maxRate));
+    const he = Math.max(0, Math.round((x.errors || 0) * 100 / maxRate));
+    const showLabel = i % labelEvery === 0 || i === rateSeries.length - 1;
+    return `<div class="col" title="${esc(x.label)} · запитів ${x.requests} (успішно ${x.success}, помилок ${x.errors}) · активних ${x.users} · токенів ${x.tokens}"><div class="bars"><div class="bar b-open" style="height:${hr}%"></div><div class="bar b-users" style="height:${hu}%"></div><div class="bar b-err" style="height:${he}%"></div></div><span>${showLabel ? esc(shortRateLabel(x.label)) : ''}</span></div>`;
+  }).join('');
+
+  const byHour = p.byHour || [];
+  const maxHour = Math.max(1, ...byHour.map(x => Math.max(x.requests, x.users || 0, x.errors || 0)));
+  const hourBars = byHour.map(x => {
+    const hr = Math.max(0, Math.round(x.requests * 100 / maxHour));
+    const hu = Math.max(0, Math.round(x.users * 100 / maxHour));
+    const he = Math.max(0, Math.round(x.errors * 100 / maxHour));
+    return `<div class="col" title="${String(x.hour).padStart(2, '0')}:00–${String(x.hour).padStart(2, '0')}:59 · запитів ${x.requests}, активних ${x.users}, помилок ${x.errors}"><div class="bars"><div class="bar b-open" style="height:${hr}%"></div><div class="bar b-users" style="height:${hu}%"></div><div class="bar b-err" style="height:${he}%"></div></div><span>${String(x.hour).padStart(2, '0')}</span></div>`;
+  }).join('');
+  const byWeekday = p.byWeekday || [];
+  const maxWeek = Math.max(1, ...byWeekday.map(x => Math.max(x.requests, x.users || 0)));
+  const weekBars = byWeekday.map(x => {
+    const hr = Math.max(0, Math.round(x.requests * 100 / maxWeek));
+    const hu = Math.max(0, Math.round((x.users || 0) * 100 / maxWeek));
+    return `<div class="col" title="${esc(x.label)} · запитів ${x.requests}, активних ${x.users}, помилок ${x.errors}"><div class="bars"><div class="bar b-open" style="height:${hr}%"></div><div class="bar b-users" style="height:${hu}%"></div></div><span>${esc(x.label)}</span></div>`;
+  }).join('');
+
   const statusBadge = st => {
     const map = {
       healthy: ['Працює', '#4ADE80', 'rgba(74,222,128,.13)'],
@@ -2153,16 +2806,16 @@ function renderDashboard(s, token) {
   };
 
   const providerInfo = {
-    'Groq (free)': 'Текст і картинки (Qwen 3.8 27B) + текст (GPT-OSS). Безкоштовні ключі в пулі на сервері, ротація автоматична; у кожної організації свій денний ліміт токенів.',
+    'Groq (free)': 'Текст і картинки (Qwen 3.8 27B) + текст (GPT-OSS). Пул ключів на сервері, ротація автоматична; у кожної організації свій денний ліміт токенів.',
     'Google Gemini (free)': 'Текст і картинки. Gemini 3.5 Flash-Lite і 3.1 Flash-Lite (по 500 запитів/день на ключ) + Gemini 3 Flash Preview (20/день).',
-    'OpenRouter Muse (free)': 'Текст і картинки. Безкоштовна акція до 16 грудня — зараз основний сервіс.',
-    'Kado (free)': 'Текст і картинки. Запасний сервіс, денний ліміт на кожний ключ, ключі ходять по черзі.',
-    'Packet (free)': 'Тільки текст, картинки не розуміє. Безкоштовний до 16 грудня.',
-    'Vaaya (free)': 'Запасний: Gemma — картинки, DeepSeek — текст. Денний ліміт на акаунт.',
+    'OpenRouter Muse (free)': 'Текст і картинки. Колишній основний сервіс (акція завершилась).',
+    'Kado (free)': 'Текст і картинки. Колишній запасний сервіс, денний ліміт на кожний ключ.',
+    'Packet (free)': 'Тільки текст, колишній безкоштовний період завершився.',
+    'Vaaya (free)': 'Запасний: Gemma — картинки, DeepSeek — текст. Денний ліміт 200k токенів на акаунт.',
     'DL.new DeepSeek (free)': 'Текст і картинки. DeepSeek v4.1 Flash, тижнева квота на ключ.',
     'Vaaya GPT-OSS (free)': 'Запасний текстовий, спрацьовує лише при відмові Vaaya.',
-    'Старий основний шлюз': 'Колишній сервіс (zro), усі його ключі 1–4 обʼєднано в цей рядок. Закритий, лишився для історії.',
-    'Службові та старі записи': 'Не сервіс: сценарні відповіді відео та записи до розділення провайдерів в статистиці.'
+    'Старий основний шлюз': 'Колишній сервіс (zro), закритий, лишився для історії.',
+    'Службові та старі записи': 'Сценарні відповіді відео та записи до розділення провайдерів у статистиці.'
   };
   const providerDesc = label => providerInfo[label] || 'Інші або службові записи.';
 
@@ -2174,48 +2827,37 @@ function renderDashboard(s, token) {
     !(k.key === 'openrouter' && nowMs > OR_END_MS) &&
     !(k.key === 'packet' && nowMs > PACKET_END_MS));
   const limitText = k => {
-    const d = new Date(nowMs);
-    const todayStart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
-    if (k.key === 'openrouter') {
-      const u = (s.providerLimits || {}).openrouter;
-      if (u) return 'Сьогодні використано: $' + u.usageDaily + ' · числовий ліміт API не встановлено';
-      return 'Залишок API не показує (безкоштовний тариф)';
-    }
-    if (k.key === 'kado') {
-      if (k.lastErrorTs >= todayStart && k.lastErrorTs >= k.lastSuccessTs && /daily|allowance/i.test(k.lastError || '')) {
-        return 'Сьогодні вичерпано, скидання о 00:00 UTC';
-      }
-      return 'Активний, залишок API не показує (денний ліміт)';
-    }
-    if (k.key === 'packet') return 'Безкоштовний період до 16 грудня, залишок невідомий';
-    if (k.key === 'vaaya' || k.key === 'gptoss') return 'Ліміт 30 запитів/хв, залишок у хвилині не показується';
-    if (k.key === 'gemini') return 'Пул ключів на сервері, ротація автоматична (500 + 500 + 20 запитів на день на ключ за моделями)';
-    if (k.key === 'groq') return 'Пул ключів на сервері, ротація автоматична (100 запитів/день на ключ, спільний денний ліміт токенів організації)';
+    if (k.key === 'vaaya' || k.key === 'gptoss') return 'Ліміт 200k токенів/день на акаунт';
+    if (k.key === 'gemini') return 'Пул ключів на сервері, ротація автоматична (500 + 500 + 20 запитів/день на ключ за моделями)';
+    if (k.key === 'groq') return 'Пул ключів на сервері, ротація автоматична (100 запитів/день на ключ, спільний ліміт токенів організації)';
     if (k.key === 'dlnew') return 'Пул ключів на сервері, тижнева квота на ключ';
     return '—';
   };
 
   const KEY_PROVIDERS_PUBLIC_JSON = Object.fromEntries(
-    Object.entries(KEY_PROVIDERS).filter(([id, p]) => !p.searchOnly).map(([id, p]) => [id, { label: p.label, hint: p.hint || '' }])
+    Object.entries(KEY_PROVIDERS).filter(([id, pr]) => !pr.searchOnly).map(([id, pr]) => [id, { label: pr.label, hint: pr.hint || '' }])
   );
   const pool = s.keyPool || [];
+  const poolCounts = { ready: 0, cooldown: 0, disabled: 0 };
+  for (const k of pool) if (poolCounts[k.status] != null) poolCounts[k.status]++;
+  const cooldownLabels = {
+    quota: 'вичерпано ліміт/квоту', auth: 'ключ недійсний або заблокований', forbidden: 'тимчасова заборона (403)',
+    error: 'помилка провайдера', model: 'модель недоступна', bad_request: 'некоректний запит',
+    timeout: 'тайм-аут відповіді', network: 'помилка мережі', unparseable: 'не розібрано відповідь', bad_json: 'некоректна відповідь'
+  };
   const poolStatusBadge = k => {
-    const map = {
-      ready: ['Готовий', '#4ADE80', 'rgba(74,222,128,.13)'],
-      cooldown: ['Пауза', '#FBBF24', 'rgba(251,191,36,.13)'],
-      disabled: ['Вимкнено', '#94A3B8', 'rgba(148,163,184,.13)']
-    };
-    const [label, color, bg] = map[k.status] || map.disabled;
-    return `<span class="badge" style="color:${color};background:${bg};border-color:${color}44">${label}</span>`;
+    if (k.status === 'disabled') return '<span class="badge" style="color:#94A3B8;background:rgba(148,163,184,.13);border-color:#94A3B844">Вимкнено</span>';
+    if (k.status === 'cooldown') return '<span class="badge" style="color:#FBBF24;background:rgba(251,191,36,.13);border-color:#FBBF2444">Пауза</span>';
+    return '<span class="badge" style="color:#4ADE80;background:rgba(74,222,128,.13);border-color:#4ADE8044">Готовий</span>';
   };
   const poolRows = pool.map(k => `<tr>
     <td><b>${esc(k.providerLabel)}</b><br><span class="muted">${esc(k.label || '—')} · <span class="mono">${esc(k.masked)}</span></span></td>
-    <td>${poolStatusBadge(k)}${k.status === 'cooldown' && k.cooldownUntil ? '<br><span class="muted">до ' + esc(fmtTime(k.cooldownUntil)) + (k.cooldownReason ? ' · ' + esc(k.cooldownReason) : '') + '</span>' : ''}</td>
+    <td>${poolStatusBadge(k)}${k.status === 'cooldown' ? '<br><span class="muted">до ' + esc(fmtTime(k.cooldownUntil)) + (k.cooldownReason ? ' · ' + esc(cooldownLabels[k.cooldownReason] || k.cooldownReason) : '') + '</span>' : ''}</td>
     <td class="num">${k.usageToday}</td>
     <td class="muted">${esc(k.modelsText || '—')}</td>
     <td class="num">${k.successCount} / ${k.errorCount}</td>
     <td class="num">${(k.tokensIn + k.tokensOut).toLocaleString('uk-UA')}</td>
-    <td>${fmtTime(k.lastOkTs)}</td>
+    <td>${esc(fmtTime(k.lastOkTs))}</td>
     <td class="muted">${esc(k.lastError || '—')}</td>
     <td class="acts">
       <button class="mini ghost" onclick="keyAction({action:'test_key',id:${k.id}})">Тест</button>
@@ -2224,15 +2866,15 @@ function renderDashboard(s, token) {
       <button class="mini danger" onclick="if(confirm('Видалити ключ?'))keyAction({action:'delete_key',id:${k.id}})">Видалити</button>
     </td>
   </tr>`).join('');
-  const providerOptions = Object.entries(KEY_PROVIDERS_PUBLIC_JSON).map(([id, p]) =>
-    `<option value="${esc(id)}">${esc(p.label)} (${esc(id)}) — ${esc(p.hint || '')}</option>`).join('');
+  const providerOptions = Object.entries(KEY_PROVIDERS_PUBLIC_JSON).map(([id, pr]) =>
+    `<option value="${esc(id)}">${esc(pr.label)} (${esc(id)}) — ${esc(pr.hint || '')}</option>`).join('');
   const keyRows = visibleProviders.map(k => `<tr>
     <td><b>${esc(k.label)}</b> ${statusBadge(k.status)}<br><span class="muted">${esc(providerDesc(k.label))}</span></td>
     <td class="num">${k.success}</td><td class="num">${k.errors}</td>
     <td class="num">${k.searchPct ? k.searchPct + '%' : '—'}</td>
     <td class="num">${k.tokens.toLocaleString('uk-UA')}<br><span class="muted">${k.promptTokens.toLocaleString('uk-UA')} / ${k.completionTokens.toLocaleString('uk-UA')}</span></td>
     <td class="muted">${esc(limitText(k))}</td>
-    <td>${fmtTime(k.lastSuccessTs)}</td>
+    <td>${esc(fmtTime(k.lastSuccessTs))}</td>
     <td class="muted">${esc(k.lastError || '—')}</td>
   </tr>`).join('');
 
@@ -2247,7 +2889,6 @@ function renderDashboard(s, token) {
     .sort((a, b) => a[0].localeCompare(b[0]))
     .map(([k, vals]) => `<div><h3>${esc(settingLabels[k] || k)}</h3><div class="panel">${listHtml(topList(vals, 8), 'Немає даних')}</div></div>`)
     .join('');
-
   const settingChangeRows = (s.recentSettingChanges || []).map(c => `<tr>
     <td>${esc(fmtTime(c.ts))}</td><td>${esc(c.userShort)}</td>
     <td><b>${esc(settingLabels[c.key] || c.key)}</b></td><td>${esc(c.value)}</td>
@@ -2257,32 +2898,27 @@ function renderDashboard(s, token) {
   const accessById = new Map((ac.bans || []).map(b => [b.installId, b]));
   const bannedCount = (ac.bans || []).filter(b => b.banned).length;
   const limitedCount = (ac.bans || []).filter(b => !b.banned && b.dailyLimit > 0).length;
-
   const deviceRows = (s.perUser || []).map(u => {
     const acc = accessById.get(u.idFull);
     const isBanned = !!(acc && acc.banned);
     const limit = acc && !acc.banned && acc.dailyLimit > 0 ? acc.dailyLimit : 0;
-    const isInternal = !!u.internal;
-    const internalBadge = isInternal
-      ? '<span class="badge" style="color:#93C5FD;background:rgba(147,197,253,.12);border-color:rgba(147,197,253,.4)">Службовий · не в статистиці</span> '
-      : '';
-    const status = internalBadge + (isBanned
+    const status = isBanned
       ? '<span class="badge" style="color:#FCA5A5;background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.45)">Забанено</span>' + (acc.reason ? '<br><span class="muted">' + esc(acc.reason) + '</span>' : '')
       : limit
         ? '<span class="badge" style="color:#FBBF24;background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.4)">Ліміт ' + limit + '/день</span>'
-        : '<span class="badge" style="color:#4ADE80;background:rgba(74,222,128,.12);border-color:rgba(74,222,128,.4)">Активна</span>');
-    const searchHay = (u.idFull + ' ' + u.idShort + ' ' + u.device + ' ' + u.manufacturer + ' ' + u.android + ' ' + u.country + ' ' + u.appVersion + (isInternal ? ' службовий internal' : '')).toLowerCase();
+        : '<span class="badge" style="color:#4ADE80;background:rgba(74,222,128,.12);border-color:rgba(74,222,128,.4)">Активна</span>';
+    const searchHay = (u.idFull + ' ' + u.idShort + ' ' + u.device + ' ' + (u.rawDevice || '') + ' ' + u.manufacturer + ' ' + u.android + ' ' + u.country + ' ' + u.appVersion).toLowerCase();
     const platform = u.manufacturer === 'Apple' ? 'iOS' : 'Android';
     const banBtn = isBanned
       ? '<button class="mini ok" onclick="quickUnban(\'' + esc(u.idFull || '') + '\')">Зняти бан</button>'
       : '<button class="mini danger" onclick="openDevice(\'' + esc(u.idShort) + '\',\'ban\')">Забанити</button>';
-    return `<tr data-internal="${isInternal ? '1' : '0'}" data-status="${isBanned ? 'banned' : (limit ? 'limited' : 'active')}" data-answers="${u.answers}" data-search="${esc(searchHay)}">
-      <td><b>${esc(u.device)}</b>${isInternal ? ' <span class="muted">(службовий)</span>' : ''}<br><span class="muted">${esc(platform)} ${esc(u.android)} · Solver v${esc(u.appVersion)} · ${esc(u.country || '—')}</span><br><span class="muted">перший візит: ${esc(u.firstSeen)}</span></td>
+    return `<tr data-status="${isBanned ? 'banned' : (limit ? 'limited' : 'active')}" data-answers="${u.answers}" data-search="${esc(searchHay)}">
+      <td><b title="${esc(u.rawDevice || '')}">${esc(u.device)}</b><br><span class="muted">${esc(platform)} ${esc(u.android)} · Solver v${esc(u.appVersion)} · ${esc(u.country || '—')}</span></td>
       <td><span class="mono" title="${esc(u.idFull || '')}">${esc(u.idShort)}</span><br><button class="mini ghost" onclick="copyId('${esc(u.idFull || '')}')">копіювати ID</button></td>
-      <td>${esc(u.lastSeen)}</td>
+      <td>${esc(u.lastSeen)}<br><span class="muted">перший візит: ${esc(u.firstSeen)}</span></td>
       <td class="num">${u.activeDays}</td>
       <td class="num">${u.launches}</td>
-      <td class="num"><b>${u.answers}</b></td>
+      <td class="num"><b>${u.answers}</b><br><span class="muted">запитів: ${u.requests || (u.answers + u.errors)}</span></td>
       <td class="num">${u.errors}</td>
       <td>${status}</td>
       <td class="acts">${banBtn} <button class="mini ghost" onclick="openDevice('${esc(u.idShort)}','limit')">Ліміт</button> <button class="mini ghost" onclick="openDevice('${esc(u.idShort)}')">Деталі</button></td>
@@ -2298,15 +2934,51 @@ function renderDashboard(s, token) {
     <td>${b.banned ? '<button class="mini ok" onclick="quickUnban(\'' + esc(b.installId) + '\')">Зняти бан</button>' : ''} <button class="mini ghost" onclick="postAction({action:\'clear\',installId:\'' + esc(b.installId) + '\'})">Прибрати</button></td>
   </tr>`).join('');
 
+  const versions = s.versions || [];
+  const versionRows = versions.map((v, i) => `<tr>
+    <td><b>v${esc(v.version)}</b> ${v.blocked ? '<span class="badge" style="color:#FCA5A5;background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.45)">Заблоковано</span>' : '<span class="badge" style="color:#4ADE80;background:rgba(74,222,128,.12);border-color:rgba(74,222,128,.4)">Доступна</span>'}<br><span class="muted">${v.code ? 'versionCode ' + v.code : 'versionCode невідомий'}</span></td>
+    <td class="num">${v.installs}</td><td class="num">${v.answers}</td><td class="num">${v.errors}</td>
+    <td class="muted">${esc(v.lastSeen)}</td>
+    <td>${v.blocked ? esc(fmtTime(v.blockedAt)) : '—'}</td>
+    <td><input id="vreason_${i}" type="text" placeholder="причина блокування" value="${esc(v.reason || '')}" style="min-width:210px"></td>
+    <td class="acts"><button class="mini ${v.blocked ? 'ok' : 'danger'}" onclick="toggleVersion(${i}, ${v.blocked ? 'true' : 'false'})">${v.blocked ? 'Розблокувати' : 'Заблокувати'}</button></td>
+  </tr>`).join('');
+
+  const topUserRows = (s.topUsers || []).map(u => `<tr>
+    <td><b title="${esc(u.rawDevice || '')}">${esc(u.device)}</b><br><span class="muted">${esc(u.country || '—')}</span></td>
+    <td class="num">${u.requests}</td><td class="num">${u.answers}</td><td class="num">${u.errors}</td>
+    <td class="num">${(u.tokens || 0).toLocaleString('uk-UA')}</td>
+    <td>${esc(u.peakHourLabel || '—')}<br><span class="muted">${u.peakHourCount || 0} запитів</span></td>
+    <td>${esc(u.lastSeen)}</td>
+    <td class="muted">${esc(u.appVersion || '—')}</td>
+    <td><button class="mini ghost" onclick="openDevice('${esc(u.idShort)}')">Деталі</button></td>
+  </tr>`).join('');
+
+  const distributionPanels = [
+    ['Події за період', p.eventCounts || {}, 12, 'Немає подій'],
+    ['Пристрої (за весь час)', s.byDevice || {}, 12, 'Немає даних'],
+    ['Країни', s.byCountry || {}, 12, 'Немає даних'],
+    ['Режими (за весь час)', s.byMode || {}, 8, 'Немає даних'],
+    ['Версії Solver', s.byVersion || {}, 12, 'Немає даних'],
+    ['Android', s.byAndroid || {}, 10, 'Немає даних'],
+    ['Помилки (за весь час)', s.byError || {}, 12, 'Немає даних']
+  ].map(([title, obj, lim, empty]) =>
+    `<div class="panel"><h3>${esc(title)}</h3>${listHtml(topList(obj, lim), empty)}</div>`).join('');
+
   const devDataJson = JSON.stringify(s.deviceDetails || []).replace(/</g, '\\u003c');
   const usersJson = JSON.stringify((s.perUser || []).map(u => ({
-    idShort: u.idShort, idFull: u.idFull, internal: !!u.internal, device: u.device, country: u.country,
+    idShort: u.idShort, idFull: u.idFull, device: u.device, rawDevice: u.rawDevice, country: u.country,
     android: u.android, appVersion: u.appVersion, manufacturer: u.manufacturer,
-    firstSeen: u.firstSeen, lastSeen: u.lastSeen, launches: u.launches,
-    answers: u.answers, errors: u.errors, tokens: u.tokens, settings: u.settings || {}
+    firstSeen: u.firstSeen, lastSeen: u.lastSeen, firstTs: u.firstTs, lastTs: u.lastTs,
+    launches: u.launches, answers: u.answers, errors: u.errors, requests: u.requests, tokens: u.tokens, settings: u.settings || {}
   }))).replace(/</g, '\\u003c');
   const accessJson = JSON.stringify(ac.bans || []).replace(/</g, '\\u003c');
+  const versionsJson = JSON.stringify(versions).replace(/</g, '\\u003c');
   const labelsJson = JSON.stringify(settingLabels).replace(/</g, '\\u003c');
+  const rangeJson = JSON.stringify(range).replace(/</g, '\\u003c');
+  const tokenParam = token ? `<input type="hidden" name="token" value="${esc(token)}">` : '';
+  const rangeLabel = range.allTime ? 'За весь час' : 'Обраний період';
+  const bucketLabels = { second: 'секунда', minute: 'хвилина', hour: 'година', day: 'день' };
 
   return `<!doctype html>
 <html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -2328,23 +3000,28 @@ a.chip:hover{border-color:#22D3EE;color:#67E8F9}
 .nav a{color:#9FB2D4;text-decoration:none;border:1px solid #1C2A47;background:#101828;border-radius:999px;padding:7px 14px;font-size:12.5px;font-weight:700}
 .nav a:hover{color:#67E8F9;border-color:#22D3EE}
 h1{font-size:24px;margin:4px 0 4px}
-.lede{color:#7C8DB0;font-size:13.5px;margin:0 0 18px}
+.lede{color:#7C8DB0;font-size:13.5px;margin:0 0 18px;line-height:1.5}
 h2{font-size:13px;margin:32px 0 12px;letter-spacing:.16em;text-transform:uppercase;color:#67E8F9}
 h3{font-size:14px;margin:0 0 9px;color:#C7D5EE}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
-.card{background:#121826;border:1px solid #1E2A44;border-radius:16px;padding:15px 16px}
-.card .n{font-family:ui-monospace,Consolas,monospace;font-size:26px;font-weight:800;color:#fff;letter-spacing:-.5px}
-.card .l{color:#8FA3C4;font-size:11px;margin-top:4px;text-transform:uppercase;letter-spacing:.11em}
-.card .s{color:#5F7396;font-size:11.5px;margin-top:2px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:10px}
+.card{background:#121826;border:1px solid #1E2A44;border-radius:16px;padding:15px 16px;min-width:0}
+.card .n{font-family:ui-monospace,Consolas,monospace;font-size:24px;font-weight:800;color:#fff;letter-spacing:-.5px;overflow-wrap:anywhere}
+.card .l{color:#8FA3C4;font-size:11px;margin-top:4px;text-transform:uppercase;letter-spacing:.09em}
+.card .s{color:#5F7396;font-size:11.5px;margin-top:4px;line-height:1.35}
 .panel{background:#121826;border:1px solid #1E2A44;border-radius:16px;padding:18px}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px}
-.chart{display:flex;align-items:flex-end;gap:4px;height:140px}
+.chart{display:flex;align-items:flex-end;gap:4px;height:150px;overflow-x:auto;padding-bottom:2px}
+.chart.ratechart{gap:2px}
+.chart.ratechart .col{flex:1 0 5px;min-width:5px}
+.chart.compact{height:130px}
 .col{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;min-width:0}
-.col span{font-size:9px;color:#5F7396;margin-top:5px;font-family:ui-monospace,Consolas,monospace}
-.bars{display:flex;align-items:flex-end;gap:3px;height:112px;width:74%}
-.bar{flex:1;border-radius:4px 4px 0 0;min-height:2px}
+.col span{font-size:9px;color:#5F7396;margin-top:5px;font-family:ui-monospace,Consolas,monospace;white-space:nowrap}
+.bars{display:flex;align-items:flex-end;gap:2px;height:118px;width:78%}
+.bar{flex:1;border-radius:3px 3px 0 0;min-height:2px}
 .b-open{background:linear-gradient(180deg,#67E8F9,#0891B2)}
 .b-ans{background:linear-gradient(180deg,#86EFAC,#16A34A)}
+.b-users{background:linear-gradient(180deg,#C4B5FD,#7C3AED)}
+.b-err{background:linear-gradient(180deg,#FCA5A5,#DC2626)}
 .frow{display:flex;align-items:center;gap:10px;margin:10px 0}
 .flabel{width:190px;font-size:13px;flex-shrink:0;color:#C7D5EE}
 .ftrack{flex:1;height:12px;background:#0D1526;border:1px solid #1C2A47;border-radius:7px;overflow:hidden}
@@ -2352,7 +3029,8 @@ h3{font-size:14px;margin:0 0 9px;color:#C7D5EE}
 .fnum{width:110px;font-size:12.5px;text-align:right;flex-shrink:0;font-family:ui-monospace,Consolas,monospace;color:#8FA3C4}
 .toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
 .toolbar input[type=text]{flex:1;min-width:220px}
-select{background:#0D1526;border:1px solid #26334D;border-radius:10px;color:#E7ECF5;padding:9px 11px;font-size:13px;font-family:inherit}
+select,input,textarea,button{font-family:inherit}
+select{background:#0D1526;border:1px solid #26334D;border-radius:10px;color:#E7ECF5;padding:8px 10px;font-size:13px}
 .tblwrap{overflow:auto;max-height:68vh;border:1px solid #1E2A44;border-radius:16px;background:#121826}
 table{border-collapse:collapse;width:100%;font-size:12.5px}
 th,td{padding:9px 10px;border-bottom:1px solid #1A2742;text-align:left;vertical-align:top}
@@ -2368,7 +3046,7 @@ td.acts{white-space:nowrap}
 .mini.ok{background:rgba(74,222,128,.12);color:#86EFAC;border:1px solid rgba(74,222,128,.4)}
 .mini.ghost{background:rgba(255,255,255,.05);color:#C7D5EE;border:1px solid #2A3B5F}
 .mini:hover{filter:brightness(1.25)}
-input,textarea{background:#0D1526;border:1px solid #26334D;border-radius:10px;color:#E7ECF5;padding:9px 11px;font-size:13px;font-family:inherit}
+input,textarea{background:#0D1526;border:1px solid #26334D;border-radius:10px;color:#E7ECF5;padding:8px 10px;font-size:13px;font-family:inherit}
 input:focus,textarea:focus{outline:2px solid rgba(34,211,238,.5);border-color:#22D3EE}
 .btn{background:#22D3EE;color:#04202B;border:none;border-radius:11px;padding:10px 16px;font-size:13px;font-weight:800;cursor:pointer;font-family:inherit}
 .btn:hover{background:#67E8F9}
@@ -2378,8 +3056,13 @@ input:focus,textarea:focus{outline:2px solid rgba(34,211,238,.5);border-color:#2
 .acform{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}
 .acform label{font-size:12px;color:#8FA3C4;font-weight:600}
 .note{background:rgba(251,191,36,.07);border:1px solid rgba(251,191,36,.3);color:#FDE68A;border-radius:14px;padding:12px 16px;font-size:13px;line-height:1.55;margin-top:12px}
+.alert{background:rgba(220,38,38,.14);border:1px solid rgba(248,113,113,.55);color:#FECACA;border-radius:14px;padding:14px 16px;font-size:13.5px;line-height:1.55;margin:0 0 12px}
+.rangebar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 16px;padding:14px 16px}
+.rangebar label{font-size:12px;color:#8FA3C4;font-weight:600}
+.rangebar input[type=datetime-local]{color-scheme:dark}
+.presets{display:flex;gap:4px;flex-wrap:wrap}
 .lrow{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid #1A2742;font-size:13px}
-.lrow b{font-family:ui-monospace,Consolas,monospace;color:#67E8F9}
+.lrow b{font-family:ui-monospace,Consolas,monospace;color:#67E8F9;text-align:right}
 .modalback{position:fixed;inset:0;background:rgba(3,5,9,.68);z-index:50;display:flex;align-items:flex-start;justify-content:center;overflow-y:auto;padding:26px 14px}
 .modal{background:#121826;border:1px solid #2A3B5F;border-radius:20px;width:min(760px,100%);padding:20px;box-shadow:0 26px 70px rgba(0,0,0,.6)}
 .modal-head{display:flex;align-items:flex-start;gap:12px;margin-bottom:6px}
@@ -2391,8 +3074,8 @@ input:focus,textarea:focus{outline:2px solid rgba(34,211,238,.5);border-color:#2
 .mform textarea,.mform input{width:100%;margin:8px 0}
 .timeline{margin-top:14px;display:flex;flex-direction:column;gap:8px}
 .tlev{display:flex;flex-direction:column;gap:5px;background:#0D1526;border:1px solid #1A2742;border-radius:13px;padding:11px 13px}
-.tlev-head{display:flex;align-items:center;gap:9px}
-.tlev-time{font-size:11px;color:#5F7396;font-family:ui-monospace,Consolas,monospace}
+.tlev-head{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.tlev-time{font-size:11px;color:#7C8DB0;font-family:ui-monospace,Consolas,monospace}
 .qa-q{font-weight:700;color:#E7ECF5;margin-bottom:5px}
 .qa-opt{padding:5px 9px;border:1px solid #1C2A47;border-radius:9px;margin:4px 0;background:#0B1220;color:#AFC3E4}
 .qa-opt.chosen{border-color:#22C55E;color:#BBF7D0;background:rgba(34,197,94,.10);font-weight:700}
@@ -2411,7 +3094,7 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
   <div class="topright">
     <span class="chip">Android <b>${s.platform.android}</b></span>
     <span class="chip">iOS <b>${s.platform.ios}</b></span>
-    <span class="chip">Оновлено <b>${esc(s.generatedAt.replace('T', ' ').slice(0, 16))} UTC</b></span>
+    <span class="chip">Оновлено <b>${esc(fmtTime(Date.parse(s.generatedAt)))}</b></span>
     <a class="chip" href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=json">Експорт JSON</a>
     <a class="chip" href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=csv">Експорт CSV</a>
   </div>
@@ -2419,27 +3102,110 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
 
 <div class="shell">
   <h1>Огляд</h1>
-  <p class="lede">Пристрої, активність і доступ. Питання та відповіді видно тільки всередині деталей окремого пристрою. Службові пристрої (телефон власника та емулятори) не входять у статистику.</p>
+  <p class="lede">Статистика тільки реальних користувачів: службові/тестові пристрої (телефон власника, емулятори, браузерні тести) не записуються й не показуються. Пристрої, які лише відкрили застосунок і не зробили жодної дії, також приховані — щойно з'явиться дія (запуск помічника, відповідь, тощо), пристрій повернеться в статистику. Час — за Києвом.</p>
+
+  <form class="panel rangebar" onsubmit="return applyRangeForm(event)">
+    ${tokenParam}
+    <label>Період</label>
+    <div class="presets">
+      <button type="button" class="mini ghost" onclick="setPreset(15*60*1000)">15 хв</button>
+      <button type="button" class="mini ghost" onclick="setPreset(60*60*1000)">1 год</button>
+      <button type="button" class="mini ghost" onclick="setPreset(6*3600*1000)">6 год</button>
+      <button type="button" class="mini ghost" onclick="setPreset(24*3600*1000)">24 год</button>
+      <button type="button" class="mini ghost" onclick="setPreset(7*86400000)">7 днів</button>
+      <button type="button" class="mini ghost" onclick="setPreset(30*86400000)">30 днів</button>
+      <button type="button" class="mini ghost" onclick="setPreset(0)">За весь час</button>
+    </div>
+    <label>Від</label><input id="rangeFromLocal" type="datetime-local" step="1">
+    <label>До</label><input id="rangeToLocal" type="datetime-local" step="1">
+    <label>Крок</label>
+    <select id="rangeBucket">
+      <option value="auto">Авто</option>
+      <option value="second">Секунда</option>
+      <option value="minute">Хвилина</option>
+      <option value="hour">Година</option>
+      <option value="day">День</option>
+    </select>
+    <button class="btn" type="submit">Показати</button>
+    <span class="muted">${esc(range.label)} · крок: ${esc(bucketLabels[range.bucket] || range.bucket)}${range.bucketCoerced ? ' (авто-укрупнено)' : ''}</span>
+  </form>
 
   <nav class="nav">
     <a href="#overview">Огляд</a>
+    <a href="#speed">Швидкість</a>
+    <a href="#activity">Активність</a>
     <a href="#devices">Пристрої</a>
     <a href="#access">Доступ</a>
+    <a href="#versions">Версії</a>
     <a href="#keypool">Ключі</a>
     <a href="#providers">Сервіси</a>
-    <a href="#details">Налаштування та зміни</a>
+    <a href="#details">Налаштування</a>
   </nav>
 
   <div class="cards" id="overview">
-    <div class="card"><div class="n">${t.installs}</div><div class="l">Встановлень усього</div><div class="s">нових сьогодні: ${t.newToday}</div></div>
-    <div class="card"><div class="n">${t.activeToday}</div><div class="l">Активних сьогодні</div><div class="s">7 днів: ${t.active7d} · 30 днів: ${t.active30d}</div></div>
-    <div class="card"><div class="n">${t.launches.toLocaleString('uk-UA')}</div><div class="l">Запусків застосунку</div><div class="s">Android ${s.platform.android} · iOS ${s.platform.ios}</div></div>
-    <div class="card"><div class="n">${t.answers.toLocaleString('uk-UA')}</div><div class="l">Відповідей видано</div><div class="s">${t.avgAnswersPerUser} на користувача</div></div>
-    <div class="card"><div class="n">${t.errors}</div><div class="l">Помилок</div><div class="s">частка від запитів: ${t.errorRatePct}%</div></div>
-    <div class="card"><div class="n">${bannedCount}</div><div class="l">Забанено установок</div><div class="s">з лімітом: ${limitedCount}</div></div>
+    <div class="card"><div class="n">${pt.requests.toLocaleString('uk-UA')}</div><div class="l">Запитів за період</div><div class="s">відповідей: ${pt.answers} · помилок: ${pt.errors} (${pt.errorRatePct}%)</div></div>
+    <div class="card"><div class="n">${pt.activeUsers}</div><div class="l">Активних користувачів</div><div class="s">нових: ${pt.installsNew} · всього: ${t.installs} (сьогодні +${t.newToday})</div></div>
+    <div class="card"><div class="n">${pt.tokensTotal.toLocaleString('uk-UA')}</div><div class="l">Токенів за період</div><div class="s">~${pt.avgTokensPerRequest}/відповідь · пошук: ${pt.searchPct}%</div></div>
+    <div class="card"><div class="n">${fmtDur(pt.medianDurationMs)}</div><div class="l">Медіанна відповідь</div><div class="s">середня: ${fmtDur(pt.avgDurationMs)} · p95: ${fmtDur(pt.p95DurationMs)}</div></div>
+    <div class="card"><div class="n">${rates.perMinute}/хв</div><div class="l">Середня швидкість</div><div class="s">${rates.perSecond}/с · ${rates.perHour}/год · ${rates.perDay}/день</div></div>
+    <div class="card"><div class="n">${t.answers.toLocaleString('uk-UA')}</div><div class="l">Відповідей за весь час</div><div class="s">помилок: ${t.errors} · запусків: ${t.launches.toLocaleString('uk-UA')}</div></div>
+    <div class="card"><div class="n">${bannedCount}</div><div class="l">Забанено установок</div><div class="s">з денним лімітом: ${limitedCount}</div></div>
   </div>
 
-  <h2>Активність за 14 днів</h2>
+  <h2 id="speed">Швидкість і пікові навантаження</h2>
+  <div class="grid2">
+    <div class="panel">
+      <h3>Середня інтенсивність за період</h3>
+      <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr))">
+        <div class="card"><div class="n">${rates.perSecond}</div><div class="l">Запитів / секунду</div></div>
+        <div class="card"><div class="n">${rates.perMinute}</div><div class="l">Запитів / хвилину</div></div>
+        <div class="card"><div class="n">${rates.perHour}</div><div class="l">Запитів / годину</div></div>
+        <div class="card"><div class="n">${rates.perDay}</div><div class="l">Запитів / день</div></div>
+      </div>
+      <div class="muted" style="margin-top:10px">Період: ${esc(range.label)} · тривалість: ${Math.round((range.toMs - range.fromMs) / 60000)} хв. У середньому на активного користувача: ${pt.avgRequestsPerActiveUser} запитів.</div>
+    </div>
+    <div class="panel">
+      <h3>Пікові значення</h3>
+      <div class="lrow"><span>Максимум за секунду</span><b>${peaks.second.count || 0}${peaks.second.count ? ' · ' + esc(fmtTime(peaks.second.ts)) : ''}</b></div>
+      <div class="lrow"><span>Максимум за хвилину</span><b>${peaks.minute.count || 0}${peaks.minute.count ? ' · ' + esc(fmtTime(peaks.minute.ts)) : ''}</b></div>
+      <div class="lrow"><span>Максимум за годину</span><b>${peaks.hour.count || 0}${peaks.hour.count ? ' · ' + esc(fmtTime(peaks.hour.ts)) : ''}</b></div>
+      <div class="lrow"><span>Максимум за день</span><b>${peaks.day.count || 0}${peaks.day.count ? ' · ' + esc(fmtTime(peaks.day.ts)) : ''}</b></div>
+      <div class="lrow"><span>Середній час відповіді (всі)</span><b>${fmtDur(t.avgDurationMs)} · p95 ${fmtDur(t.p95DurationMs)}</b></div>
+      <div class="lrow"><span>Середня впевненість</span><b>${Math.round((t.avgConfidence || 0) * 100)}%</b></div>
+      <div class="lrow"><span>Пошук Exa використано</span><b>${t.searchUsedTotal} (${t.searchUsedPct}%)</b></div>
+    </div>
+  </div>
+
+  <div class="panel" style="margin-top:14px">
+    <h3>Динаміка запитів за період (крок: ${esc(bucketLabels[range.bucket] || range.bucket)})</h3>
+    <div class="chart ratechart">${rateBars || '<div class="muted">Немає даних за період</div>'}</div>
+    <div class="muted" style="margin-top:6px"><span style="color:#67E8F9">■</span> запити · <span style="color:#C4B5FD">■</span> активні користувачі · <span style="color:#FCA5A5">■</span> помилки. Наведи курсор — точний час і цифри.</div>
+  </div>
+
+  <h2 id="activity">Активність за годинами та днями тижня</h2>
+  <div class="grid2">
+    <div class="panel">
+      <h3>За годинами (Київ)</h3>
+      <div class="chart compact">${hourBars}</div>
+      <div class="muted" style="margin-top:6px">Сині — запити, фіолетові — активні користувачі, червоні — помилки.</div>
+    </div>
+    <div class="panel">
+      <h3>За днями тижня</h3>
+      <div class="chart compact">${weekBars}</div>
+      <div class="muted" style="margin-top:6px">Кількість запитів і активних користувачів у вибраному періоді.</div>
+    </div>
+  </div>
+
+  <h2>Найактивніші користувачі за період</h2>
+  <div class="tblwrap" style="max-height:42vh"><table>
+    <thead><tr><th>Пристрій</th><th>Запити</th><th>Відповіді</th><th>Помилки</th><th>Токени</th><th>Піковий час</th><th>Остання активність</th><th>Версія</th><th></th></tr></thead>
+    <tbody>${topUserRows || '<tr><td colspan="9" class="muted">За вибраний період запитів немає</td></tr>'}</tbody>
+  </table></div>
+
+  <h2>Розподіли</h2>
+  <div class="grid2">${distributionPanels}</div>
+
+  <h2>Загальна динаміка за 14 днів</h2>
   <div class="grid2">
     <div class="panel"><div class="chart">${bars}</div>
     <div class="muted" style="margin-top:8px"><span style="color:#67E8F9">■</span> запуски · <span style="color:#86EFAC">■</span> відповіді. Наведи курсор на стовпчик — цифри дня.</div></div>
@@ -2457,34 +3223,34 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
   <div class="toolbar">
     <input type="text" id="devSearch" placeholder="Пошук: модель, ID, країна, версія…">
     <select id="devFilter">
-      <option value="real" selected>Реальні користувачі</option>
-      <option value="internal">Службові (не в статистиці)</option>
+      <option value="all" selected>Усі активні пристрої</option>
       <option value="active">Активні</option>
       <option value="banned">Забанені</option>
       <option value="limited">З лімітом</option>
       <option value="noanswers">Без відповідей</option>
     </select>
     <span class="muted" id="devCount"></span>
-    <span class="muted" id="internalNote"></span>
   </div>
   <div class="tblwrap"><table id="devTable">
-  <thead><tr><th>Пристрій</th><th>Установка</th><th>Останній візит</th><th>Днів</th><th>Запусків</th><th>Відповідей</th><th>Помилок</th><th>Статус</th><th>Дії</th></tr></thead>
+  <thead><tr><th>Пристрій</th><th>Установка</th><th>Останній візит / перший візит</th><th>Днів</th><th>Запусків</th><th>Відповідей</th><th>Помилок</th><th>Статус</th><th>Дії</th></tr></thead>
   <tbody>${deviceRows || '<tr data-empty="1"><td colspan="9" class="muted">Поки порожньо</td></tr>'}</tbody>
   </table></div>
-  <div class="muted" style="margin-top:8px">Забанені установки бачать екран із причиною при наступній перевірці доступу. Кнопка «Забанити» відкриває коротку форму з причиною; «Ліміт» задає денну норму відповідей (0 — без ліміту).</div>
+  <div class="muted" style="margin-top:8px">Показані лише пристрої з реальною дією (запуск помічника, відповідь, «Перевір себе», зміна налаштувань тощо). Час у форматі ДД.ММ.РРРР ГГ:ХХ:СС за Києвом.</div>
 
   <h2 id="access">Керування доступом</h2>
   <div class="panel">
-    <div class="muted" style="line-height:1.55;margin-bottom:6px">Поточний стан: мінімальна версія — <b style="color:#67E8F9">${esc(ac.control.minVersionCode || 1)}</b> (versionCode), аварійна зупинка — <b style="color:#67E8F9">${ac.control.killSwitch ? 'УВІМКНЕНО (усі заблоковані)' : 'вимкнено'}</b>, забанено установок: <b style="color:#67E8F9">${bannedCount}</b>.</div>
+    ${ctl.killSwitch ? '<div class="alert"><b>АВАРІЙНА ЗУПИНКА УВІМКНЕНА.</b> Усі версії заблоковані на сервері: нові запити до /api/llm, пошуку та iOS-шлюзу відхиляються, а застосунок показує повідомлення блокування.</div>' : ''}
+    <div class="muted" style="line-height:1.55;margin-bottom:6px">Поточний стан: мінімальна версія — <b style="color:#67E8F9">${esc(ctl.minVersionCode || 1)}</b> (versionCode), аварійна зупинка — <b style="color:${ctl.killSwitch ? '#FCA5A5' : '#4ADE80'}">${ctl.killSwitch ? 'УВІМКНЕНО (усі версії)' : 'вимкнено'}</b>, забанено установок: <b style="color:#67E8F9">${bannedCount}</b>.</div>
     <div class="acform">
       <label>Мін. versionCode</label>
-      <input id="acMinVersion" type="number" min="1" value="${esc(ac.control.minVersionCode || 1)}" style="width:110px">
+      <input id="acMinVersion" type="number" min="1" value="${esc(ctl.minVersionCode || 1)}" style="width:110px">
       <button class="btn" onclick="postAction({action:'set_min_version', minVersionCode: parseInt(document.getElementById('acMinVersion').value,10)||1})">Зберегти мінімальну версію</button>
-      <button class="btn ${ac.control.killSwitch ? 'ghost' : 'danger'}" onclick="postAction({action:'set_kill_switch', enabled:${ac.control.killSwitch ? 'false' : 'true'}})">${ac.control.killSwitch ? 'Вимкнути аварійну зупинку' : 'УВІМКНУТИ аварійну зупинку для всіх'}</button>
+      <button class="btn ${ctl.killSwitch ? 'ghost' : 'danger'}" onclick="if(confirm('${ctl.killSwitch ? 'Вимкнути аварійну зупинку?' : 'УВІМКНУТИ аварійну зупинку для ВСІХ версій? Це миттєво заблокує відповіді на сервері.'}')) postAction({action:'set_kill_switch', enabled:${ctl.killSwitch ? 'false' : 'true'}})">${ctl.killSwitch ? 'Вимкнути аварійну зупинку' : 'УВІМКНУТИ аварійну зупинку для ВСІХ'}</button>
     </div>
+    <div class="note" style="margin-top:4px">Аварійна зупинка тепер діє і на сервері: блокує <span class="mono">/api/llm</span>, <span class="mono">/api/search</span> та iOS-шлюз для всіх клієнтів, які звертаються до нашого сервера (не лише тих, хто встиг оновити <span class="mono">/api/config</span>). Дуже старі версії з вбудованими ключами провайдерів сервер зупинити не може — їх треба блокувати через оновлення/мінімальну версію, якщо вони ще десь працюють.</div>
     <div class="acform">
       <label>Повідомлення користувачам</label>
-      <input id="acMessage" type="text" placeholder="Необовʼязкове повідомлення при блокуванні/оновленні" value="${esc(ac.control.message || '')}" style="flex:1;min-width:260px">
+      <input id="acMessage" type="text" placeholder="Необовʼязкове повідомлення при блокуванні/оновленні" value="${esc(ctl.message || '')}" style="flex:1;min-width:260px">
       <button class="btn ghost" onclick="postAction({action:'set_message', message: document.getElementById('acMessage').value})">Зберегти повідомлення</button>
     </div>
     <h3 style="margin-top:16px">Забанені та обмежені установки</h3>
@@ -2494,9 +3260,25 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
     </table></div>
   </div>
 
+  <h2 id="versions">Версії застосунку</h2>
+  <div class="panel">
+    <div class="muted" style="line-height:1.55;margin-bottom:8px">Виберіть із наявних версій, яку саме заблокувати (не вводячи назву вручну). Заблокована версія отримує повідомлення з причиною; інші версії працюють далі. Для версій 1.2.2+ блокування діє через <span class="mono">/api/config</span> і сервер; для дуже старих (1.2.1 і нижче), які взагалі не звертаються до нашого API, сервер може лише прибрати їхні події зі статистики — щоб зупинити їх повністю, треба відкликати старі вбудовані ключі провайдерів або оновити користувачів.</div>
+    <div style="overflow-x:auto"><table>
+    <thead><tr><th>Версія</th><th>Пристроїв</th><th>Відповідей</th><th>Помилок</th><th>Остання активність</th><th>Заблоковано</th><th>Причина</th><th></th></tr></thead>
+    <tbody>${versionRows || '<tr><td colspan="8" class="muted">Версій поки немає</td></tr>'}</tbody>
+    </table></div>
+  </div>
+
   <h2 id="keypool">Ключі сервісів (пул на сервері)</h2>
   <div class="panel">
-    <div class="muted" style="line-height:1.55;margin-bottom:8px">Ці ключі зберігаються в базі Cloudflare і підставляються у відповіді <b>без оновлення застосунку</b>. Мобільний застосунок більше не містить ключів провайдерів: він звертається до цього сервера, а сервер сам обирає вільний ключ. Якщо ключ вичерпав ліміт або відпав — він тимчасово ставиться на паузу, а запит автоматично йде на наступний ключ (користувач нічого не помічає).</div>
+    <div class="muted" style="line-height:1.55;margin-bottom:8px">Ключі зберігаються в базі Cloudflare і підставляються у відповіді без оновлення застосунку. <b>Пауза</b> — це автоматичний cooldown після ліміту/помилки, а не ручне вимкнення; після закінчення часу ключ знову доступний. Кнопка «Перевірити всі ключі» робить живий тест кожного ключа зараз. Якщо ключ вичерпав ліміт — запит автоматично переходить на наступний.</div>
+    <div class="acform">
+      <span class="chip">Готові: <b>${poolCounts.ready}</b></span>
+      <span class="chip">На паузі: <b>${poolCounts.cooldown}</b></span>
+      <span class="chip">Вимкнені: <b>${poolCounts.disabled}</b></span>
+      <button class="btn" onclick="testAllKeys()">Перевірити всі ключі</button>
+      <button class="btn ghost" onclick="if(confirm('Скинути паузи всіх ключів?')) keyAction({action:'reset_all_keys'})">Скинути всі паузи</button>
+    </div>
     <div class="acform">
       <label>Провайдер</label>
       <select id="keyProvider">${providerOptions}</select>
@@ -2506,22 +3288,23 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
       <input id="keyValue" type="text" placeholder="вставте ключ" style="flex:1;min-width:260px">
       <button class="btn" onclick="addKey()">Додати ключ</button>
     </div>
+    <div id="keyTests" class="panel" style="display:none;margin:10px 0;background:#0D1526"></div>
     <div style="overflow-x:auto"><table>
     <thead><tr><th>Провайдер / ключ</th><th>Стан</th><th>Запитів сьогодні</th><th>Моделі</th><th>Успіх / помилки</th><th>Токени</th><th>Останній успіх</th><th>Остання помилка</th><th>Дії</th></tr></thead>
     <tbody>${poolRows || '<tr><td colspan="9" class="muted">Ключів ще немає — додайте перший ключ вище</td></tr>'}</tbody>
     </table></div>
-    <div class="note"><b>Як додавати:</b> виберіть провайдера, вставте ключ і натисніть «Додати ключ». Ключ одразу почне ротуватися. «Тест» перевіряє ключ зараз, «Видалити» прибирає його з пулу. Ключі показуються замаскованими.</div>
+    <div class="note"><b>Як додавати:</b> виберіть провайдера, вставте ключ і натисніть «Додати ключ». Ключ одразу почне ротуватися. «Тест» перевіряє один ключ зараз, «Перевірити всі ключі» — усі одразу. «Скинути паузу» прибирає cooldown, «Видалити» прибирає ключ із пулу. Ключі показуються замаскованими.</div>
   </div>
 
   <h2 id="password">Пароль для входу на сайт</h2>
   <div class="panel">
-    <div class="muted" style="line-height:1.55;margin-bottom:8px">Сторінка <span class="mono">/admin</span> закрита паролем, щоб зайві люди не бачили статистику. Відомий адмін-токен із посилання <span class="mono">?token=…</span> завжди працює як майстер-ключ (відновлення). Якщо пароль стерти (порожнє поле) — сайт знову відкриватиметься без пароля.</div>
+    <div class="muted" style="line-height:1.55;margin-bottom:8px">Сторінка <span class="mono">/admin</span> закрита паролем, щоб зайві люди не бачили статистику. Відомий адмін-токен із посилання <span class="mono">?token=…</span> завжди працює як майстер-ключ. Якщо пароль стерти (порожнє поле) — сайт знову відкриватиметься без пароля.</div>
     <div class="acform">
       <label>Пароль</label>
       <input id="sitePass" type="text" placeholder="новий пароль" value="" style="width:220px">
       <button class="btn" onclick="saveSitePass()">Зберегти пароль</button>
       <button class="btn ghost" onclick="clearSitePass()">Прибрати пароль (вхід без пароля)</button>
-      <span class="muted">Стан: ${ac.control.sitePasswordConfigured ? 'пароль увімкнено' : 'пароль вимкнено'}</span>
+      <span class="muted">Стан: ${ctl.sitePasswordConfigured ? 'пароль увімкнено' : 'пароль вимкнено'}</span>
     </div>
   </div>
 
@@ -2530,7 +3313,7 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
   <thead><tr><th>Сервіс</th><th>Відповідей</th><th>Помилок</th><th>Пошук %</th><th>Токени (усього / запит / відповідь моделі)</th><th>Ліміт / залишок</th><th>Остання успішна</th><th>Остання помилка</th></tr></thead>
   <tbody>${keyRows || '<tr><td colspan="8" class="muted">Поки немає даних</td></tr>'}</tbody>
   </table>
-  <div class="note"><b>Як це читати:</b> кожен рядок — один активний сервіс, у порядку ланцюжка. Закриті сервіси (старий шлюз) і службові записи з таблиці прибрано. Колонка «Ліміт / залишок» показує все, що провайдер віддає через API; де API залишок не показує — так і написано, а стан видно за останніми успіхами та помилками.</div>
+  <div class="note"><b>Як це читати:</b> кожен рядок — один активний сервіс, у порядку ланцюжка. Закриті сервіси й службові записи прибрані. Колонка «Ліміт / залишок» показує все, що провайдер віддає через API; де API залишок не показує — так і написано, а стан видно за останніми успіхами та помилками.</div>
   </div>
 
   <h2 id="details">Налаштування та зміни</h2>
@@ -2577,6 +3360,8 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
 <script type="application/json" id="devdata">${devDataJson}</script>
 <script type="application/json" id="usersdata">${usersJson}</script>
 <script type="application/json" id="accessdata">${accessJson}</script>
+<script type="application/json" id="versionsdata">${versionsJson}</script>
+<script type="application/json" id="rangedata">${rangeJson}</script>
 <script>
 const ADMIN_TOKEN = ${JSON.stringify(token)};
 const KEY_PROVIDERS_PUBLIC = ${JSON.stringify(KEY_PROVIDERS_PUBLIC_JSON)};
@@ -2584,6 +3369,8 @@ const SETTING_LABELS = ${labelsJson};
 const DEVICES = JSON.parse(document.getElementById('devdata').textContent || '[]');
 const USERS = JSON.parse(document.getElementById('usersdata').textContent || '[]');
 const ACCESS_LIST = JSON.parse(document.getElementById('accessdata').textContent || '[]');
+const VERSIONS_LIST = JSON.parse(document.getElementById('versionsdata').textContent || '[]');
+const RANGE = JSON.parse(document.getElementById('rangedata').textContent || '{}');
 const ACCESS_MAP = {};
 ACCESS_LIST.forEach(function (b) { ACCESS_MAP[b.installId] = b; });
 const KIND_COLORS = { 'Запуск': '#22D3EE', 'Помічник': '#A3E635', 'Дозвіл': '#A78BFA', 'Відповідь': '#4ADE80', 'Помилка': '#F87171', 'Налаштування': '#FBBF24', 'Перевір себе': '#F472B6' };
@@ -2595,19 +3382,59 @@ function esc(s) {
   });
 }
 function norm(s) { return String(s || '').trim().toLowerCase(); }
+function pad2(n) { return (n < 10 ? '0' : '') + n; }
 function fmtTs(ts) {
   if (!ts) return '—';
-  var d = new Date(ts);
-  function p2(n) { return (n < 10 ? '0' : '') + n; }
-  return p2(d.getDate()) + '.' + p2(d.getMonth() + 1) + '.' + d.getFullYear() + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
+  try {
+    return new Intl.DateTimeFormat('uk-UA', {
+      timeZone: 'Europe/Kyiv', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, hourCycle: 'h23'
+    }).format(new Date(ts)).replace(',', '');
+  } catch (e) {
+    var d = new Date(ts);
+    return pad2(d.getDate()) + '.' + pad2(d.getMonth() + 1) + '.' + d.getFullYear() + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
 }
+function toLocalInput(ms) {
+  var d = new Date(ms);
+  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + 'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+}
+function initRange() {
+  var f = document.getElementById('rangeFromLocal');
+  var t = document.getElementById('rangeToLocal');
+  if (f && RANGE.fromMs) f.value = toLocalInput(RANGE.fromMs);
+  if (t && RANGE.toMs) t.value = toLocalInput(RANGE.toMs);
+  var b = document.getElementById('rangeBucket');
+  if (b && RANGE.bucket) b.value = RANGE.bucket;
+}
+function setPreset(ms) {
+  var params = new URLSearchParams(location.search);
+  if (ms === 0) { params.delete('from'); params.delete('to'); }
+  else { var to = Date.now(); params.set('from', new Date(to - ms).toISOString()); params.set('to', new Date(to).toISOString()); }
+  var b = document.getElementById('rangeBucket');
+  if (b && b.value) params.set('bucket', b.value); else params.delete('bucket');
+  location.search = params.toString();
+}
+function applyRangeForm(ev) {
+  if (ev) ev.preventDefault();
+  var params = new URLSearchParams(location.search);
+  var f = document.getElementById('rangeFromLocal').value;
+  var t = document.getElementById('rangeToLocal').value;
+  if (f) params.set('from', new Date(f).toISOString()); else params.delete('from');
+  if (t) params.set('to', new Date(t).toISOString()); else params.delete('to');
+  var b = document.getElementById('rangeBucket').value;
+  if (b) params.set('bucket', b); else params.delete('bucket');
+  location.search = params.toString();
+  return false;
+}
+
 let toastTimer = null;
 function toast(msg) {
   var el = document.getElementById('toast');
   el.textContent = msg;
   el.style.display = 'block';
   if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(function () { el.style.display = 'none'; }, 2600);
+  toastTimer = setTimeout(function () { el.style.display = 'none'; }, 3200);
 }
 async function postAction(payload) {
   try {
@@ -2640,11 +3467,34 @@ async function adminPost(payload) {
     return { ok: resp.ok, data: data };
   } catch (e) { return { ok: false, data: { error: 'Помилка мережі: ' + e } }; }
 }
+function renderKeyTests(tests) {
+  var box = document.getElementById('keyTests');
+  if (!box) return;
+  box.style.display = 'block';
+  if (!tests || !tests.length) { box.innerHTML = '<div class="muted">Немає ключів для перевірки</div>'; return; }
+  var rows = tests.map(function (t) {
+    var tr = t.test || {};
+    var ok = !!tr.ok;
+    return '<tr><td><b>' + esc(t.providerLabel || t.provider) + '</b><br><span class="muted">' + esc(t.label || '') + ' · <span class="mono">' + esc(t.masked || '') + '</span></span></td>' +
+      '<td><span class="badge" style="color:' + (ok ? '#4ADE80' : '#FCA5A5') + ';background:' + (ok ? 'rgba(74,222,128,.13)' : 'rgba(248,113,113,.13)') + ';border-color:' + (ok ? '#4ADE8044' : '#FCA5A544') + '">' + (ok ? 'Працює' : 'Не працює') + '</span></td>' +
+      '<td class="num">' + esc(tr.status || 0) + ' · ' + esc(tr.ms || 0) + ' мс</td><td class="muted">' + esc(tr.detail || '') + '</td></tr>';
+  }).join('');
+  box.innerHTML = '<h3>Результат живої перевірки ключів (' + new Date().toLocaleTimeString('uk-UA') + ')</h3><div style="overflow-x:auto"><table><thead><tr><th>Ключ</th><th>Результат</th><th>Відповідь</th><th>Деталі</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+async function testAllKeys() {
+  var box = document.getElementById('keyTests');
+  if (box) { box.style.display = 'block'; box.innerHTML = '<div class="muted">Перевіряю всі ключі…</div>'; }
+  const res = await adminPost({ action: 'test_all_keys' });
+  if (!res.ok) { toast('Помилка: ' + (res.data.error || 'невідомо')); return; }
+  renderKeyTests(res.data.tests || []);
+  toast('Перевірка завершена');
+}
 async function keyAction(payload) {
   const res = await adminPost(payload);
   if (!res.ok) { toast('Помилка: ' + (res.data.error || 'невідомо')); return; }
   if (payload.action === 'test_key' && res.data.test) {
     toast((res.data.test.ok ? 'Ключ працює: ' : 'Ключ не працює: ') + res.data.test.detail);
+    renderKeyTests([{ providerLabel: 'Ключ #' + payload.id, label: '', masked: '', test: res.data.test }]);
     return;
   }
   toast('Збережено');
@@ -2656,6 +3506,18 @@ function addKey() {
   var apiKey = document.getElementById('keyValue').value.trim();
   if (!apiKey) { toast('Вставте ключ'); return; }
   keyAction({ action: 'add_key', provider: provider, label: label, apiKey: apiKey });
+}
+async function toggleVersion(idx, isBlocked) {
+  var v = VERSIONS_LIST[idx];
+  if (!v) return;
+  var reasonInput = document.getElementById('vreason_' + idx);
+  var reason = reasonInput ? reasonInput.value.trim() : '';
+  if (!isBlocked && !reason) { toast('Напишіть причину блокування'); if (reasonInput) reasonInput.focus(); return; }
+  if (!isBlocked && !confirm('Заблокувати версію ' + v.version + '?')) return;
+  const res = await adminPost({ action: isBlocked ? 'unblock_version' : 'block_version', version: v.version, reason: reason });
+  if (!res.ok) { toast('Помилка: ' + (res.data.error || 'невідомо')); return; }
+  toast('Збережено');
+  setTimeout(function () { location.reload(); }, 500);
 }
 async function saveSitePass() {
   var v = document.getElementById('sitePass').value;
@@ -2673,35 +3535,22 @@ async function clearSitePass() {
   setTimeout(function () { location.reload(); }, 650);
 }
 
-
 function applyFilter() {
   var q = (document.getElementById('devSearch').value || '').trim().toLowerCase();
   var f = document.getElementById('devFilter').value;
-  var shown = 0, realTotal = 0, internalTotal = 0;
+  var shown = 0, total = 0;
   var rows = document.querySelectorAll('#devTable tbody tr');
   rows.forEach(function (r) {
     if (r.getAttribute('data-empty') === '1') { r.style.display = 'none'; return; }
-    var isInt = r.getAttribute('data-internal') === '1';
-    if (isInt) internalTotal++; else realTotal++;
+    total++;
     var okQ = !q || (r.getAttribute('data-search') || '').includes(q);
-    var okF;
-    if (f === 'internal') okF = isInt;
-    else if (f === 'real') okF = !isInt;
-    else okF = !isInt && (
-      (f === 'active' && r.getAttribute('data-status') === 'active')
-      || (f === 'banned' && r.getAttribute('data-status') === 'banned')
-      || (f === 'limited' && r.getAttribute('data-status') === 'limited')
-      || (f === 'noanswers' && r.getAttribute('data-answers') === '0'));
+    var st = r.getAttribute('data-status');
+    var okF = f === 'all' ? true : (f === 'active' ? st === 'active' : (f === 'banned' ? st === 'banned' : (f === 'limited' ? st === 'limited' : r.getAttribute('data-answers') === '0')));
     var show = okQ && okF;
     r.style.display = show ? '' : 'none';
     if (show) shown++;
   });
-  var denom = f === 'internal' ? internalTotal : realTotal;
-  document.getElementById('devCount').textContent = 'Показано ' + shown + ' з ' + denom;
-  var note = document.getElementById('internalNote');
-  if (note) note.textContent = internalTotal
-    ? 'Службових пристроїв: ' + internalTotal + ' · не враховуються в статистиці'
-    : '';
+  document.getElementById('devCount').textContent = 'Показано ' + shown + ' з ' + total;
 }
 document.getElementById('devSearch').addEventListener('input', applyFilter);
 document.getElementById('devFilter').addEventListener('change', applyFilter);
@@ -2749,12 +3598,8 @@ function openDevice(short, mode) {
   document.getElementById('mTitle').textContent = deviceName || 'Пристрій';
   document.getElementById('mSub').textContent = short + ' · ' + (country || '—') + ' · ' + platform + ' ' + (android || '—') + ' · Solver v' + (ver || '—');
   var acc = ACCESS_MAP[fullId] || null;
-  var isInternal = d ? !!d.internal : !!u.internal;
   var statusHtml = '';
   var actions = '';
-  if (isInternal) {
-    statusHtml += '<div class="note" style="background:rgba(147,197,253,.08);border-color:rgba(147,197,253,.3);color:#BFDBFE;margin:8px 0">Службовий пристрій (власник або емулятор). Він не входить у статистику: встановлення, активність, Android/iOS, відповіді та експорт.</div>';
-  }
   if (acc && acc.banned) {
     statusHtml = '<div class="note" style="margin:10px 0">Забанено' + (acc.reason ? ': ' + esc(acc.reason) : '') + '</div>';
     actions = '<button class="btn" onclick="quickUnban(currentFullId)">Зняти бан</button>'
@@ -2773,7 +3618,9 @@ function openDevice(short, mode) {
   var meta = d
     ? 'Перший візит: ' + esc(d.firstSeen) + ' · Останній: ' + esc(d.lastSeen) + ' · Запусків: ' + d.launches + ' · Відповідей: ' + d.answers + ' · Помилок: ' + d.errors + ' · Токенів: ' + (d.tokens ? Number(d.tokens).toLocaleString('uk-UA') : '—')
     : 'Перший візит: ' + esc(u.firstSeen) + ' · Останній: ' + esc(u.lastSeen) + ' · Запусків: ' + u.launches + ' · Відповідей: ' + u.answers + ' · Помилок: ' + u.errors;
+  var rawDev = d && d.rawDevice ? d.rawDevice : (u && u.rawDevice ? u.rawDevice : '');
   document.getElementById('mMeta').innerHTML = meta
+    + (rawDev ? '<br>Модель (код): <span class="mono">' + esc(rawDev) + '</span>' : '')
     + '<br>Установка: <span class="mono">' + esc(fullId || '') + '</span> <button class="mini ghost" onclick="copyId(currentFullId)">копіювати повний ID</button>';
   var settings = (d ? d.settings : u.settings) || {};
   var chips = Object.keys(settings).sort().map(function (k) {
@@ -2787,7 +3634,7 @@ function openDevice(short, mode) {
       return '<div class="tlev"><div class="tlev-head"><span class="badge" style="color:' + color + ';background:' + color + '1F;border-color:' + color + '44">' + esc(ev.kind) + '</span><span class="tlev-time">' + esc(fmtTs(ev.ts)) + '</span></div><div>' + evCell(ev) + '</div></div>';
     }).join('');
   } else {
-    tl.innerHTML = '<div class="muted">Хронологія доступна для 60 останніх активних пристроїв. Цей пристрій — у списку вище з базовою інформацією.</div>';
+    tl.innerHTML = '<div class="muted">Хронологія доступна для останніх активних пристроїв і топ-користувачів. Цей пристрій — у списку вище з базовою інформацією.</div>';
   }
   var modal = document.getElementById('devModal');
   modal.style.display = 'flex';
@@ -2811,6 +3658,7 @@ document.getElementById('devModal').addEventListener('click', function (e) {
   if (e.target === e.currentTarget) closeModal();
 });
 document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeModal(); });
+initRange();
 applyFilter();
 </script>
 </body></html>`;
@@ -2931,6 +3779,14 @@ export default {
       if (checkToken(request, env, 'x-stats-token', 'token') !== 'ok') {
         return json({ error: { message: 'unauthorized' } }, 401);
       }
+      const access = await loadAccessControl(env);
+      const gateBlock = serverAccessBlock(
+        access,
+        str(request.headers.get('X-Solver-Install-Id'), 80),
+        request.headers.get('X-Solver-Version-Code') || '',
+        request.headers.get('X-Solver-App-Version') || ''
+      );
+      if (gateBlock) return json({ error: { message: gateBlock.message, code: gateBlock.code } }, 403, { 'X-Solver-Blocked': gateBlock.code });
       let body;
       try { body = await request.json(); } catch { return json({ error: { message: 'invalid json' } }, 400); }
       if (!body || !Array.isArray(body.messages) || !body.messages.length) {
@@ -2966,6 +3822,14 @@ export default {
       if (checkToken(request, env, 'x-stats-token', 'token') !== 'ok') {
         return json({ error: 'unauthorized' }, 401);
       }
+      const access = await loadAccessControl(env);
+      const gateBlock = serverAccessBlock(
+        access,
+        str(request.headers.get('X-Solver-Install-Id'), 80),
+        request.headers.get('X-Solver-Version-Code') || '',
+        request.headers.get('X-Solver-App-Version') || ''
+      );
+      if (gateBlock) return json({ error: gateBlock.message, code: gateBlock.code }, 403, { 'X-Solver-Blocked': gateBlock.code });
       let body;
       try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
       const found = await searchViaPool(env, str(body && body.query, 300), Math.min(5, Math.max(1, parseInt(body && body.numResults, 10) || 2)), ctx);
@@ -2981,6 +3845,16 @@ export default {
       if (expected && given !== expected) return json({ error: 'unauthorized' }, 401);
       let body;
       try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
+      {
+        const access = await loadAccessControl(env);
+        const gateBlock = serverAccessBlock(
+          access,
+          str(body && (body.installId || body.install_id), 80),
+          0,
+          str(body && (body.version || body.appVersion), 30) || 'ios-script'
+        );
+        if (gateBlock) return json({ error: gateBlock.message, code: gateBlock.code }, 403, { 'X-Solver-Blocked': gateBlock.code });
+      }
       if (path === '/api/gateway/search') {
         const query = str(body && body.query, 300);
         if (!query) return json({ error: 'query required' }, 400);
@@ -3103,6 +3977,18 @@ export default {
         completion_tokens: num(data.completionTokens),
         options_count: num(data.optionsCount)
       };
+      // Test/owner/emulator/browser devices must never enter the public
+      // statistics database at all (future events are dropped silently; the
+      // app still gets {ok:true} so telemetry stays fire-and-forget).
+      if (isInternalDevice(entry.manufacturer, entry.model)) {
+        return json({ ok: true, ignored: 'internal' });
+      }
+      {
+        const access = await loadAccessControl(env);
+        const blockedV = (access.control.blockedVersions || []).find(b =>
+          String(b.version || '').toLowerCase() === String(entry.app_version || '').toLowerCase());
+        if (blockedV) return json({ ok: true, ignored: 'version_blocked' });
+      }
       const migrateFrom = str(body.migrateFrom || body.migrate_from, 80);
       if (migrateFrom.length >= 6 && migrateFrom !== installId) {
         await migrateInstallId(env, migrateFrom, installId);
@@ -3120,8 +4006,9 @@ export default {
     if (path === '/api/config') {
       const installId = str(url.searchParams.get('installId') || url.searchParams.get('install_id'), 80);
       const vc = url.searchParams.get('vc') || url.searchParams.get('versionCode') || '';
+      const vn = url.searchParams.get('vn') || url.searchParams.get('versionName') || url.searchParams.get('appVersion') || '';
       const access = await loadAccessControl(env);
-      const decision = accessDecision(access, installId, vc);
+      const decision = accessDecision(access, installId, vc, vn);
       const keys = await loadAllKeys(env);
       decision.llmGateway = keys.some(k => k.enabled && k.provider !== 'exa');
       decision.searchGateway = keys.some(k => k.enabled && k.provider === 'exa');
@@ -3135,6 +4022,7 @@ export default {
       try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
       const action = str(body.action, 40);
       let keyTestResult = null;
+      let keyTests = null;
       try {
         if (action === 'set_min_version') {
           const v = Math.max(1, parseInt(body.minVersionCode, 10) || 1);
@@ -3149,6 +4037,39 @@ export default {
           const pass = str(body.password, 100);
           await setControlValue(env, 'site_password', pass);
           return json({ ok: true, sitePasswordConfigured: !!pass });
+        } else if (action === 'block_version' || action === 'unblock_version') {
+          const version = str(body.version, 30).trim();
+          if (!version) return json({ error: 'version required' }, 400);
+          const accessNow = await loadAccessControl(env, true);
+          let list = (accessNow.control.blockedVersions || []).slice();
+          if (action === 'block_version') {
+            const reason = str(body.reason, 300).trim();
+            list = list.filter(x => String(x.version || '').toLowerCase() !== version.toLowerCase());
+            list.push({ version, reason, blockedAt: Date.now() });
+          } else {
+            list = list.filter(x => String(x.version || '').toLowerCase() !== version.toLowerCase());
+          }
+          await setControlValue(env, 'blocked_versions', JSON.stringify(list));
+        } else if (action === 'test_all_keys') {
+          const rows = await loadPoolRows(env, true);
+          const tests = [];
+          for (let i = 0; i < rows.length; i += 4) {
+            const chunk = rows.slice(i, i + 4);
+            const res = await Promise.all(chunk.map(async r => ({
+              id: r.id, provider: r.provider,
+              providerLabel: (KEY_PROVIDERS[r.provider] || {}).label || r.provider,
+              label: r.label || '', masked: maskKey(r.api_key),
+              test: await testKeyRow(env, r)
+            })));
+            tests.push(...res);
+          }
+          keyTests = tests;
+        } else if (action === 'reset_all_keys') {
+          const rows = await loadPoolRows(env, true);
+          for (const r of rows) {
+            await patchKeyRow(env, r.id, { cooldown_until: 0, cooldown_reason: '' });
+            resetKeyRuntime(r.id);
+          }
         } else if (action === 'add_key') {
           const provider = str(body.provider, 20);
           if (!KEY_PROVIDERS[provider]) return json({ error: 'unknown provider' }, 400);
@@ -3197,7 +4118,11 @@ export default {
       } catch (e) {
         return json({ error: 'storage unavailable' }, 503);
       }
-      return json({ ok: true, test: keyTestResult, accessControl: await loadAccessControl(env), keyPool: await publicKeyPool(env) });
+      return json({
+        ok: true, test: keyTestResult, tests: keyTests,
+        accessControl: await loadAccessControl(env, true),
+        keyPool: await publicKeyPool(env, true)
+      });
     }
 
     if (path === '/api/export') {
@@ -3236,15 +4161,21 @@ export default {
         });
       }
       await flushPoolStats(env).catch(() => {});
-      const summary = summarize(await loadEvents(env));
-      summary.accessControl = await loadAccessControl(env, true);
+      const accessControl = await loadAccessControl(env, true);
+      const rangeOpts = {
+        fromMs: parseTimeParam(url.searchParams.get('from') || url.searchParams.get('fromMs')),
+        toMs: parseTimeParam(url.searchParams.get('to') || url.searchParams.get('toMs')),
+        bucket: url.searchParams.get('bucket') || 'auto'
+      };
+      const summary = summarize(await loadEvents(env), rangeOpts, accessControl.control.blockedVersions || []);
+      summary.accessControl = accessControl;
       const sitePass = await getSitePassword(env);
       summary.accessControl.control.sitePasswordConfigured = !!sitePass;
       delete summary.accessControl.control.sitePassword;
       summary.providerLimits = await loadProviderLimits(env);
       summary.keyPool = await publicKeyPool(env, true);
       if (path === '/api/summary') return json(summary);
-      return new Response(renderDashboard(summary, url.searchParams.get('token') || ''), {
+      return new Response(renderDashboard(summary, url.searchParams.get('token') || '', url.searchParams), {
         headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
       });
     }
@@ -3256,7 +4187,7 @@ export default {
     ctx.waitUntil((async () => {
       if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) return;
       const events = await loadEvents(env);
-      const s = summarize(events);
+      const s = summarize(events, {}, []);
       const y = s.series[s.series.length - 2] || { answers: 0, opens: 0, errors: 0, day: '' };
       await sendTelegram(env,
         'Solver — статистика за вчора (' + y.day + ')\n' +

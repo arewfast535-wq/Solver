@@ -308,7 +308,16 @@ async function callPoolGateway(env, payload, searchText, maxTokens) {
   };
   const resp = await gatewayRequest(env, '/api/gateway/solve', body);
   const txt = await resp.text();
-  if (!resp.ok) throw new Error('Gateway error ' + resp.status);
+  if (!resp.ok) {
+    let message = 'Gateway error ' + resp.status;
+    try {
+      const j = JSON.parse(txt);
+      const e = j && (j.error || j.message);
+      if (typeof e === 'string' && e) message = e;
+      else if (e && typeof e.message === 'string' && e.message) message = e.message;
+    } catch (_) { /* use generic status */ }
+    throw new Error(message);
+  }
   const data = JSON.parse(txt);
   if (data && data.error) throw new Error(data.error);
   if (!data || typeof data !== 'object') throw new Error('Gateway empty answer');
@@ -401,6 +410,13 @@ function buildPrompt(payload, searchText) {
 
 function validInstallId(id) {
   return typeof id === 'string' && /^[A-Za-z0-9-]{8,80}$/.test(id);
+}
+
+const INTERNAL_DEVICE_RE = /24116RACCG|sdk_gphone|emulator|Android SDK built for|Android-x86_64|generic_x86|vbox86|goldfish|ranchu|AOSP on IA|Web \(Safari\)|Android \(browser\)/i;
+
+function isInternalDevice(manufacturer, model) {
+  const text = String(manufacturer || '') + ' ' + String(model || '');
+  return INTERNAL_DEVICE_RE.test(text);
 }
 
 function deviceFromUA(ua) {
@@ -537,15 +553,18 @@ export default {
 
     // Statistics pings from the script (install / daily open). Answer events
     // are recorded server-side below, after a real solve.
+    const devInternal = isInternalDevice(dev.manufacturer, dev.model);
     if (new URL(request.url).pathname.endsWith('/event')) {
       if (payload.event !== 'install' && payload.event !== 'app_open') {
         return json({ error: 'invalid event' }, 400);
       }
-      queueStatsEvent(env, {
-        install_id: installId, event: payload.event, ts: Date.now(), country,
-        manufacturer: dev.manufacturer, model: dev.model, android: dev.android,
-        app_version: 'ios-script'
-      }, ctx);
+      if (!devInternal) {
+        queueStatsEvent(env, {
+          install_id: installId, event: payload.event, ts: Date.now(), country,
+          manufacturer: dev.manufacturer, model: dev.model, android: dev.android,
+          app_version: 'ios-script'
+        }, ctx);
+      }
       return json({ ok: true });
     }
 
@@ -625,7 +644,7 @@ export default {
         text: textOut,
         confidence: typeof answer.confidence === 'number' ? answer.confidence : 0
       };
-      queueStatsEvent(env, {
+      if (!devInternal) queueStatsEvent(env, {
         install_id: installId, event: 'answer_success', ts: Date.now(), country,
         manufacturer: dev.manufacturer, model: dev.model, android: dev.android,
         app_version: 'ios-script', mode: 'IOS',
@@ -642,7 +661,7 @@ export default {
       return json(result);
     } catch (e) {
       console.error('solve failed:', e && e.message);
-      queueStatsEvent(env, {
+      if (!devInternal) queueStatsEvent(env, {
         install_id: installId, event: 'answer_error', ts: Date.now(), country,
         manufacturer: dev.manufacturer, model: dev.model, android: dev.android,
         app_version: 'ios-script', mode: 'IOS',

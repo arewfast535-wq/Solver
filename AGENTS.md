@@ -43,14 +43,22 @@ node --check userscript/solver-ios.user.js
 
 - `stats-worker/worker.js` uses an in-memory fallback when no D1 binding (`env.DB`) is provided, so it can be imported as an ES module in Node and exercised with fake requests/events. `worker/worker.js` likewise skips D1 stats writes when `env.DB` is absent.
 
+## Testing without polluting production statistics (read before any test)
+
+- **Never send synthetic `/event` requests, fake installs, or manually insert test rows into the production D1 `solver-stats-db`.** The site is for real users only; test data must not appear in `/admin`, `/api/summary`, `/api/export`, or Telegram reports.
+- Test devices are filtered twice: the server ignores events at ingestion when `manufacturer + model` matches `INTERNAL_DEVICE_RE` in `stats-worker/worker.js` and `worker/worker.js`, and old rows are filtered out of summaries/exports. The regex covers the owner phone `24116RACCG`, emulators (`sdk_gphone`, `emulator`, `Android SDK built for`, `Android-x86_64`, `generic_x86`, `vbox86`, `goldfish`, `ranchu`, `AOSP on IA`), and desktop/browser test traffic (`Web (Safari)`, `Android (browser)`). **Do not remove these patterns.**
+- If you test with another real physical test device or a new emulator UA, add its model pattern to `INTERNAL_DEVICE_RE` in **both** `stats-worker/worker.js` and `worker/worker.js` before testing, or test against a local/mocked worker (see `stats-worker/README.md` — without a D1 binding the worker uses in-memory storage).
+- When testing the dashboard with realistic data, copy/export events locally or use a fake DB; do not seed them into production D1.
+- Devices that only have automatic launch events (`install`, `app_open`, `settings_snapshot`) are hidden from all site statistics until they perform a real action (run assistant, answer, `prep_used`, settings change, etc.). That is intentional; do not “fix” it by counting launch-only installs.
+
 ## Test devices and emulator
 
-- The owner's personal phone is a Xiaomi `24116RACCG` (device codename `obsidian`), usually connected over `adb`. It is the owner's device: never treat it as a regular user device, and keep it matching `INTERNAL_DEVICE_RE` in `stats-worker/worker.js` so it stays out of public statistics (it is still visible in the dashboard's internal filter).
+- The owner's personal phone is a Xiaomi `24116RACCG` (device codename `obsidian`), usually connected over `adb`. It is the owner's device: never treat it as a regular user device, and keep it matching `INTERNAL_DEVICE_RE` in both `stats-worker/worker.js` and `worker/worker.js` so its events never enter site statistics at all (the old separate internal filter was removed).
 - An Android emulator is available for testing: AVD `Medium_Phone_API_37.0`. `adb` and `emulator` are not on `PATH`; use the Android SDK under `%LOCALAPPDATA%\Android\Sdk`:
   - `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe devices -l`
   - `%LOCALAPPDATA%\Android\Sdk\emulator\emulator.exe -avd Medium_Phone_API_37.0`
   - `adb install -r app\build\outputs\apk\debug\app-debug.apk`
-- Emulator models (`sdk_gphone*`, `emulator`, `Android SDK built for*`, etc.) are also classified as internal in `stats-worker/worker.js` and excluded from public statistics; do not remove them from `INTERNAL_DEVICE_RE`.
+- Emulator models (`sdk_gphone*`, `emulator`, `Android SDK built for*`, etc.) and browser test traffic are also classified as internal in `stats-worker/worker.js` and `worker/worker.js`; their events are dropped at ingestion and excluded from all statistics; do not remove them from `INTERNAL_DEVICE_RE`.
 
 ## Secrets and builds
 

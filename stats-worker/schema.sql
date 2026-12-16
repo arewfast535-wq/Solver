@@ -52,7 +52,8 @@ INSERT OR IGNORE INTO control (key, value) VALUES
   ('kill_switch', '0'),
   ('gate_message', ''),
   ('tg_channel_url', 'https://t.me/qrewsolver'),
-  ('site_password', '');
+  ('site_password', ''),
+  ('blocked_versions', '[]');
 
 -- Server-side LLM key pool (managed from /admin, never bundled in the APK).
 CREATE TABLE IF NOT EXISTS llm_keys (

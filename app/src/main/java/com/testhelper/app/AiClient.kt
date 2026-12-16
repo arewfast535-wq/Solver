@@ -22,7 +22,21 @@ object AiClient {
     // owner's stats worker gateway (STATS_URL/api/llm), which rotates a
     // server-side key pool. "model" is only a placeholder.
     private const val MODEL = "solver"
-    private const val USER_AGENT = "Solver/1.0 (Android)"
+
+    private fun userAgent(): String = "Solver/${BuildConfig.VERSION_NAME} (Android)"
+
+    private fun applyGatewayHeaders(builder: Request.Builder) {
+        builder.header("User-Agent", userAgent())
+        val statsToken = BuildConfig.STATS_TOKEN.trim()
+        if (statsToken.isNotBlank()) builder.header("X-Stats-Token", statsToken)
+        builder.header("X-Solver-App-Version", BuildConfig.VERSION_NAME)
+        builder.header("X-Solver-Version-Code", BuildConfig.VERSION_CODE.toString())
+        try {
+            val installId = SettingsStore.installId
+            if (installId.isNotBlank()) builder.header("X-Solver-Install-Id", installId)
+        } catch (_: Exception) {
+        }
+    }
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
@@ -218,11 +232,9 @@ object AiClient {
 
         val builder = Request.Builder()
             .url(gatewayBase() + "/api/search")
-            .header("User-Agent", USER_AGENT)
             .header("Content-Type", "application/json")
             .post(payload.toString().toRequestBody(jsonMedia))
-        val statsToken = BuildConfig.STATS_TOKEN.trim()
-        if (statsToken.isNotBlank()) builder.header("X-Stats-Token", statsToken)
+        applyGatewayHeaders(builder)
 
         return http.newCall(builder.build()).execute().use { response ->
             val text = response.body?.string().orEmpty()
@@ -274,11 +286,9 @@ object AiClient {
         for (attempt in 0 until 2) {
             val builder = Request.Builder()
                 .url(base + "/api/llm")
-                .header("User-Agent", USER_AGENT)
                 .header("Content-Type", "application/json")
                 .post(bodyJson.toRequestBody(jsonMedia))
-            val statsToken = BuildConfig.STATS_TOKEN.trim()
-            if (statsToken.isNotBlank()) builder.header("X-Stats-Token", statsToken)
+            applyGatewayHeaders(builder)
             retryable = false
             var content: String? = null
             try {
@@ -324,6 +334,7 @@ object AiClient {
             when (code) {
                 401 -> "Ключ не підходить."
                 402 -> "Недостатньо коштів або ліміт ключа вичерпано. Спробуйте інший ключ."
+                403 -> if (msg.isNotBlank()) msg.take(220) else "Доступ обмежено адміністратором."
                 429 -> "Забагато запитів. Зачекайте кілька секунд і натисніть ще раз."
                 else -> if (msg.isNotBlank()) "Помилка сервісу ($code): ${msg.take(160)}" else "Сервіс відповів з помилкою $code."
             }

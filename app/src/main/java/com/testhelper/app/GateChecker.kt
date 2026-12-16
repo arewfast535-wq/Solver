@@ -91,7 +91,8 @@ object GateChecker {
                 val installId = SettingsStore.installId
                 val url = base + "/api/config?installId=" +
                     URLEncoder.encode(installId, "UTF-8") +
-                    "&vc=" + BuildConfig.VERSION_CODE
+                    "&vc=" + BuildConfig.VERSION_CODE +
+                    "&vn=" + URLEncoder.encode(BuildConfig.VERSION_NAME, "UTF-8")
                 val request = Request.Builder()
                     .url(url)
                     .header("User-Agent", "Solver/${BuildConfig.VERSION_NAME} (Android)")
