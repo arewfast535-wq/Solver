@@ -94,7 +94,6 @@ object Telemetry {
                 .put("bubble_alpha", "%.2f".format(SettingsStore.bubbleAlpha))
                 .put("show_explanation", SettingsStore.showExplanation)
                 .put("vibration", SettingsStore.vibration)
-                .put("use_search", SettingsStore.useSearch)
                 .put("answer_display", SettingsStore.answerDisplay)
                 .put("answer_hold_sec", SettingsStore.answerHoldSec)
                 .put("theme_mode", SettingsStore.themeMode)

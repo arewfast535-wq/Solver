@@ -130,12 +130,6 @@ object SettingsStore {
                 .putBoolean("card_autopos_v3", true)
                 .apply()
         }
-        if (!prefsCache.contains("use_search_v2")) {
-            prefsCache.edit()
-                .putBoolean("use_search", true)
-                .putBoolean("use_search_v2", true)
-                .apply()
-        }
         migrateOwnProviderPrefs()
         if (!prefsCache.contains("card_autopos_v2")) {
             // Card position is now chosen automatically (avoiding answers);
@@ -161,13 +155,6 @@ object SettingsStore {
         set(value) {
             prefsCache.edit().putBoolean("vibration", value).apply()
             recordSettingChange("vibration", value.toString())
-        }
-
-    var useSearch: Boolean
-        get() = prefsCache.getBoolean("use_search", true)
-        set(value) {
-            prefsCache.edit().putBoolean("use_search", value).apply()
-            recordSettingChange("use_search", value.toString())
         }
 
     var bubbleSizeDp: Int

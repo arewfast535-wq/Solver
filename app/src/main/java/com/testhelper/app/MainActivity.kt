@@ -296,7 +296,6 @@ private fun HelperScreen() {
     var bubbleDp by remember { mutableStateOf(SettingsStore.bubbleSizeDp.toFloat()) }
     var showExplanation by remember { mutableStateOf(SettingsStore.showExplanation) }
     var vibration by remember { mutableStateOf(SettingsStore.vibration) }
-    var useSearch by remember { mutableStateOf(SettingsStore.useSearch) }
     var bubbleAlpha by remember { mutableStateOf(SettingsStore.bubbleAlpha) }
     var answerOutput by remember { mutableStateOf(SettingsStore.answerOutput) }
 
@@ -912,11 +911,6 @@ private fun HelperScreen() {
                         onVibration = {
                             vibration = it
                             SettingsStore.vibration = it
-                        },
-                        useSearch = useSearch,
-                        onUseSearch = {
-                            useSearch = it
-                            SettingsStore.useSearch = it
                         },
                         answerDisplay = answerDisplay,
                         onAnswerDisplay = {
@@ -2134,8 +2128,6 @@ private fun SettingsScreen(
     onShowExplanation: (Boolean) -> Unit,
     vibration: Boolean,
     onVibration: (Boolean) -> Unit,
-    useSearch: Boolean,
-    onUseSearch: (Boolean) -> Unit,
     answerDisplay: String,
     onAnswerDisplay: (String) -> Unit,
     answerHoldSec: Int,
