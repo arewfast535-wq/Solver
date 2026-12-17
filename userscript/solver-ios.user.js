@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.5.1
+// @version      0.5.2
 // @description  Плаваюча кнопка на сторінці тесту: читає питання і варіанти зі сторінки та показує літеру правильної відповіді.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -22,6 +22,9 @@
   var WORKER_URL = 'https://solver-ios.arewfast535.workers.dev/solve';
   // Токен доступу до сервера (якщо задано на сервері). Порожньо — без токена.
   var SOLVER_TOKEN = '';
+  // Має збігатися з @version у шапці: сервер показує цю версію в адмінці й
+  // може заблокувати старі скрипти, вимагаючи перевстановити актуальний.
+  var SCRIPT_VERSION = '0.5.2';
 
   // Anonymous usage statistics (same dashboard as Android): a random install
   // id kept in localStorage, install/daily-open pings, and the server records
@@ -60,7 +63,7 @@
         fetch(STATS_EVENT_URL, {
           method: 'POST',
           headers: headers,
-          body: JSON.stringify({ installId: installId(), event: ev }),
+          body: JSON.stringify({ installId: installId(), event: ev, version: SCRIPT_VERSION }),
           keepalive: true
         }).catch(function () {});
       }
@@ -258,6 +261,57 @@
     t.appendChild(txt);
     document.body.appendChild(t);
     setTimeout(function () { if (t.parentNode) t.remove(); }, ms || 4000);
+  }
+
+  var blockedNoticeTimer = null;
+  function hideBlockedNotice() {
+    var old = document.getElementById('solver-blocked-notice');
+    if (old) old.remove();
+    if (blockedNoticeTimer) { clearTimeout(blockedNoticeTimer); blockedNoticeTimer = null; }
+  }
+  // Full-text notice for server blocks (kill switch, banned install, blocked
+  // script version). Unlike showToast it never truncates the message to two
+  // lines, so the user sees the update/reinstall instruction completely.
+  function showBlockedNotice(msg, code) {
+    hideBlockedNotice();
+    var box = document.createElement('div');
+    box.id = 'solver-blocked-notice';
+    box.className = 'solver-ui';
+    box.setAttribute('role', 'alert');
+    var title = (code === 'version_blocked' || code === 'outdated')
+      ? 'Потрібне оновлення'
+      : (code === 'kill_switch' ? 'Сервіс зупинено' : 'Доступ обмежено');
+    var head = document.createElement('div');
+    head.className = 'solver-blocked-head';
+    var ico = document.createElement('span');
+    ico.className = 'solver-blocked-ico';
+    ico.innerHTML = ICON.shield;
+    var titles = document.createElement('div');
+    var tEl = document.createElement('div');
+    tEl.className = 'solver-blocked-title';
+    tEl.textContent = title;
+    var sEl = document.createElement('div');
+    sEl.className = 'solver-blocked-sub';
+    sEl.textContent = 'Solver';
+    titles.appendChild(tEl);
+    titles.appendChild(sEl);
+    head.appendChild(ico);
+    head.appendChild(titles);
+    var text = document.createElement('div');
+    text.className = 'solver-blocked-text';
+    text.textContent = msg;
+    var close = document.createElement('div');
+    close.className = 'solver-blocked-close';
+    close.textContent = 'Натисніть, щоб закрити';
+    box.appendChild(head);
+    box.appendChild(text);
+    box.appendChild(close);
+    box.addEventListener('click', function (e) { e.stopPropagation(); hideBlockedNotice(); });
+    ['pointerdown', 'mousedown', 'touchstart'].forEach(function (ev) {
+      box.addEventListener(ev, function (e) { e.stopPropagation(); }, { passive: true });
+    });
+    document.body.appendChild(box);
+    blockedNoticeTimer = setTimeout(hideBlockedNotice, 12000);
   }
 
   // Show the answer inside the floating control. `letter` is the answer
@@ -592,6 +646,7 @@
       headers: headers,
       body: JSON.stringify({
         installId: installId(),
+        version: SCRIPT_VERSION,
         question: question,
         options: optionTexts,
         text: text,
@@ -599,7 +654,11 @@
       })
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
-        if (!r.ok) throw new Error(j.error || ('Помилка сервера (' + r.status + ')'));
+        if (!r.ok) {
+          var err = new Error(j.error || ('Помилка сервера (' + r.status + ')'));
+          err.code = j.code || '';
+          throw err;
+        }
         return j;
       });
     });
@@ -607,6 +666,7 @@
 
   function solve() {
     if (busy) return;
+    hideBlockedNotice();
     var options = extractOptions();
     var question = extractQuestion(options);
     var selectedText = getSelectedText();
@@ -659,7 +719,12 @@
         }
       })
       .catch(function (e) {
-        if (!ghostHideToast()) showToast(e.message === 'Failed to fetch' ? 'Немає зв’язку із сервером' : e.message);
+        var blockCodes = { kill_switch: 1, version_blocked: 1, banned: 1, outdated: 1 };
+        if (e && blockCodes[e.code]) {
+          showBlockedNotice(e.message || 'Доступ обмежено', e.code);
+        } else if (!ghostHideToast()) {
+          showToast(e.message === 'Failed to fetch' ? 'Немає зв’язку із сервером' : e.message);
+        }
         revertPill();
       })
       .finally(function () {
@@ -815,6 +880,7 @@
 
   var ICON = {
     spark: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2.1c.8 5.2 4.7 9.1 9.9 9.9v0c-5.2.8-9.1 4.7-9.9 9.9-.8-5.2-4.7-9.1-9.9-9.9 5.2-.8 9.1-4.7 9.9-9.9z"/></svg>',
+    shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5.2c0 4.5-2.9 8.1-7 9.8-4.1-1.7-7-5.3-7-9.8V6l7-3z"/><path d="M12 8.2v4.6"/><circle cx="12" cy="15.9" r=".9" fill="currentColor" stroke="none"/></svg>',
     sliders: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M4 7.5h9M17.5 7.5H20M4 16.5h2.5M11 16.5h9"/><circle cx="15.2" cy="7.5" r="2.3"/><circle cx="8.8" cy="16.5" r="2.3"/></svg>',
     check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.6l4.4 4.4L19 7.4"/></svg>',
     chev: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5.5l6.5 6.5L9 18.5"/></svg>',
@@ -831,9 +897,9 @@
     if (document.getElementById('solver-star-btn')) return;
     var style = document.createElement('style');
     style.textContent =
-      '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-toast{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;-webkit-tap-highlight-color:transparent;}' +
-      '#solver-star-btn,#solver-gear-btn,#solver-settings-panel{box-sizing:border-box;}' +
-      '#solver-settings-panel *,#solver-star-btn *,#solver-gear-btn *{box-sizing:border-box;}' +
+      '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-toast,#solver-blocked-notice{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;-webkit-tap-highlight-color:transparent;}' +
+      '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-blocked-notice{box-sizing:border-box;}' +
+      '#solver-settings-panel *,#solver-star-btn *,#solver-gear-btn *,#solver-blocked-notice *{box-sizing:border-box;}' +
       /* floating button */
       '#solver-star-btn{position:fixed;right:16px;bottom:calc(24px + env(safe-area-inset-bottom));width:60px;height:60px;padding:0;margin:0;border-radius:999px;border:1px solid rgba(255,255,255,.24);background:linear-gradient(155deg,rgba(48,57,86,.86),rgba(15,18,30,.92));color:#fff;display:flex;align-items:center;justify-content:center;gap:8px;z-index:2147483647;cursor:pointer;overflow:hidden;backdrop-filter:blur(20px) saturate(1.6);-webkit-backdrop-filter:blur(20px) saturate(1.6);box-shadow:0 14px 34px rgba(8,12,30,.36),0 2px 8px rgba(8,12,30,.20),inset 0 1px 0 rgba(255,255,255,.28),inset 0 -1px 0 rgba(255,255,255,.06);touch-action:none;user-select:none;-webkit-user-select:none;transition:transform .18s cubic-bezier(.3,1.4,.4,1),opacity .22s ease,width .22s ease,height .22s ease,border-radius .22s ease,background .2s ease,box-shadow .2s ease;}' +
       '#solver-star-btn:active{transform:scale(.93);}' +
@@ -940,6 +1006,15 @@
       '#solver-toast{position:fixed;left:50%;bottom:calc(104px + env(safe-area-inset-bottom));transform:translateX(-50%);display:flex;align-items:center;gap:9px;max-width:calc(100vw - 32px);padding:10px 16px 10px 12px;border-radius:999px;background:linear-gradient(160deg,rgba(44,52,80,.86),rgba(14,17,28,.93));backdrop-filter:blur(20px) saturate(1.6);-webkit-backdrop-filter:blur(20px) saturate(1.6);border:1px solid rgba(255,255,255,.16);box-shadow:0 16px 38px rgba(6,10,28,.40),inset 0 1px 0 rgba(255,255,255,.22);color:#fff;font:600 13.5px/1.32 system-ui,sans-serif;z-index:2147483647;animation:solverToastIn .24s cubic-bezier(.2,.9,.25,1.1);}' +
       '#solver-toast>span:last-child{overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;text-align:left;}' +
       '.solver-toast-dot{width:8px;height:8px;border-radius:50%;background:linear-gradient(135deg,#34D399,#10B981);flex:0 0 8px;box-shadow:0 0 10px rgba(52,211,153,.65);}' +
+      /* blocking / access-closed notice */
+      '#solver-blocked-notice{position:fixed;left:50%;bottom:calc(152px + env(safe-area-inset-bottom));transform:translateX(-50%);width:min(352px,calc(100vw - 28px));padding:15px 16px 12px;border-radius:24px;z-index:2147483647;background:radial-gradient(120% 80% at 100% 0%,rgba(255,107,107,.18),transparent 55%),linear-gradient(165deg,rgba(46,25,35,.985) 0%,rgba(16,11,19,.995) 100%);border:1px solid rgba(255,135,135,.48);box-shadow:0 22px 54px rgba(4,8,20,.55),inset 0 1px 0 rgba(255,255,255,.20);backdrop-filter:blur(24px) saturate(1.4);-webkit-backdrop-filter:blur(24px) saturate(1.4);color:#fff;animation:solverToastIn .24s cubic-bezier(.2,.9,.25,1.1);}' +
+      '#solver-blocked-notice .solver-blocked-head{display:flex;align-items:center;gap:11px;margin-bottom:8px;}' +
+      '#solver-blocked-notice .solver-blocked-ico{width:34px;height:34px;border-radius:12px;flex:0 0 34px;display:flex;align-items:center;justify-content:center;background:rgba(248,113,113,.22);border:1px solid rgba(255,140,140,.35);color:#FFA3A3;}' +
+      '#solver-blocked-notice .solver-blocked-ico svg{width:19px;height:19px;display:block;}' +
+      '#solver-blocked-notice .solver-blocked-title{font:800 15px/1.15 -apple-system,"SF Pro Display",system-ui,sans-serif;color:#fff;}' +
+      '#solver-blocked-notice .solver-blocked-sub{font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.12em;text-transform:uppercase;color:rgba(255,190,190,.72);margin-top:3px;}' +
+      '#solver-blocked-notice .solver-blocked-text{font:500 13.5px/1.45 system-ui,sans-serif;color:#FFF1F1;white-space:pre-line;overflow-wrap:anywhere;}' +
+      '#solver-blocked-notice .solver-blocked-close{margin-top:10px;padding-top:8px;border-top:1px solid rgba(255,255,255,.12);font:600 11px system-ui,sans-serif;color:rgba(255,232,232,.58);text-align:center;}' +
       '@keyframes solverToastIn{from{opacity:0;transform:translate(-50%,10px) scale(.96);}to{opacity:1;transform:translate(-50%,0) scale(1);}}';
     document.head.appendChild(style);
 
@@ -1049,7 +1124,7 @@
       '<div class="solver-head" id="solver-head">' +
         '<div class="solver-logo">' + ICON.spark + '</div>' +
         '<div><div class="solver-brand">Solver</div><div class="solver-sub" id="solver-panel-title">Налаштування</div></div>' +
-        '<span class="solver-ver">v0.5.0</span>' +
+        '<span class="solver-ver">v' + SCRIPT_VERSION + '</span>' +
       '</div>' +
       '<div id="solver-main-view">' +
         '<div class="solver-sec" style="margin-top:12px">Провайдер</div>' +

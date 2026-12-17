@@ -203,12 +203,32 @@ const memoryAccess = {
   bans: new Map()
 };
 
+function normalizeBlockPlatform(p) {
+  const s = String(p || '').trim().toLowerCase();
+  return s === 'ios' ? 'ios' : (s === 'android' ? 'android' : '');
+}
+function normalizeIosVersion(raw) {
+  const s = String(raw || '').trim().replace(/[^0-9A-Za-z._-]/g, '').slice(0, 20).toLowerCase();
+  if (!s) return 'ios-script';
+  if (s === 'ios-script' || s.startsWith('ios-')) return s;
+  return 'ios-' + s;
+}
+function isIosVersionValue(v) {
+  const s = String(v || '').trim().toLowerCase();
+  return s === 'ios-script' || s.startsWith('ios-');
+}
+function iosVersionDisplay(version) {
+  const v = String(version || '').trim().replace(/^ios-/i, '');
+  return v === 'script' ? '' : v;
+}
+
 function parseBlockedVersions(raw) {
   try {
     const arr = JSON.parse(raw || '[]');
     if (!Array.isArray(arr)) return [];
     return arr.map(x => ({
       version: str(x && (x.version || x.v), 30),
+      platform: normalizeBlockPlatform(x && (x.platform || x.os)),
       reason: str(x && x.reason, 300),
       blockedAt: num(x && x.blockedAt) || 0
     })).filter(x => x.version);
@@ -1939,7 +1959,7 @@ function versionCodeOf(version) {
   return KNOWN_VERSION_CODES[String(version || '').trim()] || 0;
 }
 
-function accessDecision(access, installId, versionCode, versionName) {
+function accessDecision(access, installId, versionCode, versionName, platform) {
   const ctl = access.control || {};
   const row = (access.bans || []).find(b => b.installId === installId) || null;
   const tg = ctl.tgChannelUrl || 'https://t.me/qrewsolver';
@@ -1949,17 +1969,36 @@ function accessDecision(access, installId, versionCode, versionName) {
       message: ctl.message || 'Сервіс тимчасово зупинено власником. Спробуйте пізніше або слідкуйте за каналом.'
     };
   }
-  const vn = String(versionName || '').trim();
+  const plat = normalizeBlockPlatform(platform) || '';
+  let vn = String(versionName || '').trim();
+  if (plat === 'ios' && vn) vn = normalizeIosVersion(vn);
   let vc = parseInt(versionCode || '0', 10) || 0;
-  if (!vc && vn) vc = versionCodeOf(vn);
+  if (!vc && vn && plat !== 'ios') vc = versionCodeOf(vn);
   const blockedList = Array.isArray(ctl.blockedVersions) ? ctl.blockedVersions : [];
   const hit = blockedList.find(b => {
-    if (vn && String(b.version || '').toLowerCase() === vn.toLowerCase()) return true;
-    const bc = versionCodeOf(b.version);
+    const bv = String(b.version || '').trim();
+    const bp = normalizeBlockPlatform(b.platform);
+    if (plat === 'ios') {
+      if (bp === 'android') return false;
+      return !!vn && normalizeIosVersion(bv) === normalizeIosVersion(vn);
+    }
+    if (bp === 'ios' || isIosVersionValue(bv)) return false;
+    if (vn && bv.toLowerCase() === vn.toLowerCase()) return true;
+    const bc = versionCodeOf(bv);
     return vc > 0 && bc > 0 && bc === vc;
   });
   if (hit) {
     const reason = String(hit.reason || '').trim();
+    const iosBlock = plat === 'ios' || normalizeBlockPlatform(hit.platform) === 'ios' || isIosVersionValue(hit.version);
+    if (iosBlock) {
+      const ver = iosVersionDisplay(hit.version);
+      return {
+        blocked: true, code: 'version_blocked', version: hit.version, reason, tgChannelUrl: tg,
+        message: ver
+          ? 'Скрипт Solver ' + ver + ' заблоковано. Перевстановіть актуальну версію скрипта в Userscripts.'
+          : 'Стара версія скрипта Solver заблокована. Перевстановіть актуальну версію скрипта в Userscripts.'
+      };
+    }
     return {
       blocked: true, code: 'version_blocked', version: hit.version, reason, tgChannelUrl: tg,
       // Reason is sent separately in `reason`; the Android dialog adds one
@@ -1988,8 +2027,8 @@ function accessDecision(access, installId, versionCode, versionName) {
   };
 }
 
-function serverAccessBlock(access, installId, versionCode, versionName) {
-  const d = accessDecision(access, installId, versionCode, versionName);
+function serverAccessBlock(access, installId, versionCode, versionName, platform) {
+  const d = accessDecision(access, installId, versionCode, versionName, platform);
   if (!d.blocked) return null;
   let message = d.message || 'Доступ обмежено адміністратором.';
   if (d.code === 'version_blocked' && d.reason && !message.includes(d.reason)) {
@@ -2194,9 +2233,16 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
   for (const e of filteredEvents) {
     if (!activeIds.has(e.install_id)) continue;
     const v = String(e.app_version || '').trim() || '(невідома)';
+    const evPlatform = isIosVersionValue(e.app_version) ||
+      String(e.mode || '').toUpperCase() === 'IOS' ||
+      String(e.manufacturer || '').toLowerCase() === 'apple' ? 'ios' : 'android';
     let vs = versionStats.get(v);
-    if (!vs) { vs = { version: v, installs: new Set(), answers: 0, errors: 0, launches: 0, firstTs: e.ts, lastTs: e.ts }; versionStats.set(v, vs); }
+    if (!vs) {
+      vs = { version: v, installs: new Set(), answers: 0, errors: 0, launches: 0, firstTs: e.ts, lastTs: e.ts, platforms: new Set() };
+      versionStats.set(v, vs);
+    }
     vs.installs.add(e.install_id);
+    vs.platforms.add(evPlatform);
     vs.firstTs = Math.min(vs.firstTs, e.ts);
     vs.lastTs = Math.max(vs.lastTs, e.ts);
     if (e.event === 'answer_success') vs.answers++;
@@ -2205,13 +2251,21 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
   }
   for (const b of (blockedVersions || [])) {
     const v = String(b.version || '').trim(); if (!v) continue;
-    if (!versionStats.has(v)) versionStats.set(v, { version: v, installs: new Set(), answers: 0, errors: 0, launches: 0, firstTs: 0, lastTs: 0 });
+    if (!versionStats.has(v)) {
+      const bp = normalizeBlockPlatform(b.platform) || (isIosVersionValue(v) ? 'ios' : 'android');
+      versionStats.set(v, { version: v, installs: new Set(), answers: 0, errors: 0, launches: 0, firstTs: 0, lastTs: 0, platforms: new Set([bp]) });
+    }
   }
   const blockedMap = new Map((blockedVersions || []).map(b => [String(b.version || '').toLowerCase(), b]));
   const versions = Array.from(versionStats.values()).map(v => {
     const b = blockedMap.get(v.version.toLowerCase());
+    const plats = Array.from(v.platforms || []);
+    let platform = 'android';
+    if (isIosVersionValue(v.version)) platform = 'ios';
+    else if (plats.length === 1 && plats[0] === 'ios') platform = 'ios';
+    else if (plats.includes('ios') && plats.includes('android')) platform = 'mixed';
     return {
-      version: v.version, code: versionCodeOf(v.version),
+      version: v.version, platform, code: versionCodeOf(v.version),
       installs: v.installs.size, answers: v.answers, errors: v.errors, launches: v.launches,
       firstTs: v.firstTs, lastTs: v.lastTs,
       firstSeen: v.firstTs ? fmtKyiv(v.firstTs) : '—', lastSeen: v.lastTs ? fmtKyiv(v.lastTs) : '—',
@@ -2764,6 +2818,14 @@ function renderDashboard(s, token, queryParams) {
       ? items.map(([k, v]) => `<div class="lrow"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')
       : `<div class="muted">${empty}</div>`;
 
+  const verLabel = v => {
+    const s = String(v || '').trim();
+    if (!s) return '—';
+    if (s === 'ios-script') return 'iOS-скрипт (стара версія)';
+    if (/^ios-/i.test(s)) return 'iOS-скрипт v' + s.slice(4);
+    return 'v' + s;
+  };
+
   const shortRateLabel = l => {
     const str = String(l || '');
     if (str.includes(' ')) return str.split(' ')[1].slice(0, 5);
@@ -2917,7 +2979,7 @@ function renderDashboard(s, token, queryParams) {
       ? '<button class="mini ok" onclick="quickUnban(\'' + esc(u.idFull || '') + '\')">Зняти бан</button>'
       : '<button class="mini danger" onclick="openDevice(\'' + esc(u.idShort) + '\',\'ban\')">Забанити</button>';
     return `<tr data-status="${isBanned ? 'banned' : (limit ? 'limited' : 'active')}" data-answers="${u.answers}" data-search="${esc(searchHay)}">
-      <td><b title="${esc(u.rawDevice || '')}">${esc(u.device)}</b><br><span class="muted">${esc(platform)} ${esc(u.android)} · Solver v${esc(u.appVersion)} · ${esc(u.country || '—')}</span></td>
+      <td><b title="${esc(u.rawDevice || '')}">${esc(u.device)}</b><br><span class="muted">${esc(platform)} ${esc(u.android)} · ${esc(verLabel(u.appVersion))} · ${esc(u.country || '—')}</span></td>
       <td><span class="mono" title="${esc(u.idFull || '')}">${esc(u.idShort)}</span><br><button class="mini ghost" onclick="copyId('${esc(u.idFull || '')}')">копіювати ID</button></td>
       <td>${esc(u.lastSeen)}<br><span class="muted">перший візит: ${esc(u.firstSeen)}</span></td>
       <td class="num">${u.activeDays}</td>
@@ -2939,14 +3001,23 @@ function renderDashboard(s, token, queryParams) {
   </tr>`).join('');
 
   const versions = s.versions || [];
-  const versionRows = versions.map((v, i) => `<tr>
-    <td><b>v${esc(v.version)}</b> ${v.blocked ? '<span class="badge" style="color:#FCA5A5;background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.45)">Заблоковано</span>' : '<span class="badge" style="color:#4ADE80;background:rgba(74,222,128,.12);border-color:rgba(74,222,128,.4)">Доступна</span>'}<br><span class="muted">${v.code ? 'versionCode ' + v.code : 'versionCode невідомий'}</span></td>
+  const versionRows = versions.map((v, i) => {
+    const ios = v.platform === 'ios' || v.version === 'ios-script' || /^ios-/i.test(v.version);
+    const isLegacyIos = v.version === 'ios-script';
+    const label = isLegacyIos
+      ? '<b>iOS-скрипт (старі версії)</b><br><span class="muted">без номера версії · 0.5.1 і старіші</span>'
+      : ios
+        ? '<b>iOS-скрипт v' + esc(String(v.version).replace(/^ios-/i, '')) + '</b><br><span class="muted">Safari Userscripts</span>'
+        : '<b>Android v' + esc(v.version) + '</b><br><span class="muted">' + (v.code ? 'versionCode ' + v.code : 'versionCode невідомий') + '</span>';
+    return `<tr>
+    <td>${label} ${v.blocked ? '<span class="badge" style="color:#FCA5A5;background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.45)">Заблоковано</span>' : '<span class="badge" style="color:#4ADE80;background:rgba(74,222,128,.12);border-color:rgba(74,222,128,.4)">Доступна</span>'}</td>
     <td class="num">${v.installs}</td><td class="num">${v.answers}</td><td class="num">${v.errors}</td>
     <td class="muted">${esc(v.lastSeen)}</td>
     <td>${v.blocked ? esc(fmtTime(v.blockedAt)) : '—'}</td>
     <td><input id="vreason_${i}" type="text" placeholder="причина блокування" value="${esc(v.reason || '')}" style="min-width:210px"></td>
     <td class="acts"><button class="mini ${v.blocked ? 'ok' : 'danger'}" onclick="toggleVersion(${i}, ${v.blocked ? 'true' : 'false'})">${v.blocked ? 'Розблокувати' : 'Заблокувати'}</button></td>
-  </tr>`).join('');
+  </tr>`;
+  }).join('');
 
   const topUserRows = (s.topUsers || []).map(u => `<tr>
     <td><b title="${esc(u.rawDevice || '')}">${esc(u.device)}</b><br><span class="muted">${esc(u.country || '—')}</span></td>
@@ -2954,12 +3025,33 @@ function renderDashboard(s, token, queryParams) {
     <td class="num">${(u.tokens || 0).toLocaleString('uk-UA')}</td>
     <td>${esc(u.peakHourLabel || '—')}<br><span class="muted">${u.peakHourCount || 0} запитів</span></td>
     <td>${esc(u.lastSeen)}</td>
-    <td class="muted">${esc(u.appVersion || '—')}</td>
+    <td class="muted">${esc(verLabel(u.appVersion))}</td>
     <td><button class="mini ghost" onclick="openDevice('${esc(u.idShort)}')">Деталі</button></td>
   </tr>`).join('');
 
+  const eventLabels = {
+    answer_success: ['Успішні відповіді', 'Модель дала відповідь на питання'],
+    answer_error: ['Помилки відповідей', 'Запит не завершився відповіддю: збій, мережа або блокування'],
+    assistant_started: ['Запуск помічника', 'Користувач натиснув кнопку помічника'],
+    settings_snapshot: ['Знімок налаштувань', 'Технічний перелік усіх параметрів пристрою при старті'],
+    setting_change: ['Зміна налаштувань', 'Змінено один параметр: тема, режим, звук тощо'],
+    overlay_allowed: ['Дозвіл «Поверх вікон»', 'Дозволено показувати кнопку над іншими застосунками'],
+    app_open: ['Відкриття застосунку', 'Звичайний запуск застосунку'],
+    install: ['Встановлення', 'Перший запуск застосунку на пристрої'],
+    bubble_color_changed: ['Колір кнопки', 'Зміна кольору плаваючої кнопки'],
+    icon_changed: ['Іконка застосунку', 'Зміна іконки на робочому столі'],
+    prep_used: ['«Перевір себе»', 'Використано вбудований режим підготовки'],
+    stealth_changed: ['Стелс-режим', 'Увімкнення або вимкнення компактної кнопки']
+  };
+  const eventCountsSorted = Object.entries(p.eventCounts || {}).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+  const eventTotal = eventCountsSorted.reduce((sum, [, n]) => sum + n, 0);
+  const eventRows = eventCountsSorted.map(([key, count]) => {
+    const meta = eventLabels[key] || [key, 'Інша подія'];
+    const share = eventTotal ? Math.round(count * 1000 / eventTotal) / 10 : 0;
+    return `<div class="evrow"><div><div class="evlabel">${esc(meta[0])} <span class="evkey">${esc(key)}</span></div><div class="evdesc">${esc(meta[1])}</div></div><div class="evnum">${count.toLocaleString('uk-UA')}</div><div class="evbar"><div class="evfill" style="width:${Math.min(100, share)}%"></div></div><div class="evpct">${share}%</div></div>`;
+  }).join('');
+
   const distributionPanels = [
-    ['Події за період', p.eventCounts || {}, 12, 'Немає подій'],
     ['Пристрої (за весь час)', s.byDevice || {}, 12, 'Немає даних'],
     ['Країни', s.byCountry || {}, 12, 'Немає даних'],
     ['Режими (за весь час)', s.byMode || {}, 8, 'Немає даних'],
@@ -3067,6 +3159,15 @@ input:focus,textarea:focus{outline:2px solid rgba(34,211,238,.5);border-color:#2
 .presets{display:flex;gap:4px;flex-wrap:wrap}
 .lrow{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid #1A2742;font-size:13px}
 .lrow b{font-family:ui-monospace,Consolas,monospace;color:#67E8F9;text-align:right}
+.evrow{display:grid;grid-template-columns:minmax(0,1fr) auto 130px 58px;gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid #1A2742}
+.evrow:last-child{border-bottom:none}
+.evlabel{font-size:13.5px;font-weight:700;color:#E7ECF5}
+.evkey{font-family:ui-monospace,Consolas,monospace;font-size:10.5px;font-weight:500;color:#5F7396;margin-left:6px}
+.evdesc{font-size:11.5px;color:#7C8DB0;margin-top:2px;line-height:1.35}
+.evnum{font-family:ui-monospace,Consolas,monospace;font-size:14px;font-weight:800;color:#67E8F9;text-align:right;white-space:nowrap}
+.evbar{height:8px;background:#0D1526;border:1px solid #1C2A47;border-radius:999px;overflow:hidden}
+.evfill{height:100%;background:linear-gradient(90deg,#22D3EE,#A3E635);border-radius:999px;min-width:2px}
+.evpct{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#8FA3C4;text-align:right}
 .modalback{position:fixed;inset:0;background:rgba(3,5,9,.68);z-index:50;display:flex;align-items:flex-start;justify-content:center;overflow-y:auto;padding:26px 14px}
 .modal{background:#121826;border:1px solid #2A3B5F;border-radius:20px;width:min(760px,100%);padding:20px;box-shadow:0 26px 70px rgba(0,0,0,.6)}
 .modal-head{display:flex;align-items:flex-start;gap:12px;margin-bottom:6px}
@@ -3090,7 +3191,7 @@ input:focus,textarea:focus{outline:2px solid rgba(34,211,238,.5);border-color:#2
 .setchip b{color:#fff}
 #toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:rgba(13,21,38,.96);border:1px solid #2A3B5F;color:#E7ECF5;border-radius:999px;padding:11px 20px;font-size:13.5px;font-weight:700;z-index:80;display:none;box-shadow:0 14px 36px rgba(0,0,0,.5)}
 details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;letter-spacing:.05em}
-@media(max-width:760px){.shell,.topin{padding-left:14px;padding-right:14px}.flabel{width:120px}}
+@media(max-width:760px){.shell,.topin{padding-left:14px;padding-right:14px}.flabel{width:120px}.evrow{grid-template-columns:minmax(0,1fr) auto 50px}.evbar{display:none}}
 </style></head><body>
 <header class="topbar"><div class="topin">
   <div class="mark">★</div>
@@ -3136,6 +3237,7 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
 
   <nav class="nav">
     <a href="#overview">Огляд</a>
+    <a href="#events">Події</a>
     <a href="#speed">Швидкість</a>
     <a href="#activity">Активність</a>
     <a href="#devices">Пристрої</a>
@@ -3200,13 +3302,19 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
     </div>
   </div>
 
+  <h2 id="events">Події за період</h2>
+  <div class="panel">
+    <div class="muted" style="line-height:1.55;margin-bottom:8px">Що робили користувачі за вибраний період (${esc(range.label)}). Показано людські назви подій, кількість і частку від усіх ${eventTotal.toLocaleString('uk-UA')} подій періоду.</div>
+    ${eventRows || '<div class="muted">За вибраний період подій немає</div>'}
+  </div>
+
   <h2>Найактивніші користувачі за період</h2>
   <div class="tblwrap" style="max-height:42vh"><table>
     <thead><tr><th>Пристрій</th><th>Запити</th><th>Відповіді</th><th>Помилки</th><th>Токени</th><th>Піковий час</th><th>Остання активність</th><th>Версія</th><th></th></tr></thead>
     <tbody>${topUserRows || '<tr><td colspan="9" class="muted">За вибраний період запитів немає</td></tr>'}</tbody>
   </table></div>
 
-  <h2>Розподіли</h2>
+  <h2>Інші розподіли</h2>
   <div class="grid2">${distributionPanels}</div>
 
   <h2>Загальна динаміка за 14 днів</h2>
@@ -3266,7 +3374,7 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
 
   <h2 id="versions">Версії застосунку</h2>
   <div class="panel">
-    <div class="muted" style="line-height:1.55;margin-bottom:8px">Виберіть із наявних версій, яку саме заблокувати (не вводячи назву вручну). Заблокована версія отримує повідомлення з причиною; інші версії працюють далі. Для версій 1.2.2+ блокування діє через <span class="mono">/api/config</span> і сервер; для дуже старих (1.2.1 і нижче), які взагалі не звертаються до нашого API, сервер може лише прибрати їхні події зі статистики — щоб зупинити їх повністю, треба відкликати старі вбудовані ключі провайдерів або оновити користувачів.</div>
+    <div class="muted" style="line-height:1.55;margin-bottom:8px">Виберіть із наявних версій, яку саме заблокувати (не вводячи назву вручну). Заблокована версія отримує повідомлення з причиною; інші версії працюють далі. <b>Android:</b> версії 1.2.2+ блокуються через <span class="mono">/api/config</span> і сервер; дуже старі (1.2.1 і нижче) не звертаються до нашого API — сервер лише прибирає їхні події зі статистики, тож їх треба оновлювати або відкликати старі ключі. <b>iOS Safari:</b> рядок «iOS-скрипт (старі версії)» — це всі старі скрипти (0.5.1 і раніше), які не передають свою версію; заблокуйте його, щоб змусити користувачів перевстановити актуальний скрипт. Нові скрипти 0.5.2+ передають версію й з'являються окремим рядком — його можна заблокувати так само. Заблокований скрипт показує повідомлення: «Перевстановіть актуальну версію скрипта в Userscripts».</div>
     <div style="overflow-x:auto"><table>
     <thead><tr><th>Версія</th><th>Пристроїв</th><th>Відповідей</th><th>Помилок</th><th>Остання активність</th><th>Заблоковано</th><th>Причина</th><th></th></tr></thead>
     <tbody>${versionRows || '<tr><td colspan="8" class="muted">Версій поки немає</td></tr>'}</tbody>
@@ -3386,6 +3494,13 @@ function esc(s) {
   });
 }
 function norm(s) { return String(s || '').trim().toLowerCase(); }
+function verLabel(v) {
+  var s = String(v || '').trim();
+  if (!s) return '—';
+  if (s === 'ios-script') return 'iOS-скрипт (стара версія)';
+  if (/^ios-/i.test(s)) return 'iOS-скрипт v' + s.slice(4);
+  return 'v' + s;
+}
 function pad2(n) { return (n < 10 ? '0' : '') + n; }
 function fmtTs(ts) {
   if (!ts) return '—';
@@ -3518,7 +3633,7 @@ async function toggleVersion(idx, isBlocked) {
   var reason = reasonInput ? reasonInput.value.trim() : '';
   if (!isBlocked && !reason) { toast('Напишіть причину блокування'); if (reasonInput) reasonInput.focus(); return; }
   if (!isBlocked && !confirm('Заблокувати версію ' + v.version + '?')) return;
-  const res = await adminPost({ action: isBlocked ? 'unblock_version' : 'block_version', version: v.version, reason: reason });
+  const res = await adminPost({ action: isBlocked ? 'unblock_version' : 'block_version', version: v.version, platform: v.platform || '', reason: reason });
   if (!res.ok) { toast('Помилка: ' + (res.data.error || 'невідомо')); return; }
   toast('Збережено');
   setTimeout(function () { location.reload(); }, 500);
@@ -3600,7 +3715,7 @@ function openDevice(short, mode) {
   var ver = d ? d.appVersion : u.appVersion;
   var platform = (d ? d.manufacturer : u.manufacturer) === 'Apple' ? 'iOS' : 'Android';
   document.getElementById('mTitle').textContent = deviceName || 'Пристрій';
-  document.getElementById('mSub').textContent = short + ' · ' + (country || '—') + ' · ' + platform + ' ' + (android || '—') + ' · Solver v' + (ver || '—');
+  document.getElementById('mSub').textContent = short + ' · ' + (country || '—') + ' · ' + platform + ' ' + (android || '—') + ' · ' + verLabel(ver);
   var acc = ACCESS_MAP[fullId] || null;
   var statusHtml = '';
   var actions = '';
@@ -3788,7 +3903,8 @@ export default {
         access,
         str(request.headers.get('X-Solver-Install-Id'), 80),
         request.headers.get('X-Solver-Version-Code') || '',
-        request.headers.get('X-Solver-App-Version') || ''
+        request.headers.get('X-Solver-App-Version') || '',
+        'android'
       );
       if (gateBlock) return json({ error: { message: gateBlock.message, code: gateBlock.code } }, 403, { 'X-Solver-Blocked': gateBlock.code });
       let body;
@@ -3831,7 +3947,8 @@ export default {
         access,
         str(request.headers.get('X-Solver-Install-Id'), 80),
         request.headers.get('X-Solver-Version-Code') || '',
-        request.headers.get('X-Solver-App-Version') || ''
+        request.headers.get('X-Solver-App-Version') || '',
+        'android'
       );
       if (gateBlock) return json({ error: gateBlock.message, code: gateBlock.code }, 403, { 'X-Solver-Blocked': gateBlock.code });
       let body;
@@ -3851,11 +3968,13 @@ export default {
       try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
       {
         const access = await loadAccessControl(env);
+        const rawVersion = str(body && (body.version || body.appVersion), 30);
         const gateBlock = serverAccessBlock(
           access,
           str(body && (body.installId || body.install_id), 80),
           0,
-          str(body && (body.version || body.appVersion), 30) || 'ios-script'
+          normalizeIosVersion(rawVersion),
+          'ios'
         );
         if (gateBlock) return json({ error: gateBlock.message, code: gateBlock.code }, 403, { 'X-Solver-Blocked': gateBlock.code });
       }
@@ -3989,8 +4108,16 @@ export default {
       }
       {
         const access = await loadAccessControl(env);
-        const blockedV = (access.control.blockedVersions || []).find(b =>
-          String(b.version || '').toLowerCase() === String(entry.app_version || '').toLowerCase());
+        const evVer = String(entry.app_version || '').trim().toLowerCase();
+        const blockedV = (access.control.blockedVersions || []).find(b => {
+          const bv = String(b.version || '').trim();
+          const bp = normalizeBlockPlatform(b.platform);
+          if (isIosVersionValue(evVer)) {
+            return bp !== 'android' && normalizeIosVersion(bv) === normalizeIosVersion(evVer);
+          }
+          if (bp === 'ios' || isIosVersionValue(bv)) return false;
+          return bv.toLowerCase() === evVer;
+        });
         if (blockedV) return json({ ok: true, ignored: 'version_blocked' });
       }
       const migrateFrom = str(body.migrateFrom || body.migrate_from, 80);
@@ -4012,7 +4139,7 @@ export default {
       const vc = url.searchParams.get('vc') || url.searchParams.get('versionCode') || '';
       const vn = url.searchParams.get('vn') || url.searchParams.get('versionName') || url.searchParams.get('appVersion') || '';
       const access = await loadAccessControl(env);
-      const decision = accessDecision(access, installId, vc, vn);
+      const decision = accessDecision(access, installId, vc, vn, 'android');
       const keys = await loadAllKeys(env);
       decision.llmGateway = keys.some(k => k.enabled && k.provider !== 'exa');
       decision.searchGateway = keys.some(k => k.enabled && k.provider === 'exa');
@@ -4048,8 +4175,10 @@ export default {
           let list = (accessNow.control.blockedVersions || []).slice();
           if (action === 'block_version') {
             const reason = str(body.reason, 300).trim();
+            let platform = normalizeBlockPlatform(body.platform);
+            if (!platform) platform = isIosVersionValue(version) ? 'ios' : 'android';
             list = list.filter(x => String(x.version || '').toLowerCase() !== version.toLowerCase());
-            list.push({ version, reason, blockedAt: Date.now() });
+            list.push({ version, platform, reason, blockedAt: Date.now() });
           } else {
             list = list.filter(x => String(x.version || '').toLowerCase() !== version.toLowerCase());
           }

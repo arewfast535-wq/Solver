@@ -99,7 +99,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
@@ -760,9 +759,6 @@ private fun HelperScreen() {
 
     AnimatedContent(
         targetState = dark,
-        modifier = Modifier
-            .fillMaxSize()
-            .then(if (gateDecision?.blocked == true) Modifier.blur(22.dp) else Modifier),
         transitionSpec = {
             (fadeIn(tween(320)) + scaleIn(tween(320), initialScale = 0.985f)) togetherWith
                 fadeOut(tween(220)) using SizeTransform(clip = false)

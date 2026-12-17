@@ -304,19 +304,25 @@ async function callPoolGateway(env, payload, searchText, maxTokens) {
     thinking: payload.thinking || 'standard',
     searchText: searchText || '',
     maxTokens: maxTokens || 500,
-    installId: payload.installId || 'ios-unknown'
+    installId: payload.installId || 'ios-unknown',
+    version: payload.version || 'ios-script'
   };
   const resp = await gatewayRequest(env, '/api/gateway/solve', body);
   const txt = await resp.text();
   if (!resp.ok) {
     let message = 'Gateway error ' + resp.status;
+    let code = '';
     try {
       const j = JSON.parse(txt);
+      if (j && typeof j.code === 'string') code = j.code;
       const e = j && (j.error || j.message);
       if (typeof e === 'string' && e) message = e;
       else if (e && typeof e.message === 'string' && e.message) message = e.message;
     } catch (_) { /* use generic status */ }
-    throw new Error(message);
+    const err = new Error(message);
+    err.status = resp.status;
+    err.code = code;
+    throw err;
   }
   const data = JSON.parse(txt);
   if (data && data.error) throw new Error(data.error);
@@ -410,6 +416,16 @@ function buildPrompt(payload, searchText) {
 
 function validInstallId(id) {
   return typeof id === 'string' && /^[A-Za-z0-9-]{8,80}$/.test(id);
+}
+
+// Canonical telemetry/access version for the iOS userscript. New scripts send
+// `version: "0.5.2"`; old scripts didn't send a version at all and are grouped
+// as `ios-script` (this is the row the owner can block to force an update).
+function scriptVersionTag(raw) {
+  const s = String(raw || '').trim().toLowerCase().replace(/[^0-9a-z._-]/g, '').slice(0, 20);
+  if (!s) return 'ios-script';
+  if (s === 'ios-script' || s.startsWith('ios-')) return s;
+  return 'ios-' + s;
 }
 
 const INTERNAL_DEVICE_RE = /24116RACCG|sdk_gphone|emulator|Android SDK built for|Android-x86_64|generic_x86|vbox86|goldfish|ranchu|AOSP on IA|Web \(Safari\)|Android \(browser\)/i;
@@ -548,6 +564,7 @@ export default {
     }
 
     const installId = validInstallId(payload.installId) ? payload.installId : 'ios-unknown';
+    const scriptVersion = scriptVersionTag(payload.version || payload.appVersion);
     const dev = deviceFromUA(request.headers.get('User-Agent'));
     const country = request.headers.get('CF-IPCountry') || (request.cf && request.cf.country) || '';
 
@@ -562,7 +579,7 @@ export default {
         queueStatsEvent(env, {
           install_id: installId, event: payload.event, ts: Date.now(), country,
           manufacturer: dev.manufacturer, model: dev.model, android: dev.android,
-          app_version: 'ios-script'
+          app_version: scriptVersion
         }, ctx);
       }
       return json({ ok: true });
@@ -574,7 +591,7 @@ export default {
     const startedMs = Date.now();
     let searchUsed = false;
     let answerMeta = { code: -1, usage: { prompt: 0, completion: 0, total: 0 } };
-    const solvePayload = { question: payload.question || '', options: Array.isArray(payload.options) ? payload.options : [], text: payload.text || '', thinking: payload.thinking || 'standard', installId };
+    const solvePayload = { question: payload.question || '', options: Array.isArray(payload.options) ? payload.options : [], text: payload.text || '', thinking: payload.thinking || 'standard', installId, version: scriptVersion };
 
     try {
       const thinkBudgets = { fast: [700, 900], standard: [900, 1300], deep: [1800, 2400] };
@@ -589,7 +606,8 @@ export default {
           // Search goes through the stats gateway pool (no EXA_API_KEY here).
           try {
             const sresp = await gatewayRequest(env, '/api/gateway/search', {
-              query: answer.search_query || payload.question || '', numResults: 2
+              query: answer.search_query || payload.question || '', numResults: 2,
+              installId, version: scriptVersion
             });
             if (sresp.ok) {
               const sj = await sresp.json();
@@ -647,7 +665,7 @@ export default {
       if (!devInternal) queueStatsEvent(env, {
         install_id: installId, event: 'answer_success', ts: Date.now(), country,
         manufacturer: dev.manufacturer, model: dev.model, android: dev.android,
-        app_version: 'ios-script', mode: 'IOS',
+        app_version: scriptVersion, mode: 'IOS',
         duration_ms: Date.now() - startedMs, confidence: result.confidence,
         search_used: searchUsed, key_index: answerMeta.code,
         question: String(payload.question || '').slice(0, 400),
@@ -660,11 +678,15 @@ export default {
       }, ctx);
       return json(result);
     } catch (e) {
+      const blockCodes = ['kill_switch', 'version_blocked', 'banned', 'outdated'];
+      if (e && blockCodes.includes(e.code)) {
+        return json({ error: e.message || 'Доступ обмежено', code: e.code }, 403, { 'X-Solver-Blocked': e.code });
+      }
       console.error('solve failed:', e && e.message);
       if (!devInternal) queueStatsEvent(env, {
         install_id: installId, event: 'answer_error', ts: Date.now(), country,
         manufacturer: dev.manufacturer, model: dev.model, android: dev.android,
-        app_version: 'ios-script', mode: 'IOS',
+        app_version: scriptVersion, mode: 'IOS',
         error: String((e && e.message) || 'error').slice(0, 100),
         question: String(payload.question || '').slice(0, 180),
         key_index: answerMeta.code
