@@ -217,9 +217,9 @@ export default {
     // user's own key. Old installed scripts get a clear update message.
     if (path.endsWith('/solve')) {
       return json({
-        error: 'Solver тепер працює на вашому власному API-ключі. Оновіть скрипт Solver до версії 0.8.0 у Userscripts.',
+        error: 'Solver тепер працює на вашому власному API-ключі. Оновіть скрипт Solver до версії 0.9.0 у Userscripts.',
         code: 'own_key_required',
-        version: '0.8.0'
+        version: '0.9.0'
       }, 410);
     }
 

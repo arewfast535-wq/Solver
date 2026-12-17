@@ -249,11 +249,64 @@ object SettingsStore {
     private fun providerPrefKey(prefix: String, provider: String): String =
         prefix + "_" + OwnProviders.byId(provider).id
 
-    fun ownKey(provider: String): String =
-        prefsCache.getString(providerPrefKey("own_key", provider), "") ?: ""
+    private fun ownKeysPrefKey(provider: String): String =
+        providerPrefKey("own_keys", provider)
+
+    /**
+     * All API keys the user added for a provider, in order. Migrates the old
+     * single-key preference (`own_key_<provider>`) on the fly.
+     */
+    fun ownKeys(provider: String): List<String> {
+        val raw = prefsCache.getString(ownKeysPrefKey(provider), null)
+        if (raw != null) {
+            return try {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val k = arr.optString(i, "").trim()
+                        if (k.isNotBlank() && !contains(k)) add(k)
+                    }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+        val legacy = prefsCache.getString(providerPrefKey("own_key", provider), "")?.trim().orEmpty()
+        return if (legacy.isNotBlank()) listOf(legacy) else emptyList()
+    }
+
+    fun setOwnKeys(provider: String, keys: List<String>) {
+        val clean = keys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val arr = JSONArray()
+        clean.forEach { arr.put(it) }
+        prefsCache.edit().putString(ownKeysPrefKey(provider), arr.toString()).apply()
+        // Keep the legacy single-key slot as the first key for older helpers.
+        if (clean.isNotEmpty()) {
+            prefsCache.edit().putString(providerPrefKey("own_key", provider), clean.first()).apply()
+        } else {
+            prefsCache.edit().remove(providerPrefKey("own_key", provider)).apply()
+        }
+        clearOwnProviderPauses(provider)
+    }
+
+    /** Adds one or several keys pasted as text (newline/comma/semicolon separated). */
+    fun addOwnKeys(provider: String, raw: String): Int {
+        val parts = raw.split('\n', ',', ';')
+            .map { it.trim() }
+            .filter { it.length >= 8 }
+        if (parts.isEmpty()) return 0
+        val current = ownKeys(provider).toMutableList()
+        var added = 0
+        parts.forEach { k -> if (!current.contains(k)) { current.add(k); added++ } }
+        if (added > 0) setOwnKeys(provider, current)
+        return added
+    }
+
+    /** Old single-key API: replaces the key list with one key. */
+    fun ownKey(provider: String): String = ownKeys(provider).firstOrNull().orEmpty()
 
     fun setOwnKey(provider: String, value: String) {
-        prefsCache.edit().putString(providerPrefKey("own_key", provider), value.trim()).apply()
+        if (value.trim().isBlank()) setOwnKeys(provider, emptyList()) else setOwnKeys(provider, listOf(value.trim()))
     }
 
     fun ownModel(provider: String): String {
@@ -284,7 +337,8 @@ object SettingsStore {
     /** Returns null when no usable own key is configured yet. */
     fun ownProviderConfig(): OwnProviderConfig? {
         val preset = OwnProviders.byId(ownProvider)
-        val key = ownKey(preset.id).trim()
+        val keys = ownKeys(preset.id).map { it.trim() }.filter { it.isNotBlank() }
+        val key = keys.firstOrNull().orEmpty()
         val model = ownModel(preset.id).trim()
         val base = ownBaseUrl(preset.id).trim().trimEnd('/')
         if (key.isBlank() || model.isBlank()) return null
@@ -295,7 +349,8 @@ object SettingsStore {
             baseUrl = base,
             model = model,
             key = key,
-            providerCode = preset.providerCode
+            providerCode = preset.providerCode,
+            keys = keys
         )
     }
 
@@ -378,37 +433,53 @@ object SettingsStore {
         return raw.split('|').getOrNull(3)?.toLongOrNull() ?: 0L
     }
 
-    // --- Per-model request limit for the rate-limit pause ---
+    // --- Per-key/model request limit pause ---
 
-    /** "provider|model" → epoch ms until which this model is paused. */
-    private fun pausePrefKey(provider: String, model: String): String =
-        "model_paused_" + OwnProviders.byId(provider).id + "_" + model.hashCode()
+    /** provider | key hash | model hash → epoch ms until which this pair is paused. */
+    private fun pausePrefKey(provider: String, key: String, model: String): String =
+        "model_paused_" + OwnProviders.byId(provider).id + "_" + key.hashCode() + "_" + model.hashCode()
 
-    fun ownModelPausedUntil(provider: String, model: String): Long =
-        prefsCache.getLong(pausePrefKey(provider, model), 0L)
+    fun ownModelPausedUntil(provider: String, key: String, model: String): Long =
+        prefsCache.getLong(pausePrefKey(provider, key, model), 0L)
 
-    fun setOwnModelPausedUntil(provider: String, model: String, untilMs: Long) {
-        prefsCache.edit().putLong(pausePrefKey(provider, model), untilMs).apply()
+    fun setOwnModelPausedUntil(provider: String, key: String, model: String, untilMs: Long) {
+        prefsCache.edit().putLong(pausePrefKey(provider, key, model), untilMs).apply()
     }
 
-    fun clearOwnModelPause(provider: String, model: String) {
-        prefsCache.edit().remove(pausePrefKey(provider, model)).apply()
+    fun clearOwnModelPause(provider: String, key: String, model: String) {
+        prefsCache.edit().remove(pausePrefKey(provider, key, model)).apply()
     }
 
-    // --- Per-key long pause (e.g. OpenRouter free daily limit hit) ---
+    /** Per-key pause (e.g. 401 invalid key or OpenRouter free daily limit hit). */
+    private fun keyPausePrefKey(provider: String, key: String): String =
+        "key_paused_" + OwnProviders.byId(provider).id + "_" + key.hashCode()
 
-    private fun keyPausePrefKey(provider: String): String =
-        "key_paused_" + OwnProviders.byId(provider).id
+    fun ownKeyPausedUntil(provider: String, key: String): Long =
+        prefsCache.getLong(keyPausePrefKey(provider, key), 0L)
 
-    fun ownKeyPausedUntil(provider: String): Long =
-        prefsCache.getLong(keyPausePrefKey(provider), 0L)
-
-    fun setOwnKeyPausedUntil(provider: String, untilMs: Long) {
-        prefsCache.edit().putLong(keyPausePrefKey(provider), untilMs).apply()
+    fun setOwnKeyPausedUntil(provider: String, key: String, untilMs: Long) {
+        prefsCache.edit().putLong(keyPausePrefKey(provider, key), untilMs).apply()
     }
 
-    fun clearOwnKeyPause(provider: String) {
-        prefsCache.edit().remove(keyPausePrefKey(provider)).apply()
+    fun clearOwnKeyPause(provider: String, key: String) {
+        prefsCache.edit().remove(keyPausePrefKey(provider, key)).apply()
+    }
+
+    /** Clears all pause timestamps for a provider (used after editing its keys). */
+    fun clearOwnProviderPauses(provider: String) {
+        try {
+            val id = OwnProviders.byId(provider).id
+            val prefs = prefsCache
+            val toRemove = prefs.all.keys.filter {
+                it.startsWith("model_paused_${id}_") || it.startsWith("key_paused_${id}_")
+            }
+            if (toRemove.isNotEmpty()) {
+                val edit = prefs.edit()
+                toRemove.forEach { edit.remove(it) }
+                edit.apply()
+            }
+        } catch (_: Exception) {
+        }
     }
 
     var themeDark: Boolean

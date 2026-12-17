@@ -2147,8 +2147,9 @@ private fun SettingsScreen(
     val p = LocalPalette.current
     val ownPreset = OwnProviders.byId(SettingsStore.ownProvider)
     val ownCfg = SettingsStore.ownProviderConfig()
+    val ownKeyCount = SettingsStore.ownKeys(ownPreset.id).size
     val ownSummary = if (ownCfg != null) {
-        ownPreset.label + " · " + ownCfg.model
+        ownPreset.label + " · " + ownCfg.model + (if (ownKeyCount > 1) " · ключів: $ownKeyCount" else "")
     } else {
         ownPreset.label + " · ключ не додано"
     }
@@ -2376,10 +2377,11 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var provider by remember { mutableStateOf(SettingsStore.ownProvider) }
-    var key by remember(provider) { mutableStateOf(SettingsStore.ownKey(provider)) }
+    var keys by remember(provider) { mutableStateOf(SettingsStore.ownKeys(provider)) }
+    var newKey by remember(provider) { mutableStateOf("") }
     var model by remember(provider) { mutableStateOf(SettingsStore.ownModel(provider)) }
     var base by remember(provider) { mutableStateOf(SettingsStore.ownBaseUrl(provider)) }
-    var showKey by remember { mutableStateOf(false) }
+    var showNewKey by remember { mutableStateOf(false) }
     var checkMessage by remember { mutableStateOf("") }
     var checking by remember { mutableStateOf(false) }
     var expandedModel by remember(provider) { mutableStateOf<String?>(null) }
@@ -2395,6 +2397,18 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
     val preset = OwnProviders.byId(provider)
     val cfgNow = SettingsStore.ownProviderConfig()
     val selectedModel = OwnProviders.findModel(provider, model)
+    val keyToken = keys.joinToString("|")
+    var liveQuota by remember(provider) {
+        mutableStateOf(SettingsStore.ownLiveQuota(provider, SettingsStore.ownKeys(provider).joinToString("|")))
+    }
+    LaunchedEffect(provider, keys.size, cfgNow?.model) {
+        if (provider == "openrouter" && cfgNow != null) {
+            withContext(Dispatchers.IO) { AiClient.refreshQuota(cfgNow) }
+            liveQuota = SettingsStore.ownLiveQuota(provider, keys.joinToString("|"))
+        } else {
+            liveQuota = null
+        }
+    }
 
     fun edited() {
         checkMessage = ""
@@ -2440,13 +2454,17 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                 Spacer(Modifier.width(10.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        if (cfgNow != null) "Ключ додано · можна користуватися" else "Ключ ще не додано",
+                        when {
+                            cfgNow != null && keys.size > 1 -> "Ключі додані (${keys.size}) · можна користуватися"
+                            cfgNow != null -> "Ключ додано · можна користуватися"
+                            else -> "Ключ ще не додано"
+                        },
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = p.ink
                     )
                     Text(
-                        if (cfgNow != null) preset.label + " · " + cfgNow.model else "Виберіть провайдера й вставте ключ нижче",
+                        if (cfgNow != null) preset.label + " · " + cfgNow.model + " · ключів: ${keys.size}" else "Виберіть провайдера й вставте ключ нижче",
                         fontSize = 11.5.sp,
                         color = p.muted
                     )
@@ -2462,10 +2480,13 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                         PositionChip(item.label, provider == item.id) {
                             provider = item.id
                             SettingsStore.ownProvider = item.id
-                            showKey = false
+                            keys = SettingsStore.ownKeys(item.id)
+                            newKey = ""
+                            showNewKey = false
                             checkMessage = ""
                             expandedModel = null
                             quotaMessage = ""
+                            liveQuota = SettingsStore.ownLiveQuota(item.id, keys.joinToString("|"))
                         }
                     }
                 }
@@ -2668,38 +2689,54 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                 fontSize = 12.sp,
                 color = p.body
             )
-            val liveQuota = if (provider == "openrouter" && key.isNotBlank()) {
-                SettingsStore.ownLiveQuota(provider, key)
-            } else null
-            if (liveQuota != null) {
-                val atMs = SettingsStore.ownLiveQuotaAtMs(provider, key)
-                val atText = if (atMs > 0) SimpleDateFormat("HH:mm", Locale("uk")).format(Date(atMs)) else ""
+            val quotaNow = liveQuota
+            if (quotaNow != null) {
+                val atMs = SettingsStore.ownLiveQuotaAtMs(provider, keyToken)
+                val atText = if (atMs > 0) OwnProviders.clockText(atMs) else ""
                 Text(
-                    "OpenRouter зараз: залишилось ${liveQuota.remaining} із ${liveQuota.limit} безкоштовних запитів" +
-                        (if (atText.isNotBlank()) " (оновлено о $atText)" else ""),
+                    "OpenRouter зараз: залишилось ${quotaNow.remaining} із ${quotaNow.limit} безкоштовних запитів" +
+                        (if (keys.size > 1) " (на ${keys.size} ключі)" else "") +
+                        (if (atText.isNotBlank()) " · оновлено о $atText за київським часом" else ""),
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (liveQuota.remaining > 0) ReadyGreen else PauseAmber
+                    color = if (quotaNow.remaining > 0) ReadyGreen else PauseAmber
                 )
             }
-            if (selectedModel != null && selectedModel.dailyLimit > 0) {
-                val approxLeft = (selectedModel.dailyLimit - usedToday).coerceAtLeast(0)
+            if (selectedModel != null && selectedModel.dailyLimit > 0 && keys.isNotEmpty()) {
+                val totalLimit = selectedModel.dailyLimit * keys.size
+                val approxLeft = (totalLimit - usedToday).coerceAtLeast(0)
                 Text(
-                    "Орієнтовно залишилось ~$approxLeft питань на сьогодні (ліміт ~${selectedModel.dailyLimit}/день; рахуються лише запити з цього телефону).",
+                    "Орієнтовно залишилось ~$approxLeft питань на сьогодні " +
+                        "(ліміт ~${selectedModel.dailyLimit}/день × ${keys.size} ключ. = ~$totalLimit; рахуються лише запити з цього телефону).",
                     fontSize = 11.5.sp,
                     lineHeight = 15.sp,
                     color = p.muted
                 )
             }
-            val pausedUntil = if (model.isNotBlank()) SettingsStore.ownModelPausedUntil(provider, model) else 0L
-            if (pausedUntil > clockTick) {
-                val untilText = SimpleDateFormat("HH:mm", Locale("uk")).format(Date(pausedUntil))
-                Text(
-                    "Ліміт вичерпано. Наступна спроба — після $untilText (через ${OwnProviders.formatDuration(pausedUntil - clockTick)}). Можна вибрати іншу модель.",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = p.coralDeep
-                )
+            if (keys.isNotEmpty() && model.isNotBlank()) {
+                val pauseStates = keys.map { k ->
+                    maxOf(
+                        SettingsStore.ownModelPausedUntil(provider, k, model),
+                        SettingsStore.ownKeyPausedUntil(provider, k)
+                    )
+                }
+                val activePauses = pauseStates.filter { it > clockTick }
+                if (activePauses.isNotEmpty()) {
+                    val until = activePauses.maxOrNull() ?: 0L
+                    val untilText = OwnProviders.clockText(until)
+                    val allPaused = activePauses.size == keys.size
+                    Text(
+                        if (allPaused) {
+                            "Ліміт вичерпано на всіх ключах. Наступна спроба — після $untilText за київським часом " +
+                                "(через ${OwnProviders.formatDuration(until - clockTick)}). Можна вибрати іншу модель."
+                        } else {
+                            "Частина ключів на паузі до $untilText за київським часом (${keys.size - activePauses.size} ще працюють)."
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (allPaused) p.coralDeep else PauseAmber
+                    )
+                }
             }
             val resetLine = OwnProviders.resetText(provider, clockTick)
             if (resetLine.isNotBlank()) {
@@ -2718,8 +2755,10 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                         }
                         quotaBusy = true
                         quotaMessage = ""
+                        val token = keys.joinToString("|")
                         scope.launch {
                             val res = withContext(Dispatchers.IO) { AiClient.refreshQuota(cfg) }
+                            liveQuota = SettingsStore.ownLiveQuota(provider, token)
                             quotaMessage = res
                             quotaBusy = false
                         }
@@ -2747,19 +2786,47 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
         }
 
         InfoCard {
-            Text("Підключення", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
+            Text("Ключі", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
+            Text(
+                "Можна додати кілька ключів одного провайдера (наприклад, з двох акаунтів). Solver пробуватиме їх по черзі, а якщо один вичерпав ліміт — перейде до наступного ключа чи моделі.",
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                color = p.muted
+            )
+            if (keys.isEmpty()) {
+                Text("Ключ ще не додано", fontSize = 12.5.sp, color = p.muted)
+            } else {
+                keys.forEachIndexed { idx, storedKey ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text("Ключ ${idx + 1}", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
+                            Text(OwnProviders.maskKey(storedKey), fontSize = 11.5.sp, color = p.muted)
+                        }
+                        TextButton(onClick = {
+                            val updated = keys.toMutableList().also { it.removeAt(idx) }
+                            SettingsStore.setOwnKeys(provider, updated)
+                            keys = updated
+                            liveQuota = null
+                            checkMessage = ""
+                            quotaMessage = ""
+                        }) {
+                            Text("Видалити", fontSize = 12.sp, color = Coral)
+                        }
+                    }
+                }
+            }
             OutlinedTextField(
-                value = key,
-                onValueChange = {
-                    key = it
-                    SettingsStore.setOwnKey(provider, it)
-                    edited()
-                },
+                value = newKey,
+                onValueChange = { newKey = it },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("API-ключ", fontSize = 13.sp) },
-                placeholder = { Text("Вставте ключ провайдера", fontSize = 13.sp) },
-                singleLine = true,
-                visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+                label = { Text("Додати ключ", fontSize = 13.sp) },
+                placeholder = { Text("Вставте ключ; можна кілька через новий рядок або кому", fontSize = 12.5.sp) },
+                singleLine = false,
+                maxLines = 4,
+                visualTransformation = if (showNewKey) VisualTransformation.None else PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = Coral.copy(alpha = 0.65f),
@@ -2775,11 +2842,27 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                 shape = RoundedCornerShape(16.dp)
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { showKey = !showKey }) {
-                    Text(if (showKey) "Сховати" else "Показати", fontSize = 13.sp, color = Coral)
+                TextButton(onClick = { showNewKey = !showNewKey }) {
+                    Text(if (showNewKey) "Сховати" else "Показати", fontSize = 13.sp, color = Coral)
                 }
                 Spacer(Modifier.weight(1f))
                 Text("Зберігається автоматично", fontSize = 10.5.sp, color = p.faint)
+            }
+            Button(
+                onClick = {
+                    val added = SettingsStore.addOwnKeys(provider, newKey)
+                    keys = SettingsStore.ownKeys(provider)
+                    newKey = ""
+                    checkMessage = if (added > 0) "Додано ключів: $added" else "Не додано: ключ уже є або закороткий (мінімум 8 символів)"
+                    quotaMessage = ""
+                    liveQuota = null
+                },
+                enabled = newKey.isNotBlank(),
+                modifier = Modifier.fillMaxWidth().height(46.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
+            ) {
+                Text("Додати ключ", fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
             }
             if (OwnProviders.isCustom(provider)) {
                 OutlinedTextField(
@@ -2809,9 +2892,14 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
             }
             Button(
                 onClick = {
+                    if (newKey.isNotBlank()) {
+                        SettingsStore.addOwnKeys(provider, newKey)
+                        keys = SettingsStore.ownKeys(provider)
+                        newKey = ""
+                    }
                     val cfg = SettingsStore.ownProviderConfig()
                     if (cfg == null) {
-                        checkMessage = if (key.isBlank()) {
+                        checkMessage = if (keys.isEmpty()) {
                             "Спочатку вставте API-ключ"
                         } else if (model.isBlank()) {
                             "Вкажіть ID моделі"
@@ -2836,17 +2924,22 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                 colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
             ) {
                 Text(
-                    if (checking) "Перевіряю…" else "Перевірити ключ",
+                    if (checking) "Перевіряю…" else if (keys.size > 1) "Перевірити ключі (${keys.size})" else "Перевірити ключ",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
             if (checkMessage.isNotBlank()) {
+                val checkOk = checkMessage.contains("Ключ працює") &&
+                    !checkMessage.contains("не підходить") &&
+                    !checkMessage.contains("Немає") &&
+                    !checkMessage.contains("кодом") &&
+                    !checkMessage.contains("Не вдалося")
                 Text(
                     checkMessage,
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (checkMessage.startsWith("Ключ працює")) ReadyGreen else p.coralDeep
+                    color = if (checkOk) ReadyGreen else p.coralDeep
                 )
             }
         }
@@ -2854,9 +2947,10 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
         InfoCard {
             Text("Як це працює", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
             Text(
-                "• Ключ зберігається лише на цьому телефоні й не надсилається на сервер Solver.\n" +
+                "• Ключі зберігаються лише на цьому телефоні й не надсилаються на сервер Solver.\n" +
                     "• Запити йдуть напряму до вашого провайдера — витрати й ліміти ваші.\n" +
-                    "• Серверної підстраховки немає: якщо ключ не працює або ліміт вичерпано, виберіть іншу модель чи провайдера.\n" +
+                    "• Якщо модель або ключ не працює чи вичерпав ліміт, Solver тихо пробує наступний ключ, іншу модель або інший налаштований провайдер.\n" +
+                    "• Повідомлення про помилку з'являється лише коли всі доступні моделі перестали відповідати.\n" +
                     "• Безкоштовні ключі: Google AI Studio (Gemini), Groq Console, OpenRouter (моделі з «free»).",
                 fontSize = 12.5.sp,
                 lineHeight = 18.sp,

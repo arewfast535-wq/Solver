@@ -23,7 +23,9 @@ data class OwnProviderConfig(
     val baseUrl: String,
     val model: String,
     val key: String,
-    val providerCode: Int
+    val providerCode: Int,
+    /** All keys the user added for this provider (first = key). */
+    val keys: List<String> = listOf(key)
 )
 
 /** Live remaining-quota snapshot from a provider (OpenRouter /key). */
@@ -60,8 +62,6 @@ data class OwnProviderPreset(
     val note: String = "",
     /** IANA timezone of the daily quota reset; blank = provider unknown. */
     val resetTz: String = "",
-    /** How the reset schedule is described in the UI. */
-    val resetLabel: String = "",
     /** Caveat about limits/quota shown under the limits card. */
     val quotaNote: String = ""
 )
@@ -138,7 +138,6 @@ object OwnProviders {
             ),
             note = "Ключ безкоштовний у Google AI Studio. Gemini — найкращий вибір для скріншотів: читає формули й український текст.",
             resetTz = "America/Los_Angeles",
-            resetLabel = "00:00 за тихоокеанським часом (PT)",
             quotaNote = "Google показує точні ліміти для вашого проєкту в AI Studio — вони можуть відрізнятися від орієнтовних. Ліміт діє на проєкт, а не на окремий ключ."
         ),
         OwnProviderPreset(
@@ -182,7 +181,6 @@ object OwnProviders {
             ),
             note = "Ключ безкоштовний у Groq Console. Qwen читає скріншоти, GPT-OSS — швидкий текст. Ліміти безкоштовного плану спільні для всього акаунта Groq.",
             resetTz = "UTC",
-            resetLabel = "00:00 UTC",
             quotaNote = "Ліміт безкоштовного плану Groq спільний для всіх ключів одного акаунта: ≈10 запитів/хв, ≈100/день на модель, 8 000 токенів/хв."
         ),
         OwnProviderPreset(
@@ -236,7 +234,6 @@ object OwnProviders {
             ),
             note = "Один ключ до багатьох моделей. Безкоштовні моделі мають спільний ліміт: 20 запитів/хв і 50/день (1000/день після $10 на балансі).",
             resetTz = "UTC",
-            resetLabel = "00:00 UTC",
             quotaNote = "Усі безкоштовні моделі OpenRouter ділять один денний ліміт на акаунт. Залишок можна перевірити тут у застосунку — OpenRouter повертає його через API."
         ),
         OwnProviderPreset(
@@ -311,25 +308,35 @@ object OwnProviders {
         }
     }
 
+    private val KYIV_TZ = TimeZone.getTimeZone("Europe/Kyiv")
+
     private fun localTime(ms: Long): String {
         val fmt = SimpleDateFormat("HH:mm", Locale("uk"))
+        fmt.timeZone = KYIV_TZ
         return fmt.format(Date(ms))
     }
 
     fun clockText(ms: Long): String = localTime(ms)
 
-    /** Full reset description for the limits card; empty for custom providers. */
+    /** Full reset description in Ukrainian (Kyiv) time; empty for custom providers. */
     fun resetText(providerId: String, nowMs: Long = System.currentTimeMillis()): String {
         val preset = byId(providerId)
         if (preset.resetTz.isBlank()) return ""
         val next = nextQuotaResetMs(providerId, nowMs) ?: return ""
-        return "Ліміти оновлюються щодня о ${preset.resetLabel}. " +
-            "Наступне оновлення — о ${localTime(next)} за вашим часом (через ${formatDuration(next - nowMs)})."
+        return "Ліміти оновлюються щодня о ${localTime(next)} за київським часом " +
+            "(наступне оновлення через ${formatDuration(next - nowMs)})."
     }
 
     /** Short hint appended to a 429 error message. */
     fun resetHint(providerId: String, nowMs: Long = System.currentTimeMillis()): String {
         val next = nextQuotaResetMs(providerId, nowMs) ?: return ""
-        return "Оновиться о ${localTime(next)} (через ${formatDuration(next - nowMs)})."
+        return "Оновиться о ${localTime(next)} за київським часом (через ${formatDuration(next - nowMs)})."
+    }
+
+    /** Safe masked representation of an API key for lists (never shows the full key). */
+    fun maskKey(key: String): String {
+        val k = key.trim()
+        if (k.length <= 8) return "•".repeat(k.length.coerceAtLeast(4))
+        return k.take(4) + "…" + k.takeLast(4)
     }
 }

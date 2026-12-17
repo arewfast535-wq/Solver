@@ -22,6 +22,7 @@ object AiClient {
     // shared server pool anymore, so nothing provider-related is bundled in
     // the APK. "model" is a placeholder that postOwn replaces.
     private const val MODEL = "solver"
+    private const val MAX_FALLBACK_ATTEMPTS = 12
 
     private fun userAgent(): String = "Solver/${BuildConfig.VERSION_NAME} (Android)"
 
@@ -320,60 +321,52 @@ object AiClient {
     }
 
     /**
-     * Provider errors must stay understandable: there is no server fallback
-     * that could hide them, so the user has to know whether the key, the
-     * model or the limit is the problem. [resetHintMs] is the pause time when
-     * the provider told us how long to wait (429 with reset/retry info).
-     */
-    private fun ownErrorMessage(cfg: OwnProviderConfig, e: OwnKeyHttpException): String = when (e.code) {
-        401 -> "Ключ не підходить. Перевірте його в Налаштуваннях → «Свій API-ключ»."
-        402 -> "На ключі закінчилися кошти або ліміт. Перевірте баланс у провайдера."
-        403 -> "Провайдер відхилив запит (403). Перевірте ключ і доступ до вибраної моделі."
-        404 -> "Модель не знайдена. Перевірте ID моделі в Налаштуваннях."
-        429 -> buildString {
-            append("Ліміт провайдера вичерпано. Зачекайте або виберіть іншу модель. ")
-            val wait = e.untilMs - System.currentTimeMillis()
-            if (wait > 0) {
-                append("Наступна спроба — о ${OwnProviders.clockText(e.untilMs)} (через ${OwnProviders.formatDuration(wait)}).")
-            } else {
-                append(OwnProviders.resetHint(cfg.id))
-            }
-        }.trim()
-        400 -> "Провайдер відхилив запит (400). Перевірте модель і ключ."
-        500, 502, 503, 504 -> "Провайдер тимчасово недоступний. Спробуйте ще раз."
-        else -> "Провайдер відповів помилкою ${e.code}. Спробуйте ще раз."
-    }
-
-    /**
      * OpenRouter reports the exact free-model request counter per key
-     * (`free_model_daily_requests` in GET /api/v1/key). Refresh it after a
-     * successful call; any error is ignored (it is only supplementary info).
+     * (`free_model_daily_requests` in GET /api/v1/key). Sum it over all keys
+     * the user added for the provider; errors are ignored (supplementary info).
      */
-    private fun refreshOpenRouterQuota(cfg: OwnProviderConfig) {
-        try {
-            val base = cfg.baseUrl.trimEnd('/')
+    private fun fetchOpenRouterQuota(baseUrl: String, key: String): OwnQuota? {
+        return try {
             val request = Request.Builder()
-                .url(base + "/key")
-                .header("Authorization", "Bearer ${cfg.key}")
+                .url(baseUrl.trimEnd('/') + "/key")
+                .header("Authorization", "Bearer $key")
                 .header("User-Agent", userAgent())
                 .get()
                 .build()
             ownHttp.newCall(request).execute().use { response ->
                 val text = response.body?.string().orEmpty()
-                if (!response.isSuccessful) return@use
-                val data = JSONObject(text).optJSONObject("data") ?: return@use
-                val quota = data.optJSONObject("free_model_daily_requests") ?: return@use
+                if (!response.isSuccessful) return@use null
+                val data = JSONObject(text).optJSONObject("data") ?: return@use null
+                val quota = data.optJSONObject("free_model_daily_requests") ?: return@use null
                 val used = quota.optInt("used", 0)
                 val limit = quota.optInt("limit", 0)
                 val remaining = quota.optInt("remaining", 0)
-                if (limit > 0) {
-                    SettingsStore.setOwnLiveQuota(
-                        cfg.id, cfg.key,
-                        OwnQuota(used = used, limit = limit, remaining = remaining)
-                    )
-                }
+                if (limit > 0) OwnQuota(used = used, limit = limit, remaining = remaining) else null
             }
         } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun refreshOpenRouterQuota(providerId: String, baseUrl: String, keys: List<String>) {
+        var used = 0
+        var limit = 0
+        var remaining = 0
+        var any = false
+        keys.forEach { k ->
+            val q = fetchOpenRouterQuota(baseUrl, k)
+            if (q != null) {
+                used += q.used
+                limit += q.limit
+                remaining += q.remaining
+                any = true
+            }
+        }
+        if (any && limit > 0) {
+            SettingsStore.setOwnLiveQuota(
+                providerId, keys.joinToString("|"),
+                OwnQuota(used = used, limit = limit, remaining = remaining)
+            )
         }
     }
 
@@ -385,23 +378,39 @@ object AiClient {
     fun refreshQuota(cfg: OwnProviderConfig): String {
         val host = try { java.net.URI(cfg.baseUrl.trimEnd('/') + "/chat/completions").host.orEmpty() } catch (_: Exception) { "" }
         if (host.contains("openrouter.ai")) {
-            refreshOpenRouterQuota(cfg)
-            val q = SettingsStore.ownLiveQuota(cfg.id, cfg.key)
+            val keys = if (cfg.keys.isNotEmpty()) cfg.keys else listOf(cfg.key)
+            refreshOpenRouterQuota(cfg.id, cfg.baseUrl, keys)
+            val q = SettingsStore.ownLiveQuota(cfg.id, keys.joinToString("|"))
             if (q != null) {
-                return "OpenRouter: залишилось ${q.remaining} із ${q.limit} безкоштовних запитів на сьогодні (використано ${q.used})."
+                val keyWord = if (keys.size > 1) " (${keys.size} ключі)" else ""
+                return "OpenRouter$keyWord: залишилось ${q.remaining} із ${q.limit} безкоштовних запитів на сьогодні (використано ${q.used})."
             }
-            return "Не вдалося отримати залишок від OpenRouter. Перевірте ключ та інтернет."
+            return "Не вдалося отримати залишок від OpenRouter. Перевірте ключі та інтернет."
         }
         return "Цей провайдер не показує залишок ліміту через API. Точні ліміти — у кабінеті провайдера; Solver рахує ваші запити приблизно."
     }
 
 
     /**
-     * "Перевірити ключ" in settings. First tries the free /models endpoint;
-     * when a provider has no model list (some custom APIs), it sends a tiny
-     * chat request instead. Never throws — returns a short user-facing text.
+     * "Перевірити ключі" in settings: checks every key added for the selected
+     * provider. First tries the free /models endpoint; some custom APIs have
+     * no /models, so a tiny chat request is sent instead. Never throws.
      */
     fun testOwnProvider(cfg: OwnProviderConfig): String {
+        if (cfg.model.isBlank()) return "Вкажіть ID моделі"
+        val keys = if (cfg.keys.isNotEmpty()) cfg.keys else listOf(cfg.key)
+        val usable = keys.filter { it.isNotBlank() }
+        if (usable.isEmpty()) return "Спочатку вставте API-ключ"
+        if (usable.size == 1) {
+            return testOwnKey(cfg.copy(key = usable.first(), keys = listOf(usable.first())))
+        }
+        return usable.mapIndexed { idx, k ->
+            val one = testOwnKey(cfg.copy(key = k, keys = listOf(k)))
+            "Ключ ${idx + 1}: $one"
+        }.joinToString("\n")
+    }
+
+    private fun testOwnKey(cfg: OwnProviderConfig): String {
         if (cfg.key.isBlank()) return "Спочатку вставте API-ключ"
         if (cfg.model.isBlank()) return "Вкажіть ID моделі"
         return try {
@@ -481,55 +490,141 @@ object AiClient {
         }
     }
 
+    private fun candidateList(primary: OwnProviderConfig): List<OwnProviderConfig> {
+        val out = ArrayList<OwnProviderConfig>()
+        val seen = HashSet<String>()
+        fun add(provider: OwnProviderPreset, model: String, baseUrl: String, keys: List<String>) {
+            if (model.isBlank() || keys.isEmpty()) return
+            val url = baseUrl.trim().trimEnd('/')
+            if (!url.startsWith("https://")) return
+            keys.forEach { rawKey ->
+                val key = rawKey.trim()
+                if (key.isBlank()) return@forEach
+                val id = provider.id + "|" + model + "|" + key
+                if (seen.add(id)) {
+                    out.add(
+                        OwnProviderConfig(
+                            id = provider.id,
+                            label = provider.label,
+                            baseUrl = url,
+                            model = model,
+                            key = key,
+                            providerCode = provider.providerCode,
+                            keys = listOf(key)
+                        )
+                    )
+                }
+            }
+        }
+        val primaryPreset = OwnProviders.byId(primary.id)
+        val primaryKeys = SettingsStore.ownKeys(primary.id)
+        // 1. Selected provider + selected model (all its keys).
+        add(primaryPreset, primary.model, primary.baseUrl, primaryKeys)
+        // 2. Same provider, other models in catalog order.
+        if (!OwnProviders.isCustom(primary.id)) {
+            primaryPreset.models.map { it.id }.filter { it != primary.model }.forEach { m ->
+                add(primaryPreset, m, primaryPreset.baseUrl, primaryKeys)
+            }
+        }
+        // 3. Other configured providers: their default model first, then the rest.
+        OwnProviders.presets.filter { it.id != OwnProviders.CUSTOM && it.id != primary.id }.forEach { p ->
+            val keys = SettingsStore.ownKeys(p.id)
+            if (keys.isNotEmpty()) {
+                add(p, p.model, p.baseUrl, keys)
+                p.models.map { it.id }.filter { it != p.model }.forEach { m -> add(p, m, p.baseUrl, keys) }
+            }
+        }
+        // 4. Custom provider if the user configured it (and it is not primary).
+        if (primary.id != OwnProviders.CUSTOM) {
+            val cKeys = SettingsStore.ownKeys(OwnProviders.CUSTOM)
+            val cModel = SettingsStore.ownModel(OwnProviders.CUSTOM)
+            val cBase = SettingsStore.ownBaseUrl(OwnProviders.CUSTOM)
+            if (cKeys.isNotEmpty() && cModel.isNotBlank()) {
+                add(OwnProviders.byId(OwnProviders.CUSTOM), cModel, cBase, cKeys)
+            }
+        }
+        return out
+    }
+
+    private fun isCandidatePaused(c: OwnProviderConfig, now: Long): Boolean =
+        SettingsStore.ownKeyPausedUntil(c.id, c.key) > now ||
+            SettingsStore.ownModelPausedUntil(c.id, c.key, c.model) > now
+
     /**
-     * Solves through the user's own provider only. There is deliberately no
-     * server fallback: the server pool is not public anymore.
+     * Solves through the user's own providers only. There is no server pool.
+     * If the selected model/key fails or hits a limit, the request is silently
+     * passed to the next key/model/provider that has a usable key. Only when
+     * nothing is available anymore does the user see a calm error.
      */
     private fun postChain(
         bodyJson: String,
         accept: (String) -> Boolean = { true }
     ): String {
-        val own = SettingsStore.ownProviderConfig()
+        val primary = SettingsStore.ownProviderConfig()
             ?: throw AiException(
                 "Додайте свій API-ключ: Налаштування → «Свій API-ключ». " +
                     "Gemini, Groq і OpenRouter мають безкоштовні моделі."
             )
-        val nowMs = System.currentTimeMillis()
-        val pausedUntil = SettingsStore.ownModelPausedUntil(own.id, own.model)
-        if (pausedUntil > nowMs) {
-            val wait = OwnProviders.formatDuration(pausedUntil - nowMs)
-            val until = OwnProviders.clockText(pausedUntil)
-            throw AiException("Модель тимчасово на паузі через ліміт. Спробуйте іншу модель або зачекайте $wait (до $until).")
+        val candidates = candidateList(primary)
+        if (candidates.isEmpty()) {
+            throw AiException("Не вдалося отримати відповідь: немає доступних моделей. Перевірте ключі в Налаштуваннях.")
         }
-        val parsed = try {
-            paceRequests(250)
-            postOwn(own, bodyJson)
-        } catch (e: AiException) {
-            throw e
-        } catch (e: OwnKeyHttpException) {
-            if (e.code == 429 && e.untilMs > nowMs) {
-                SettingsStore.setOwnModelPausedUntil(own.id, own.model, e.untilMs)
-                SettingsStore.setOwnLastAnswerMs(own.id, own.model, 0L)
-                if (e.untilMs > nowMs + 40 * 60 * 1000L) {
-                    SettingsStore.setOwnKeyPausedUntil(own.id, e.untilMs)
+        val now = System.currentTimeMillis()
+        val available = candidates.filter { !isCandidatePaused(it, now) }
+        if (available.isEmpty()) {
+            throw AiException("Усі доступні моделі тимчасово на паузі через ліміт. Спробуйте пізніше або додайте інший ключ.")
+        }
+        var attempts = 0
+        var sawHttp = false
+        var sawNetwork = false
+        val deadline = now + 90_000L
+        for (cfg in available) {
+            if (attempts >= MAX_FALLBACK_ATTEMPTS) break
+            if (System.currentTimeMillis() > deadline) break
+            if (isCandidatePaused(cfg, System.currentTimeMillis())) continue
+            attempts++
+            try {
+                paceRequests(250)
+                val parsed = postOwn(cfg, bodyJson)
+                if (!accept(parsed)) {
+                    sawHttp = true
+                    continue
                 }
+                SettingsStore.setOwnLastAnswerMs(cfg.id, cfg.model, System.currentTimeMillis())
+                SettingsStore.clearOwnModelPause(cfg.id, cfg.key, cfg.model)
+                SettingsStore.clearOwnKeyPause(cfg.id, cfg.key)
+                return parsed
+            } catch (e: AiException) {
+                // Unparseable/empty upstream answer: try the next model.
+                sawHttp = true
+                continue
+            } catch (e: OwnKeyHttpException) {
+                sawHttp = true
+                val t = System.currentTimeMillis()
+                when (e.code) {
+                    429, 402 -> if (e.untilMs > t) {
+                        SettingsStore.setOwnModelPausedUntil(cfg.id, cfg.key, cfg.model, e.untilMs)
+                    }
+                    401, 403 -> SettingsStore.setOwnKeyPausedUntil(cfg.id, cfg.key, t + 10 * 60 * 1000L)
+                    400, 404 -> SettingsStore.setOwnModelPausedUntil(cfg.id, cfg.key, cfg.model, t + 5 * 60 * 1000L)
+                    500, 502, 503, 504 -> SettingsStore.setOwnModelPausedUntil(cfg.id, cfg.key, cfg.model, t + 60_000L)
+                }
+                continue
+            } catch (_: java.net.SocketTimeoutException) {
+                sawNetwork = true
+                continue
+            } catch (_: Exception) {
+                sawNetwork = true
+                continue
             }
-            throw AiException(ownErrorMessage(own, e))
-        } catch (_: java.net.SocketTimeoutException) {
-            throw AiException("Провайдер не відповів вчасно. Перевірте інтернет і спробуйте ще раз.")
-        } catch (_: Exception) {
-            throw AiException("Немає з'єднання з провайдером. Перевірте інтернет і ключ у Налаштуваннях.")
         }
-        if (!accept(parsed)) {
-            throw AiException("Провайдер повернув неочікувану відповідь. Перевірте модель або спробуйте ще раз.")
+        if (!sawHttp && sawNetwork) {
+            throw AiException("Немає з'єднання з провайдером. Перевірте інтернет і спробуйте ще раз.")
         }
-        SettingsStore.setOwnLastAnswerMs(own.id, own.model, System.currentTimeMillis())
-        SettingsStore.clearOwnModelPause(own.id, own.model)
-        SettingsStore.clearOwnKeyPause(own.id)
-        if (own.providerCode == 72) {
-            refreshOpenRouterQuota(own)
-        }
-        return parsed
+        throw AiException(
+            "Не вдалося отримати відповідь: усі доступні моделі зараз недоступні. " +
+                "Перевірте ключі в Налаштуваннях або спробуйте пізніше."
+        )
     }
 
     private fun extractContent(responseJson: String): String {

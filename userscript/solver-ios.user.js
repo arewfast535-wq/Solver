@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.8.0
+// @version      0.9.0
 // @description  Плаваюча кнопка на сторінці тесту: читає питання і варіанти зі сторінки та показує літеру правильної відповіді. Працює на вашому API-ключі.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -26,7 +26,7 @@
   var SOLVER_TOKEN = '';
   // Має збігатися з @version у шапці: сервер показує цю версію в адмінці й
   // може заблокувати старі скрипти, вимагаючи перевстановити актуальний.
-  var SCRIPT_VERSION = '0.8.0';
+  var SCRIPT_VERSION = '0.9.0';
 
   // Anonymous usage statistics (same dashboard as Android): a random install
   // id kept in localStorage, install/daily-open pings. No question contents
@@ -595,7 +595,6 @@
       label: 'Ключ Google Gemini',
       keyUrl: 'https://aistudio.google.com/apikey',
       resetTz: 'America/Los_Angeles',
-      resetLabel: '00:00 за тихоокеанським часом (PT)',
       quotaNote: 'Google показує точні ліміти для вашого проєкту в AI Studio — вони можуть відрізнятися від орієнтовних. Ліміт діє на проєкт, а не на окремий ключ.',
       models: [
         {
@@ -641,7 +640,6 @@
       label: 'Ключ Groq',
       keyUrl: 'https://console.groq.com/keys',
       resetTz: 'UTC',
-      resetLabel: '00:00 UTC',
       quotaNote: 'Ліміт безкоштовного плану Groq спільний для всіх ключів одного акаунта: ≈10 запитів/хв, ≈100/день на модель, 8 000 токенів/хв.',
       models: [
         {
@@ -673,7 +671,6 @@
       label: 'Ключ OpenRouter',
       keyUrl: 'https://openrouter.ai/keys',
       resetTz: 'UTC',
-      resetLabel: '00:00 UTC',
       quotaNote: 'Усі безкоштовні моделі OpenRouter ділять один денний ліміт на акаунт. Залишок можна перевірити тут у застосунку — OpenRouter повертає його через API.',
       models: [
         {
@@ -713,6 +710,73 @@
   function apiKeysMap() {
     try { return JSON.parse(localStorage.getItem('solver_keys') || '{}') || {}; } catch (e) { return {}; }
   }
+  function keyListFromValue(v) {
+    if (Array.isArray(v)) {
+      var out = [];
+      v.forEach(function (x) {
+        var k = String(x == null ? '' : x).trim();
+        if (k && out.indexOf(k) < 0) out.push(k);
+      });
+      return out;
+    }
+    var one = String(v == null ? '' : v).trim();
+    return one ? [one] : [];
+  }
+  function providerKeys(prov) {
+    var map = apiKeysMap();
+    var list = keyListFromValue(map[prov]);
+    if (prov === 'custom') {
+      try {
+        var ck = (localStorage.getItem('solver_custom_key') || '').trim();
+        if (ck && list.indexOf(ck) < 0) list = [ck].concat(list);
+      } catch (e) {}
+    }
+    return list;
+  }
+  function setProviderKeys(prov, list) {
+    var map = apiKeysMap();
+    var clean = [];
+    (list || []).forEach(function (x) {
+      var k = String(x == null ? '' : x).trim();
+      if (k && clean.indexOf(k) < 0) clean.push(k);
+    });
+    map[prov] = clean;
+    try { localStorage.setItem('solver_keys', JSON.stringify(map)); } catch (e) {}
+    if (prov === 'custom') {
+      try {
+        if (clean.length) localStorage.setItem('solver_custom_key', clean[0]);
+        else localStorage.removeItem('solver_custom_key');
+      } catch (e) {}
+    }
+    clearProviderPauses(prov);
+    if (prov === 'openrouter') {
+      try { localStorage.removeItem('solver_or_quota'); } catch (e) {}
+    }
+    return clean;
+  }
+  function addProviderKeys(prov, raw) {
+    var parts = String(raw || '').split(/[\n,;]+/).map(function (s) { return s.trim(); })
+      .filter(function (s) { return s.length >= 8; });
+    if (!parts.length) return 0;
+    var cur = providerKeys(prov);
+    var added = 0;
+    parts.forEach(function (k) { if (cur.indexOf(k) < 0) { cur.push(k); added++; } });
+    if (added > 0) setProviderKeys(prov, cur);
+    return added;
+  }
+  function removeProviderKey(prov, idx) {
+    var cur = providerKeys(prov);
+    if (idx >= 0 && idx < cur.length) {
+      cur.splice(idx, 1);
+      setProviderKeys(prov, cur);
+    }
+    return cur;
+  }
+  function maskKey(key) {
+    var k = String(key || '').trim();
+    if (k.length <= 8) return Array(Math.max(4, k.length) + 1).join('•');
+    return k.slice(0, 4) + '…' + k.slice(-4);
+  }
   function presetModels(prov) {
     var p = PRESETS[prov];
     return p && p.models ? p.models : [];
@@ -745,18 +809,19 @@
       }[prov];
       try {
         var fields = (JSON.parse(localStorage.getItem('solver_preset_fields') || '{}') || {})[prov] || {};
+        var legacyKey = keyListFromValue(map[prov])[0] || '';
         localStorage.setItem('solver_custom_url', fields.url || legacy.url);
         localStorage.setItem('solver_custom_model', fields.model || legacy.model);
-        localStorage.setItem('solver_custom_key', (map[prov] || '').trim());
+        localStorage.setItem('solver_custom_key', legacyKey.trim());
       } catch (e2) {}
       prov = 'custom';
     }
     // The old OpenRouter fallback stored its key in a separate slot.
-    if (prov === 'openrouter' && !map.openrouter) {
+    if (prov === 'openrouter' && !keyListFromValue(map.openrouter).length) {
       try {
         var orKey = (localStorage.getItem('solver_or_key') || '').trim();
         if (orKey) {
-          map.openrouter = orKey;
+          map.openrouter = [orKey];
           localStorage.setItem('solver_keys', JSON.stringify(map));
         }
       } catch (e3) {}
@@ -767,12 +832,7 @@
     return prov;
   }
   function providerKey(prov) {
-    var map = apiKeysMap();
-    if (map[prov]) return String(map[prov]).trim();
-    if (prov === 'custom') {
-      try { return (localStorage.getItem('solver_custom_key') || '').trim(); } catch (e) {}
-    }
-    return '';
+    return providerKeys(prov)[0] || '';
   }
   function providerConfig(prov) {
     if (prov === 'custom') {
@@ -794,7 +854,7 @@
   function useDirectProvider() {
     var prov = selectedProvider();
     var cfg = providerConfig(prov);
-    return !!providerKey(prov) && !!cfg.url && !!cfg.model;
+    return providerKeys(prov).length > 0 && !!cfg.url && !!cfg.model;
   }
 
   // --- Quota clock: daily counters follow the provider's reset timezone ---
@@ -853,6 +913,15 @@
     return 'менше хвилини';
   }
   function clockText(ms) {
+    try {
+      var parts = {};
+      new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Europe/Kyiv', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+      }).formatToParts(new Date(ms)).forEach(function (p) {
+        if (p.type !== 'literal') parts[p.type] = p.value;
+      });
+      if (parts.hour && parts.minute) return parts.hour + ':' + parts.minute;
+    } catch (e) {}
     var d = new Date(ms);
     return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
   }
@@ -861,7 +930,8 @@
     if (!p || !p.resetTz) return '';
     var next = nextResetMs(prov);
     if (!next) return '';
-    return 'Ліміти оновлюються щодня о ' + p.resetLabel + '. Наступне оновлення — о ' + clockText(next) + ' за вашим часом (через ' + formatDuration(next - Date.now()) + ').';
+    return 'Ліміти оновлюються щодня о ' + clockText(next) +
+      ' за київським часом (наступне оновлення через ' + formatDuration(next - Date.now()) + ').';
   }
 
   // --- Local usage counters (per provider/model, reset at provider reset time) ---
@@ -884,27 +954,50 @@
     } catch (e) {}
   }
 
-  // --- Pause after 429: when the provider said the limit will reset ---
+  // --- Pause after 429/4xx per key and model (star '*' = whole key) ---
   function pauseMap() {
     try { return JSON.parse(localStorage.getItem('solver_limit_pause') || '{}') || {}; } catch (e) { return {}; }
   }
-  function getPause(prov, model) {
-    var u = pauseMap()[usageKey(prov, model)];
+  function keyHash(key) {
+    var h = 0;
+    var s = String(key || '');
+    for (var i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+    return String(h);
+  }
+  function pauseStorageKey(prov, key, model) {
+    return prov + '|' + keyHash(key) + '|' + model;
+  }
+  function getPause(prov, key, model) {
+    var u = pauseMap()[pauseStorageKey(prov, key, model)];
     return u && u.until > Date.now() ? u.until : 0;
   }
-  function setPause(prov, model, until) {
+  function setPause(prov, key, model, until) {
     try {
       var map = pauseMap();
-      map[usageKey(prov, model)] = { until: until };
+      map[pauseStorageKey(prov, key, model)] = { until: until };
       localStorage.setItem('solver_limit_pause', JSON.stringify(map));
     } catch (e) {}
   }
-  function clearPause(prov, model) {
+  function clearPause(prov, key, model) {
     try {
       var map = pauseMap();
-      delete map[usageKey(prov, model)];
+      delete map[pauseStorageKey(prov, key, model)];
       localStorage.setItem('solver_limit_pause', JSON.stringify(map));
     } catch (e) {}
+  }
+  function clearProviderPauses(prov) {
+    try {
+      var map = pauseMap();
+      var prefix = prov + '|';
+      Object.keys(map).forEach(function (k) { if (k.indexOf(prefix) === 0) delete map[k]; });
+      localStorage.setItem('solver_limit_pause', JSON.stringify(map));
+    } catch (e) {}
+  }
+  function isPaused(prov, key, model) {
+    return getPause(prov, key, model) > Date.now() || getPause(prov, key, '*') > Date.now();
+  }
+  function maxPauseFor(prov, key, model) {
+    return Math.max(getPause(prov, key, model), getPause(prov, key, '*'));
   }
   function retryDelayFromBody(text) {
     var s = String(text || '');
@@ -935,9 +1028,7 @@
     } catch (e) {}
     return null;
   }
-  function refreshOpenRouterQuota() {
-    var key = providerKey('openrouter');
-    if (!key) return Promise.resolve(null);
+  function fetchOpenRouterQuotaForKey(key) {
     return fetch('https://openrouter.ai/api/v1/key', {
       method: 'GET',
       headers: { 'Authorization': 'Bearer ' + key }
@@ -947,10 +1038,22 @@
     }).then(function (j) {
       var q = j && j.data && j.data.free_model_daily_requests;
       if (!q || !(q.limit > 0)) return null;
-      var obj = { used: q.used || 0, limit: q.limit || 0, remaining: q.remaining || 0, at: Date.now() };
+      return { used: q.used || 0, limit: q.limit || 0, remaining: q.remaining || 0 };
+    }).catch(function () { return null; });
+  }
+  function refreshOpenRouterQuota() {
+    var keys = providerKeys('openrouter');
+    if (!keys.length) return Promise.resolve(null);
+    return Promise.all(keys.map(fetchOpenRouterQuotaForKey)).then(function (list) {
+      var used = 0, limit = 0, remaining = 0, any = false;
+      list.forEach(function (q) {
+        if (q) { used += q.used; limit += q.limit; remaining += q.remaining; any = true; }
+      });
+      if (!any || limit <= 0) return null;
+      var obj = { used: used, limit: limit, remaining: remaining, keys: keys.length, at: Date.now() };
       try { localStorage.setItem('solver_or_quota', JSON.stringify(obj)); } catch (e) {}
       return obj;
-    }).catch(function () { return null; });
+    });
   }
 
   function buildMessages(question, optionTexts, text) {
@@ -1030,18 +1133,49 @@
     };
   }
 
-  function solveViaProvider(question, optionTexts, text) {
-    var prov = selectedProvider();
-    var cfg = providerConfig(prov);
-    var key = providerKey(prov);
-    if (!key || !cfg.url || !cfg.model) return Promise.reject(new Error('provider incomplete'));
-    var pausedUntil = getPause(prov, cfg.model);
-    if (pausedUntil > Date.now()) {
-      var pe = new Error('provider paused');
-      pe.paused = true;
-      pe.untilMs = pausedUntil;
-      return Promise.reject(pe);
+  function buildProviderCandidates() {
+    var curProv = selectedProvider();
+    var curCfg = providerConfig(curProv);
+    var out = [];
+    var seen = {};
+    var maxCandidates = 12;
+    function add(prov, model, url) {
+      if (out.length >= maxCandidates) return;
+      if (!model || !url) return;
+      var keys = providerKeys(prov);
+      keys.forEach(function (key) {
+        if (out.length >= maxCandidates) return;
+        var id = prov + '|' + model + '|' + key;
+        if (seen[id]) return;
+        seen[id] = 1;
+        out.push({ prov: prov, cfg: { url: url, model: model }, key: key });
+      });
     }
+    if (curCfg.url && curCfg.model) add(curProv, curCfg.model, curCfg.url);
+    if (curProv !== 'custom' && PRESETS[curProv]) {
+      presetModels(curProv).forEach(function (m) {
+        if (m.id !== curCfg.model) add(curProv, m.id, PRESETS[curProv].url);
+      });
+    }
+    ['gemini', 'groq', 'openrouter'].forEach(function (p) {
+      if (p === curProv || !providerKeys(p).length) return;
+      add(p, PRESETS[p].model, PRESETS[p].url);
+      presetModels(p).forEach(function (m) {
+        if (m.id !== PRESETS[p].model) add(p, m.id, PRESETS[p].url);
+      });
+    });
+    if (curProv !== 'custom') {
+      var cKeys = providerKeys('custom');
+      var cCfg = providerConfig('custom');
+      if (cKeys.length && cCfg.model && cCfg.url) add('custom', cCfg.model, cCfg.url);
+    }
+    return out;
+  }
+
+  function requestProviderCandidate(cand, question, optionTexts, text) {
+    var prov = cand.prov;
+    var cfg = cand.cfg;
+    var key = cand.key;
     var url = cfg.url.slice(-16) === '/chat/completions'
       ? cfg.url
       : cfg.url.replace(/\/+$/, '') + '/chat/completions';
@@ -1055,7 +1189,6 @@
     };
     var host = cfg.url || '';
     if (host.indexOf('googleapis.com') >= 0) {
-      // Gemini always spends tokens on thinking; keep a safe JSON budget.
       body.max_tokens = Math.max(body.max_tokens, 3200);
       body.reasoning_effort = 'low';
     } else if (host.indexOf('openrouter.ai') >= 0) {
@@ -1087,13 +1220,12 @@
           err.status = r.status;
           if (r.status === 429) {
             var retryMs = retryAfterFromHeader(r.headers.get('retry-after')) || retryDelayFromBody(rawText);
-            var until = retryMs > 0 ? Date.now() + retryMs : nextResetMs(prov);
-            if (until && until > Date.now()) setPause(prov, cfg.model, until);
-            err.untilMs = until;
+            err.untilMs = retryMs > 0 ? Date.now() + retryMs : nextResetMs(prov);
           }
           throw err;
         }
-        clearPause(prov, cfg.model);
+        clearPause(prov, key, cfg.model);
+        clearPause(prov, key, '*');
         var msg = (j.choices && j.choices[0] && j.choices[0].message) || {};
         var content = msg.content || msg.reasoning_content || '';
         var parsed = parseModelJson(content);
@@ -1104,12 +1236,44 @@
     });
   }
 
+  function solveViaProvider(question, optionTexts, text) {
+    var candidates = buildProviderCandidates();
+    if (!candidates.length) return Promise.reject(new Error('provider incomplete'));
+    var idx = 0;
+    var attempted = 0;
+    function next() {
+      while (idx < candidates.length) {
+        var cand = candidates[idx++];
+        if (isPaused(cand.prov, cand.key, cand.cfg.model)) continue;
+        attempted++;
+        return requestProviderCandidate(cand, question, optionTexts, text).then(function (ans) {
+          return ans;
+        }).catch(function (err) {
+          var now = Date.now();
+          var st = err && err.status;
+          if (st === 429 || st === 402) {
+            var until = (err && err.untilMs) || (st === 402 ? now + 30 * 60 * 1000 : nextResetMs(cand.prov)) || (now + 60 * 1000);
+            if (until > now) setPause(cand.prov, cand.key, cand.cfg.model, until);
+          } else if (st === 401 || st === 403) {
+            setPause(cand.prov, cand.key, '*', now + 10 * 60 * 1000);
+          } else if (st) {
+            setPause(cand.prov, cand.key, cand.cfg.model, now + 5 * 60 * 1000);
+          }
+          return next();
+        });
+      }
+      return Promise.reject(new Error(attempted === 0 ? 'all paused' : 'all models failed'));
+    }
+    return next();
+  }
+
   function providerErrorMessage(e, prov) {
     var m = String((e && e.message) || '');
-    if (e && e.paused) {
-      var waitP = e.untilMs - Date.now();
-      return 'Ліміт вичерпано. Наступна спроба — о ' + clockText(e.untilMs) +
-        (waitP > 0 ? ' (через ' + formatDuration(waitP) + ')' : '') + '. Виберіть іншу модель.';
+    if (m === 'all models failed') {
+      return 'Не вдалося отримати відповідь: усі доступні моделі зараз недоступні. Перевірте ключі в Налаштуваннях або спробуйте пізніше.';
+    }
+    if (m === 'all paused') {
+      return 'Усі доступні моделі тимчасово на паузі через ліміт. Спробуйте пізніше або додайте інший ключ.';
     }
     if (m === 'Failed to fetch' || m === 'Load failed' || m === 'NetworkError when attempting to fetch resource.') {
       return 'Немає зв’язку з провайдером. Перевірте інтернет.';
@@ -1283,13 +1447,15 @@
     state.style.display = 'flex';
     var input = panel.querySelector('#solver-or-key-input');
     var typed = input ? input.value.trim() : '';
-    var stored = providerKey(prov);
-    if (typed && typed !== stored) {
+    var storedKeys = providerKeys(prov);
+    if (typed) {
       state.className = 'solver-key-state is-dirty';
-      text.textContent = 'Ключ змінено — натисніть «Зберегти», щоб застосувати';
-    } else if (stored) {
+      text.textContent = 'Новий ключ — натисніть «Зберегти», щоб додати';
+    } else if (storedKeys.length) {
       state.className = 'solver-key-state is-saved';
-      text.textContent = 'Ключ збережено на цьому пристрої';
+      text.textContent = storedKeys.length > 1
+        ? ('Збережено ключів: ' + storedKeys.length + ' на цьому пристрої')
+        : 'Ключ збережено на цьому пристрої';
     } else {
       state.className = 'solver-key-state is-empty';
       text.textContent = 'Ключ не вказано — без нього Solver не відповідатиме';
@@ -1299,7 +1465,8 @@
     if (!panel) return;
     var prov = panelProvider || selectedProvider();
     var cfg = providerConfig(prov);
-    var hasKey = !!providerKey(prov);
+    var keyCount = providerKeys(prov).length;
+    var hasKey = keyCount > 0;
     var directReady = hasKey && !!cfg.url && !!cfg.model;
     var title = panel.querySelector('#solver-summary-title');
     var sub = panel.querySelector('#solver-summary-sub');
@@ -1310,8 +1477,9 @@
     var parts = [ahLabel, thinkingLabel(thinkingLevel()), ghostOn() ? 'Ghost увімк.' : 'Ghost вимк.'];
     if (title) title.textContent = providerDisplayName(prov) + (cfg.model ? ' · ' + cfg.model : '');
     if (sub) {
-      if (directReady) sub.textContent = 'Ключ додано · ' + parts.join(' · ');
-      else {
+      if (directReady) {
+        sub.textContent = (keyCount > 1 ? 'Ключів: ' + keyCount : 'Ключ додано') + ' · ' + parts.join(' · ');
+      } else {
         var why = !hasKey ? 'Додайте ключ' : 'Вкажіть модель';
         sub.textContent = why + ' · ' + parts.join(' · ');
       }
@@ -1348,17 +1516,21 @@
     var noteEl = panel.querySelector('#solver-limit-note');
     var refreshBtn = panel.querySelector('#solver-limit-refresh');
     var preset = PRESETS[prov] || {};
+    var keys = providerKeys(prov);
     if (modelEl) modelEl.textContent = m ? m.label : (cfg.model || '—');
-    if (capEl) capEl.textContent = m ? modelLimitText(m) : 'Залежить від провайдера';
+    if (capEl) capEl.textContent = m ? modelLimitText(m) + (keys.length > 1 ? ' · ключів: ' + keys.length : '') : 'Залежить від провайдера';
     var used = usageToday(prov, cfg.model);
-    var left = m && m.dailyLimit > 0 ? Math.max(0, m.dailyLimit - used) : -1;
+    var keyMultiplier = Math.max(1, keys.length);
+    var left = m && m.dailyLimit > 0 ? Math.max(0, m.dailyLimit * keyMultiplier - used) : -1;
     if (todayEl) todayEl.textContent = used + ' зап.' + (left >= 0 ? ' · залишилось ≈ ' + left : '');
     if (liveRow && liveEl) {
       if (prov === 'openrouter') {
         var q = getStoredOrQuota();
         if (q) {
           liveRow.style.display = 'flex';
-          liveEl.textContent = q.remaining + ' із ' + q.limit + ' (оновлено о ' + clockText(q.at) + ')';
+          liveEl.textContent = q.remaining + ' із ' + q.limit +
+            (q.keys > 1 ? ' (на ' + q.keys + ' ключі)' : '') +
+            ' · о ' + clockText(q.at) + ' за київським часом';
           liveEl.style.color = q.remaining > 0 ? '#86EFAC' : '#FCD34D';
         } else {
           liveRow.style.display = 'none';
@@ -1368,11 +1540,20 @@
       }
     }
     if (pauseEl) {
-      var until = getPause(prov, cfg.model);
-      if (until > Date.now()) {
-        pauseEl.style.display = 'block';
-        pauseEl.textContent = 'Ліміт вичерпано. Наступна спроба — о ' + clockText(until) +
-          ' (через ' + formatDuration(until - Date.now()) + '). Можна вибрати іншу модель.';
+      if (keys.length) {
+        var activePauses = keys.map(function (k) { return maxPauseFor(prov, k, cfg.model); })
+          .filter(function (t) { return t > Date.now(); });
+        if (activePauses.length) {
+          var until = Math.max.apply(null, activePauses);
+          pauseEl.style.display = 'block';
+          pauseEl.textContent = activePauses.length === keys.length
+            ? ('Ліміт вичерпано на всіх ключах. Наступна спроба — о ' + clockText(until) +
+               ' за київським часом (через ' + formatDuration(until - Date.now()) + '). Можна вибрати іншу модель.')
+            : ('Частина ключів на паузі до ' + clockText(until) + ' за київським часом (' +
+               (keys.length - activePauses.length) + ' ще працюють).');
+        } else {
+          pauseEl.style.display = 'none';
+        }
       } else {
         pauseEl.style.display = 'none';
       }
@@ -1412,7 +1593,6 @@
     var urlInput = panel.querySelector('#solver-custom-url');
     var modelInput = panel.querySelector('#solver-custom-model');
     if (input) {
-      input.value = providerKey(prov);
       input.type = 'password';
     }
     var eyeBtn = panel.querySelector('#solver-key-eye');
@@ -1422,7 +1602,42 @@
     }
     if (label) {
       var presetLabel = PRESETS[prov];
-      label.textContent = presetLabel ? presetLabel.label : 'Ключ провайдера';
+      var keyCountForLabel = providerKeys(prov).length;
+      if (keyCountForLabel > 0) label.textContent = presetLabel ? ('Додати ще ключ (' + presetLabel.label.replace(/^Ключ /, '') + ')') : 'Додати ще ключ';
+      else label.textContent = presetLabel ? presetLabel.label : 'Ключ провайдера';
+    }
+    var keysListEl = panel.querySelector('#solver-keys-list');
+    if (keysListEl) {
+      keysListEl.innerHTML = '';
+      var currentKeys = providerKeys(prov);
+      if (!currentKeys.length) {
+        var emptyKeyRow = document.createElement('div');
+        emptyKeyRow.className = 'solver-key-empty';
+        emptyKeyRow.textContent = 'Ключ ще не додано';
+        keysListEl.appendChild(emptyKeyRow);
+      } else {
+        currentKeys.forEach(function (storedKey, idx) {
+          var keyRow = document.createElement('div');
+          keyRow.className = 'solver-key-item';
+          var keyTxt = document.createElement('span');
+          keyTxt.className = 'solver-key-item-txt';
+          keyTxt.textContent = 'Ключ ' + (idx + 1) + ': ' + maskKey(storedKey);
+          var delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'solver-key-remove';
+          delBtn.setAttribute('data-key-remove', String(idx));
+          delBtn.textContent = 'Видалити';
+          delBtn.addEventListener('click', function (e) {
+            e.stopPropagation();
+            removeProviderKey(prov, idx);
+            refreshSettingsPanel(panel, prov);
+            showToast('Ключ видалено', 2500);
+          });
+          keyRow.appendChild(keyTxt);
+          keyRow.appendChild(delBtn);
+          keysListEl.appendChild(keyRow);
+        });
+      }
     }
     var keyLinkRow = panel.querySelector('#solver-key-link-row');
     var keyLink = panel.querySelector('#solver-key-link');
@@ -1515,7 +1730,7 @@
     var saveLabel = panel.querySelector('#solver-save-label');
     if (saveLabel) saveLabel.textContent = 'Зберегти';
     var deleteBtn = panel.querySelector('#solver-delete-key');
-    if (deleteBtn) deleteBtn.style.display = providerKey(prov) ? 'flex' : 'none';
+    if (deleteBtn) deleteBtn.style.display = providerKeys(prov).length ? 'flex' : 'none';
     refreshGhostControls(panel);
     refreshThinkingControls(panel);
     refreshAutoHideControls(panel);
@@ -1541,6 +1756,8 @@
     if (!panel) return;
     panel.style.display = open ? 'block' : 'none';
     if (open) {
+      var keyInp = panel.querySelector('#solver-or-key-input');
+      if (keyInp) keyInp.value = '';
       panel.scrollTop = 0;
       refreshSettingsPanel(panel);
       maybeRefreshOpenRouterQuota(panel);
@@ -1796,6 +2013,14 @@
       '#solver-settings-panel input::placeholder{color:rgba(190,202,228,.38);}' +
       '#solver-settings-panel input:focus{border-color:rgba(255,140,105,.8);box-shadow:0 0 0 3px rgba(255,120,85,.18);}' +
       '.solver-key-row{display:flex;align-items:center;gap:8px;}' +
+      '.solver-keys{padding:2px 12px;margin-bottom:8px;}' +
+      '.solver-keys:empty{display:none;}' +
+      '.solver-key-empty{padding:10px 0;font:500 11px/1.35 system-ui,sans-serif;color:rgba(190,202,228,.58);}' +
+      '.solver-key-item{display:flex;align-items:center;gap:8px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.06);}' +
+      '.solver-key-item:last-child{border-bottom:none;}' +
+      '.solver-key-item-txt{flex:1;min-width:0;font:600 11.5px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:rgba(220,228,244,.86);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
+      '.solver-key-remove{border:none;background:none;color:#FF9A8A;font:600 11px/1.3 system-ui,sans-serif;padding:4px 2px;cursor:pointer;flex:0 0 auto;-webkit-tap-highlight-color:transparent;}' +
+      '.solver-key-remove:active{opacity:.6;}' +
       '#solver-settings-panel .solver-key-row input{flex:1;width:auto;min-width:0;}' +
       '.solver-key-eye{width:44px;height:44px;border-radius:13px;border:1px solid rgba(255,255,255,.11);background:rgba(8,10,20,.42);color:rgba(214,222,242,.72);display:flex;align-items:center;justify-content:center;flex:0 0 44px;padding:0;cursor:pointer;transition:background .15s,color .15s;}' +
       '.solver-key-eye svg{width:18px;height:18px;display:block;}' +
@@ -2005,10 +2230,11 @@
         '</div>' +
         '<div id="solver-connection">' +
           '<div class="solver-sec">Підключення</div>' +
+          '<div class="solver-card solver-keys" id="solver-keys-list"></div>' +
           '<div class="solver-card">' +
             '<div class="solver-field" id="solver-model-field" style="display:none"><label>ID моделі</label><input id="solver-custom-model" type="text" placeholder="напр. gpt-4o-mini" autocapitalize="off" autocorrect="off" spellcheck="false"></div>' +
             '<div class="solver-field" id="solver-url-field" style="display:none"><label>Base URL провайдера</label><input id="solver-custom-url" type="text" placeholder="https://api.example.com/v1" autocapitalize="off" autocorrect="off" spellcheck="false"></div>' +
-            '<div class="solver-field"><label id="solver-key-label">Ключ провайдера</label><div class="solver-key-row"><input id="solver-or-key-input" type="password" placeholder="API key…" autocapitalize="off" autocorrect="off" spellcheck="false"><button type="button" id="solver-key-eye" class="solver-key-eye" aria-label="Показати ключ">' + ICON.eye + '</button></div></div>' +
+            '<div class="solver-field"><label id="solver-key-label">Ключ провайдера</label><div class="solver-key-row"><input id="solver-or-key-input" type="password" placeholder="Вставте ключ; можна кілька через новий рядок або кому" autocapitalize="off" autocorrect="off" spellcheck="false"><button type="button" id="solver-key-eye" class="solver-key-eye" aria-label="Показати ключ">' + ICON.eye + '</button></div></div>' +
           '</div>' +
           '<div class="solver-key-state" id="solver-key-state"><span class="solver-key-state-dot"></span><span id="solver-key-state-text">Ключ не вказано — без нього Solver не відповідатиме</span></div>' +
           '<div class="solver-note" id="solver-key-link-row" style="display:none"><a id="solver-key-link" href="#" target="_blank" rel="noopener" style="color:#FFB18F">Де взяти ключ</a></div>' +
@@ -2035,7 +2261,7 @@
         '</div>' +
         '<div class="solver-actions" id="solver-actions">' +
           '<button id="solver-save-key" type="button" class="solver-primary">' + ICON.check + '<span id="solver-save-label">Готово</span></button>' +
-          '<button id="solver-delete-key" type="button" class="solver-secondary" style="display:none">' + ICON.trash + '<span>Видалити ключ</span></button>' +
+          '<button id="solver-delete-key" type="button" class="solver-secondary" style="display:none">' + ICON.trash + '<span>Видалити всі ключі</span></button>' +
         '</div>' +
       '</div>' +
       '<div id="solver-ghost-view" style="display:none">' +
@@ -2121,6 +2347,8 @@
         e.stopPropagation();
         var nextProv = chip.getAttribute('data-provider');
         try { localStorage.setItem('solver_provider', nextProv); } catch (err) {}
+        var keyInpForProv = panel.querySelector('#solver-or-key-input');
+        if (keyInpForProv) keyInpForProv.value = '';
         panelExpandedModel = null;
         refreshSettingsPanel(panel, nextProv);
         maybeRefreshOpenRouterQuota(panel);
@@ -2201,23 +2429,22 @@
     if (saveBtn) saveBtn.addEventListener('click', function (e) {
       e.stopPropagation();
       var prov = panelProvider || selectedProvider();
+      var keyVal = '';
+      var addedKeys = 0;
       try {
         var urlInput = panel.querySelector('#solver-custom-url');
         var modelInput = panel.querySelector('#solver-custom-model');
         var keyInput = panel.querySelector('#solver-or-key-input');
-        var keyVal = keyInput ? keyInput.value.trim() : '';
+        keyVal = keyInput ? keyInput.value.trim() : '';
+        if (keyVal) addedKeys = addProviderKeys(prov, keyVal);
         var activeModel = panel.querySelector('#solver-model-chips .solver-model.solver-chip-active');
         var chosenModel = prov === 'custom'
           ? (modelInput ? modelInput.value.trim() : '')
           : (activeModel ? activeModel.getAttribute('data-model') : (modelInput ? modelInput.value.trim() : ''));
-        var map = apiKeysMap();
-        map[prov] = keyVal;
-        localStorage.setItem('solver_keys', JSON.stringify(map));
         localStorage.setItem('solver_provider', prov);
         if (prov === 'custom') {
           localStorage.setItem('solver_custom_url', urlInput ? urlInput.value.trim() : '');
           localStorage.setItem('solver_custom_model', chosenModel);
-          localStorage.setItem('solver_custom_key', keyVal);
         } else if (PRESETS[prov]) {
           var allFields = {};
           try { allFields = JSON.parse(localStorage.getItem('solver_preset_fields') || '{}') || {}; } catch (err) {}
@@ -2226,21 +2453,23 @@
           localStorage.setItem('solver_preset_fields', JSON.stringify(allFields));
         }
       } catch (err) {}
+      var totalKeys = providerKeys(prov).length;
       setPanelOpen(panel, false);
-      showToast(keyVal ? ('Збережено: ' + providerDisplayName(prov)) : 'Ключ не вказано — додайте його, щоб отримувати відповіді', 3500, !keyVal);
+      if (keyVal && addedKeys > 0) showToast('Додано ключів: ' + addedKeys + ' · усього: ' + totalKeys, 3000);
+      else if (keyVal && addedKeys === 0) showToast('Ключ уже додано або закороткий (мінімум 8 символів)', 3500, true);
+      else if (totalKeys > 0) showToast('Збережено: ' + providerDisplayName(prov), 3000);
+      else showToast('Ключ не вказано — додайте його, щоб отримувати відповіді', 3500, true);
     });
     if (deleteBtn) deleteBtn.addEventListener('click', function (e) {
       e.stopPropagation();
       var prov2 = panelProvider || selectedProvider();
       try {
-        var map2 = apiKeysMap();
-        delete map2[prov2];
-        localStorage.setItem('solver_keys', JSON.stringify(map2));
+        setProviderKeys(prov2, []);
         if (prov2 === 'custom') localStorage.removeItem('solver_custom_key');
         if (prov2 === 'openrouter') localStorage.removeItem('solver_or_key');
       } catch (err) {}
       refreshSettingsPanel(panel);
-      showToast('Ключ провайдера видалено', 3000);
+      showToast('Усі ключі провайдера видалено', 3000);
     });
     applyGhost();
     applyStarPos();
