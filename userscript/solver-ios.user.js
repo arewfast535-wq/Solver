@@ -625,13 +625,6 @@
           details: 'Попередня Flash-Lite-модель. Теж дає близько 500 запитів на день, добре працює з текстом і скріншотами. Тримайте як запасну, якщо 3.5 Flash-Lite вичерпала ліміт.',
           vision: true, speed: 'Швидка (~1–3 с)', dailyLimit: 500,
           limitLabel: '≈ 500 питань/день'
-        },
-        {
-          id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite',
-          note: 'Стара легка · невеликий ліміт',
-          details: 'Найстаріша з легких Gemini. Стабільна, але слабша за 3.x і має невеликий безкоштовний ліміт (≈20 запитів/день). Використовуйте лише як крайній запасний варіант.',
-          vision: true, speed: 'Швидка (~1–3 с)', dailyLimit: 20,
-          limitLabel: '≈ 20 питань/день'
         }
       ]
     },
@@ -850,7 +843,18 @@
       var all = JSON.parse(localStorage.getItem('solver_preset_fields') || '{}') || {};
       saved = all[prov] || {};
     } catch (e) {}
-    return { url: preset.url, model: saved.model || preset.model };
+    var model = saved.model || preset.model;
+    // Google retired gemini-2.5-* for new keys; migrate saved selection.
+    if (prov === 'gemini' && model === 'gemini-2.5-flash-lite') {
+      model = 'gemini-3.5-flash-lite';
+      try {
+        var fields = JSON.parse(localStorage.getItem('solver_preset_fields') || '{}') || {};
+        fields[prov] = fields[prov] || {};
+        fields[prov].model = model;
+        localStorage.setItem('solver_preset_fields', JSON.stringify(fields));
+      } catch (e2) {}
+    }
+    return { url: preset.url, model: model };
   }
   function useDirectProvider() {
     var prov = selectedProvider();
@@ -1459,9 +1463,13 @@
     var s = String(raw == null ? '' : raw).trim().toLowerCase()
       .replace(/[“”„‟ʼ’`«»]/g, "'")
       .replace(/[−–—]/g, '-')
+      .replace(/½/g, '1/2').replace(/⅓/g, '1/3').replace(/⅔/g, '2/3')
+      .replace(/¼/g, '1/4').replace(/¾/g, '3/4')
       .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]/g, function (ch) { return String('0123456789'['⁰¹²³⁴⁵⁶⁷⁸⁹'.indexOf(ch)]); })
-      .replace(/⁻/g, '-').replace(/⁺/g, '+')
+      .replace(/[₀₁₂₃₄₅₆₇₈₉]/g, function (ch) { return String('0123456789'['₀₁₂₃₄₅₆₇₈₉'.indexOf(ch)]); })
+      .replace(/[⁻₋]/g, '-').replace(/[⁺₊]/g, '+')
       .replace(/[·⋅×]/g, '*')
+      .replace(/÷/g, '/')
       .replace(/\^/g, '')
       .replace(/(\d),(\d)/g, '$1.$2')
       .replace(/\u00a0/g, ' ');
@@ -1667,7 +1675,7 @@
       ? toJoinedText(answer.text)
       : (answer.answer_text !== undefined && answer.answer_text !== null ? toJoinedText(answer.answer_text) : '');
 
-    if (!indexes.length && rawText) {
+    if (rawText) {
       var parts = rawText.split(/\s*(?:•|;|\n)\s*/).map(function (s) { return s.trim(); }).filter(Boolean);
       if (parts.length > 1) {
         var matchedParts = parts.map(function (p) {
@@ -1680,7 +1688,8 @@
           distinctParts[x] = 1;
           return true;
         });
-        if (allMatched) indexes = matchedParts;
+        // Several packed option texts beat a model's stray single index.
+        if (allMatched && indexes.length <= 1) indexes = matchedParts;
       }
       if (!indexes.length) {
         var byText = matchOptionIndexesJS(rawText, options);
@@ -1831,13 +1840,14 @@
     return out;
   }
 
-  function requestProviderCandidate(cand, question, optionTexts, text) {
+  function requestProviderCandidate(cand, question, optionTexts, text, timeoutMs) {
     var prov = cand.prov;
     var cfg = cand.cfg;
     var key = cand.key;
-    var url = cfg.url.slice(-16) === '/chat/completions'
-      ? cfg.url
-      : cfg.url.replace(/\/+$/, '') + '/chat/completions';
+    var cleanBase = String(cfg.url || '').trim().replace(/\/+$/, '');
+    var url = /\/chat\/completions$/i.test(cleanBase)
+      ? cleanBase
+      : cleanBase + '/chat/completions';
     var tp = thinkingParams();
     var body = {
       model: cfg.model,
@@ -1878,9 +1888,10 @@
       if (typeof AbortController !== 'undefined') {
         controller = new AbortController();
         fetchOptions.signal = controller.signal;
+        var perCallMs = Math.max(1000, Math.min(75000, Number(timeoutMs) > 0 ? Number(timeoutMs) : 75000));
         timeoutId = setTimeout(function () {
           try { controller.abort(); } catch (eAbort) {}
-        }, 75000);
+        }, perCallMs);
       }
     } catch (eTimeout) {}
     var requestPromise = fetch(url, fetchOptions).then(function (r) {
@@ -1981,8 +1992,12 @@
         }
         var cand = candidates[idx++];
         if (isPaused(cand.prov, cand.key, cand.cfg.model)) continue;
+        var remainingMs = deadline - Date.now();
+        if (remainingMs <= 500) {
+          return Promise.reject(new Error('all models failed'));
+        }
         attempted++;
-        return requestProviderCandidate(cand, question, optionTexts, text).then(function (ans) {
+        return requestProviderCandidate(cand, question, optionTexts, text, Math.min(75000, remainingMs)).then(function (ans) {
           return ans;
         }).catch(function (err) {
           var now = Date.now();

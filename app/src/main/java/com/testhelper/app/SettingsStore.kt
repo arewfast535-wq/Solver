@@ -311,8 +311,13 @@ object SettingsStore {
 
     fun ownModel(provider: String): String {
         val preset = OwnProviders.byId(provider)
-        return prefsCache.getString(providerPrefKey("own_model", provider), null)
+        val saved = prefsCache.getString(providerPrefKey("own_model", provider), null)
             ?.takeIf { it.isNotBlank() } ?: preset.model
+        val migrated = OwnProviders.migrateModelId(preset.id, saved)
+        if (migrated != saved) {
+            prefsCache.edit().putString(providerPrefKey("own_model", preset.id), migrated).apply()
+        }
+        return migrated
     }
 
     fun setOwnModel(provider: String, value: String) {
@@ -326,12 +331,16 @@ object SettingsStore {
     fun ownBaseUrl(provider: String): String {
         val preset = OwnProviders.byId(provider)
         if (!OwnProviders.isCustom(preset.id)) return preset.baseUrl
-        return prefsCache.getString(providerPrefKey("own_base", provider), null)
+        val raw = prefsCache.getString(providerPrefKey("own_base", provider), null)
             ?.takeIf { it.isNotBlank() } ?: preset.baseUrl
+        return OwnProviders.normalizeCustomBaseUrl(raw)
     }
 
     fun setOwnBaseUrl(provider: String, value: String) {
-        prefsCache.edit().putString(providerPrefKey("own_base", provider), value.trim()).apply()
+        val cleaned = if (OwnProviders.isCustom(provider)) {
+            OwnProviders.normalizeCustomBaseUrl(value)
+        } else value.trim()
+        prefsCache.edit().putString(providerPrefKey("own_base", provider), cleaned).apply()
     }
 
     /** Returns null when no usable own key is configured yet. */

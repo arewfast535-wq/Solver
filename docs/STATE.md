@@ -2,6 +2,30 @@
 
 > Оновлюй цей файл у кінці кожної сесії. На початку сесії читай його разом із `AGENTS.md` та `docs/DECISIONS.md`, а також перевіряй `git status` і `git log --oneline -5`.
 
+## 2026-12-17 — Друга хвиля тестів пресетів: Gemini 3.1 Lite, Groq 24/24, видалення Gemini 2.5, custom URL і дедлайн запитів
+
+- **Що (продовження після `5833faa`):**
+  - **Видалено мертвий пресет Gemini 2.5 Flash-Lite:** Google віддає для нових ключів `404 This model models/gemini-2.5-flash-lite is no longer available to new users` (усі 12 ключів). Каталог Gemini тепер: 3.8 Flash, 3.6 Flash, 3.5 Flash-Lite, 3.1 Flash-Lite. Збережений вибір `gemini-2.5-flash-lite` мігрує на `gemini-3.5-flash-lite` на Android (`OwnProviders.migrateModelId` + `SettingsStore.ownModel`) і iOS (`providerConfig` + запис у `solver_preset_fields`).
+  - **Custom base URL:** виправлено реальний баг iOS — перевірка суфікса `slice(-16)` не збігалась із 17-символьним `/chat/completions`, тому URL, що вже закінчувався на `/chat/completions`, отримував дубль `/chat/completions/chat/completions`. Тепер суфікс перевіряється regex `/\/chat\/completions$/i`. Android `OwnProviders.normalizeCustomBaseUrl` зрізає `/chat/completions` і слеші в `SettingsStore.ownBaseUrl/setOwnBaseUrl` (працює і для `/models`, і для чату). Додано тест `ios_custom_url.mjs` (6/6) і JUnit-тест.
+  - **Дедлайн 90 с тепер обмежує сам in-flight запит:** Android `postOwn` виставляє OkHttp `call.timeout()` на залишок бюджету; iOS `requestProviderCandidate` отримує `min(75 с, залишок)` для `AbortController`. Раніше повільний провайдер можна було чекати 75–110 с на спробу і вдвічі більше на дві спроби.
+  - **iOS кілька відповідей:** якщо модель повернула кілька текстів через `•`/`;` і випадковий один індекс, тексти перемагають (`indexes.length <= 1`); додано Playwright-кейс.
+  - **Нормалізація збігів:** додано субскрипти (`H₂O`↔`H2O`), прості дроби (`½`↔`1/2`), знак `÷`↔`/`.
+  - **«Перевір себе»:** розпізнавання inline-опцій з одним пробілом (`A) 54 B) 56…`); тест.
+- **Живі тести (доступні зараз моделі):**
+  - **Groq (текст, iOS e2e):** Qwen 3.8 27B **24/24**, GPT-OSS 120B **24/24**, GPT-OSS 20B **24/24** (чисті повні прогони після правок).
+  - **Gemini 3.1 Flash-Lite:** iOS e2e **24/24**, Android vision prompt **22/22** (усі в фікстурі), Android «Перевір себе» **11/11**.
+  - **Gemini 3.5 Flash-Lite:** iOS e2e **24/24**, Android vision **22/22**, prep **11/11** (підтверджено раніше).
+  - **Android-фікстури:** vision **65/65** JSON-відповідей (Gemini 3.5 Lite 22, Gemini 3.1 Lite 22, Nemotron 21; 1 не-JSON пропущено; Groq Qwen 22 HTTP 429 пропущено); prep **32/33** + 1 узгоджена помилкова відповідь GPT-OSS 20B (правило м’якого знака), 0 помилок парсера.
+  - **OpenRouter Free Router:** підмножина 10/10 раніше; повний прогін упирається в повільні/недоступні безкоштовні моделі та денний ліміт ключів (2 ключі вже `remaining=0`); обірваний reasoning коректно відхиляється.
+  - **OpenRouter Nemotron 3.5 Super VL free:** 23/24 кейсів підтверджено (позиційна мітка `1` для unlabeled приймається), `ukr_soft_sign` — модель/черга понад 75–95 с, повторний прогін уперся в денний ліміт OpenRouter.
+  - **Заблоковано провайдерами (не код):** Gemma 4 31B/26B free — OpenRouter upstream `429 Provider returned error` / Google AI Studio напряму `503 high demand` (і `400 Thinking level is not supported` для `reasoning_effort`); Gemini 3.8/3.6 Flash — усі 12 ключів `429` денна квота до 10:00 Kyiv 18.12 (3.6 інколи таймаутить); Groq Qwen vision — TPD 200k/день, запит із зображенням просить ~4.1k токенів при залишку <1.5k (текст Qwen повністю пройдено); NVIDIA `qwen/qwen4-35b-a3b` — 429 на 1 запит, натомість `nvidia/nemotron-3.5-super-vl-120b-a12b` через custom **4/4**.
+- **Перевірено локально:**
+  - JUnit: **42/42** (`OptionResolverTest` 33, `ProviderResponseTest` 7, `RealModelFixtureTest` 2 з фікстурами).
+  - Playwright WebKit: `ios_byok_070.mjs` **47/47**, `ios_options_parsing.mjs` **17/17**, `ios_robustness.mjs` **20/20**, `ios_fallback_many.mjs` **4/4**, `ios_custom_url.mjs` **6/6** (разом 94 перевірки).
+  - `node --check` для userscript/worker — OK; `assembleDebug`/`assemblePublic` — OK (фінальна збірка після правок).
+- **Не задеплоєно й не випущено:** версії без змін (Android 2.1.0/10, iOS 0.9.0); деплой/push/реліз — лише після явної команди власника.
+- **Наступні кроки:** після скидання квот (02:00 Kyiv OpenRouter, 10:00 Kyiv Gemini; Groq TPD) повторити Gemma 4 31B/26B free, Gemini 3.8/3.6 Flash, Groq Qwen vision і залишок OpenRouter Free Router. **У робочому дереві є сторонні незакомічені зміни іншої задачі** (`AndroidManifest.xml`, `MainActivity.kt`, `UpdateChecker.kt`, `UpdateDialog.kt`, `UpdateInstaller.kt`, `app/src/debug/`, `app/src/main/res/xml/`, `release.ps1`) — не чіпати й не комітити разом із цими змінами.
+
 ## 2026-12-17 — Тест пресет-моделей, надійний розбір міток/відповідей (цифри, літери, без міток) і виправлення fallback
 
 - **Що:**

@@ -181,6 +181,9 @@ class OptionResolverTest {
         assertEquals(listOf(2), OptionResolver.matchOptionIndexes("2×3", opts))
         assertEquals(listOf(3), OptionResolver.matchOptionIndexes("10^-2", opts))
         assertEquals(listOf(0), OptionResolver.matchOptionIndexes("0,5", listOf("0.5", "1,5")))
+        assertEquals(listOf(0), OptionResolver.matchOptionIndexes("H2O", listOf("H₂O", "CO₂")))
+        assertEquals(listOf(1), OptionResolver.matchOptionIndexes("1/2", listOf("¼", "½", "¾")))
+        assertEquals(listOf(0), OptionResolver.matchOptionIndexes("6/3", listOf("6 ÷ 3", "6 + 3")))
     }
 
     @Test
@@ -402,11 +405,46 @@ class OptionResolverTest {
         val r4 = AiClient.parseTextQuestionResult("""{"letters":["A","C"],"text":"2 • 4"}""", qMulti)!!
         assertEquals("A, C", r4.letter)
 
+        val qInline = "Скільки буде 7 × 8? A) 54 B) 56 C) 64 D) 48"
+        val rInline = AiClient.parseTextQuestionResult("""{"letter":"Б","text":"56"}""", qInline)!!
+        assertEquals("B", rInline.letter)
+
         val r5 = AiClient.parseTextQuestionResult(
             """{"letter":"Б","text":"11"}""",
             "Яке число є простим?\n9\n11\n15\n21"
         )!!
         assertEquals("Б", r5.letter)
+    }
+
+    @Test
+    fun migratesRetiredGemini25ModelAndDropsItFromPresets() {
+        assertTrue(OwnProviders.presetModels("gemini").none { it.id == "gemini-2.5-flash-lite" })
+        assertEquals(
+            "gemini-3.5-flash-lite",
+            OwnProviders.migrateModelId("gemini", "gemini-2.5-flash-lite")
+        )
+        assertEquals("gemini-3.8-flash", OwnProviders.migrateModelId("gemini", "gemini-3.8-flash"))
+        assertEquals("gemini-2.5-flash-lite", OwnProviders.migrateModelId("custom", "gemini-2.5-flash-lite"))
+    }
+
+    @Test
+    fun normalizesCustomProviderBaseUrlsWithFullChatEndpoint() {
+        assertEquals(
+            "https://api.example.com/v1",
+            OwnProviders.normalizeCustomBaseUrl("https://api.example.com/v1/chat/completions")
+        )
+        assertEquals(
+            "https://api.example.com/v1",
+            OwnProviders.normalizeCustomBaseUrl("  https://api.example.com/v1/chat/completions/  ")
+        )
+        assertEquals(
+            "https://api.example.com/v1",
+            OwnProviders.normalizeCustomBaseUrl("https://api.example.com/v1/")
+        )
+        assertEquals(
+            "https://api.example.com/v1",
+            OwnProviders.normalizeCustomBaseUrl("https://api.example.com/v1")
+        )
     }
 
     @Test

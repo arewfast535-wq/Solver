@@ -163,15 +163,21 @@ object OptionResolver {
         var s = raw.trim().lowercase()
         s = s.replace(Regex("[“”„‟ʼ’`«»]"), "'")
         s = s.replace('−', '-').replace('–', '-').replace('—', '-')
+        s = s.replace("½", "1/2").replace("⅓", "1/3").replace("⅔", "2/3")
+            .replace("¼", "1/4").replace("¾", "3/4")
         val sup = "⁰¹²³⁴⁵⁶⁷⁸⁹"
+        val sub = "₀₁₂₃₄₅₆₇₈₉"
         val out = StringBuilder(s.length)
         for (ch in s) {
             val si = sup.indexOf(ch)
+            val bi = sub.indexOf(ch)
             when {
                 si >= 0 -> out.append(('0' + si))
-                ch == '⁻' -> out.append('-')
-                ch == '⁺' -> out.append('+')
+                bi >= 0 -> out.append(('0' + bi))
+                ch == '⁻' || ch == '₋' -> out.append('-')
+                ch == '⁺' || ch == '₊' -> out.append('+')
                 ch == '·' || ch == '⋅' || ch == '×' -> out.append('*')
+                ch == '÷' -> out.append('/')
                 ch == '^' -> {}
                 else -> out.append(ch)
             }

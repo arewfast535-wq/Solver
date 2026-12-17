@@ -124,16 +124,6 @@ object OwnProviders {
                     speed = "Швидка (~1–3 с)",
                     dailyLimit = 500,
                     limitLabel = GEMINI_LITE_LIMIT
-                ),
-                OwnModel(
-                    id = "gemini-2.5-flash-lite",
-                    label = "Gemini 2.5 Flash-Lite",
-                    note = "Стара легка · невеликий ліміт",
-                    details = "Найстаріша з легких Gemini. Стабільна, але слабша за 3.x і має невеликий безкоштовний ліміт (≈20 запитів/день). Використовуйте лише як крайній запасний варіант.",
-                    vision = true,
-                    speed = "Швидка (~1–3 с)",
-                    dailyLimit = 20,
-                    limitLabel = "≈ 20 питань/день"
                 )
             ),
             note = "Ключ безкоштовний у Google AI Studio. Gemini — найкращий вибір для скріншотів: читає формули й український текст.",
@@ -253,6 +243,31 @@ object OwnProviders {
         presets.firstOrNull { it.id == id } ?: presets.first { it.id == DEFAULT_ID }
 
     fun isCustom(id: String): Boolean = id == CUSTOM
+
+    /**
+     * Google retired gemini-2.5-* for new API keys (404 "no longer available").
+     * Users who had it selected are moved to the current Flash-Lite model.
+     */
+    fun migrateModelId(providerId: String, model: String): String {
+        val m = model.trim()
+        if (providerId == "gemini" && m == "gemini-2.5-flash-lite") {
+            return "gemini-3.5-flash-lite"
+        }
+        return m
+    }
+
+    /**
+     * Users often paste the full OpenAI-compatible chat URL into «Інший»
+     * (…/v1/chat/completions) instead of the base URL. Strip the suffix and
+     * trailing slashes so both /models and /chat/completions are built right.
+     */
+    fun normalizeCustomBaseUrl(raw: String): String {
+        var u = raw.trim().trimEnd('/')
+        if (u.endsWith("/chat/completions", ignoreCase = true)) {
+            u = u.dropLast("/chat/completions".length).trimEnd('/')
+        }
+        return u
+    }
 
     fun isPreset(id: String): Boolean = presets.any { it.id == id && it.id != CUSTOM }
 

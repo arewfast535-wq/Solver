@@ -300,7 +300,8 @@ object AiClient {
      */
     private fun postOwn(
         cfg: OwnProviderConfig,
-        bodyJson: String
+        bodyJson: String,
+        budgetMs: Long = 110_000L
     ): String {
         val body = JSONObject(bodyJson)
         body.put("model", cfg.model)
@@ -345,7 +346,14 @@ object AiClient {
             builder.header("X-Title", "Solver")
         }
         SettingsStore.ownMarkRequest(cfg.id, cfg.model)
-        ownHttp.newCall(builder.build()).execute().use { response ->
+        val call = ownHttp.newCall(builder.build())
+        try {
+            // Cap the in-flight request by the remaining fallback budget so a
+            // hanging provider cannot stretch one solve far past 90 seconds.
+            call.timeout().timeout(budgetMs.coerceIn(1000L, 110_000L), TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+        }
+        call.execute().use { response ->
             val text = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 val nowMs = System.currentTimeMillis()
@@ -653,7 +661,9 @@ object AiClient {
             attempts++
             try {
                 paceRequests(250)
-                val parsed = postOwn(cfg, bodyJson)
+                val remainingMs = deadline - System.currentTimeMillis()
+                if (remainingMs <= 500L) break
+                val parsed = postOwn(cfg, bodyJson, remainingMs)
                 if (!accept(parsed)) {
                     sawHttp = true
                     continue
@@ -888,7 +898,7 @@ object AiClient {
     /** Finds visible option labels written in the question text ("A) ...", "1. ..."). */
     internal fun extractQuestionOptionInfo(question: String): OptionLabelInfo? {
         val re = Regex(
-            "(?:^|[\\n\\r]|[:;,|]\\s*|[ \\t]{2,})(?:\\(([A-Za-zА-Яа-яІЇЄҐ]|[0-9]{1,2})\\)|([A-Za-zА-Яа-яІЇЄҐ]|[0-9]{1,2})\\s*[\\)\\.:])\\s+\\S"
+            "(?:^|[\\n\\r]|[:;,|]\\s*|[ \\t]+)(?:\\(([A-Za-zА-Яа-яІЇЄҐ]|[0-9]{1,2})\\)|([A-Za-zА-Яа-яІЇЄҐ]|[0-9]{1,2})\\s*[\\)\\.:])\\s+\\S"
         )
         val letters = mutableListOf<String>()
         val numbers = mutableListOf<String>()
