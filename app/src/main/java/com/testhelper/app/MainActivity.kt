@@ -2328,7 +2328,7 @@ private fun SettingsScreen(
                 shape = RoundedCornerShape(15.dp),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Coral)
             ) {
-                Text(if (ownCfg != null) "Змінити ключ" else "Додати ключ", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(if (ownCfg != null) "Модель і ключ" else "Додати ключ", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             }
         }
 
