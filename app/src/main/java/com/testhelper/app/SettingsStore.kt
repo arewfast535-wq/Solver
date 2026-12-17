@@ -301,6 +301,116 @@ object SettingsStore {
 
     fun hasOwnProvider(): Boolean = ownProviderConfig() != null
 
+    // --- Local free-quota tracking (per provider, per provider-local day) ---
+
+    private fun quotaPrefKey(provider: String, model: String): String =
+        "quota_" + OwnProviders.byId(provider).id + "_" + model.hashCode()
+
+    /**
+     * Daily request counter paid by the app for a provider/model. The day key
+     * follows the provider's own reset timezone (Gemini: Pacific,
+     * Groq/OpenRouter: UTC), so the counter starts from zero exactly when the
+     * provider's limit does.
+     */
+    private fun loadQuota(provider: String, model: String): Pair<String, Int> {
+        val saved = prefsCache.getString(quotaPrefKey(provider, model), "") ?: ""
+        val today = OwnProviders.quotaDayKey(provider)
+        val parts = saved.split('|')
+        val day = parts.getOrNull(0) ?: ""
+        val used = parts.getOrNull(1)?.toIntOrNull() ?: 0
+        return if (day == today) day to used else today to 0
+    }
+
+    fun ownUsedToday(provider: String, model: String): Int = loadQuota(provider, model).second
+
+    fun ownMarkRequest(provider: String, model: String) {
+        try {
+            val (day, used) = loadQuota(provider, model)
+            prefsCache.edit().putString(quotaPrefKey(provider, model), "$day|${used + 1}").apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun ownResetUsed(provider: String, model: String) {
+        prefsCache.edit().remove(quotaPrefKey(provider, model)).apply()
+    }
+
+    /** Last successful response time per provider (for "відповіла о HH:mm"). */
+    private fun lastModelOkKey(provider: String, model: String): String =
+        "last_ok_" + OwnProviders.byId(provider).id + "_" + model.hashCode()
+
+    fun ownLastAnswerMs(provider: String, model: String): Long =
+        prefsCache.getLong(lastModelOkKey(provider, model), 0L)
+
+    fun setOwnLastAnswerMs(provider: String, model: String, value: Long) {
+        prefsCache.edit().putLong(lastModelOkKey(provider, model), value).apply()
+    }
+
+    /**
+     * Live remaining quota reported by the provider itself (OpenRouter
+     * `/api/v1/key` → `free_model_daily_requests`). Stored per key hash so a
+     * different key never shows another key's counter.
+     */
+    private fun liveQuotaKey(provider: String, key: String): String =
+        "live_quota_" + OwnProviders.byId(provider).id + "_" + key.hashCode()
+
+    fun ownLiveQuota(provider: String, key: String): OwnQuota? {
+        val raw = prefsCache.getString(liveQuotaKey(provider, key), "") ?: ""
+        val parts = raw.split('|')
+        if (parts.size < 4) return null
+        val used = parts[0].toIntOrNull() ?: return null
+        val limit = parts[1].toIntOrNull() ?: return null
+        val remaining = parts[2].toIntOrNull() ?: return null
+        val at = parts[3].toLongOrNull() ?: 0L
+        if (System.currentTimeMillis() - at > 30 * 60 * 1000L) return null
+        return OwnQuota(used = used, limit = limit, remaining = remaining)
+    }
+
+    fun setOwnLiveQuota(provider: String, key: String, q: OwnQuota) {
+        prefsCache.edit().putString(
+            liveQuotaKey(provider, key),
+            "${q.used}|${q.limit}|${q.remaining}|${System.currentTimeMillis()}"
+        ).apply()
+    }
+
+    fun ownLiveQuotaAtMs(provider: String, key: String): Long {
+        val raw = prefsCache.getString(liveQuotaKey(provider, key), "") ?: ""
+        return raw.split('|').getOrNull(3)?.toLongOrNull() ?: 0L
+    }
+
+    // --- Per-model request limit for the rate-limit pause ---
+
+    /** "provider|model" → epoch ms until which this model is paused. */
+    private fun pausePrefKey(provider: String, model: String): String =
+        "model_paused_" + OwnProviders.byId(provider).id + "_" + model.hashCode()
+
+    fun ownModelPausedUntil(provider: String, model: String): Long =
+        prefsCache.getLong(pausePrefKey(provider, model), 0L)
+
+    fun setOwnModelPausedUntil(provider: String, model: String, untilMs: Long) {
+        prefsCache.edit().putLong(pausePrefKey(provider, model), untilMs).apply()
+    }
+
+    fun clearOwnModelPause(provider: String, model: String) {
+        prefsCache.edit().remove(pausePrefKey(provider, model)).apply()
+    }
+
+    // --- Per-key long pause (e.g. OpenRouter free daily limit hit) ---
+
+    private fun keyPausePrefKey(provider: String): String =
+        "key_paused_" + OwnProviders.byId(provider).id
+
+    fun ownKeyPausedUntil(provider: String): Long =
+        prefsCache.getLong(keyPausePrefKey(provider), 0L)
+
+    fun setOwnKeyPausedUntil(provider: String, untilMs: Long) {
+        prefsCache.edit().putLong(keyPausePrefKey(provider), untilMs).apply()
+    }
+
+    fun clearOwnKeyPause(provider: String) {
+        prefsCache.edit().remove(keyPausePrefKey(provider)).apply()
+    }
+
     var themeDark: Boolean
         get() = prefsCache.getBoolean("theme_dark", false)
         set(value) = prefsCache.edit().putBoolean("theme_dark", value).apply()

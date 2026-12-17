@@ -2382,8 +2382,19 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
     var showKey by remember { mutableStateOf(false) }
     var checkMessage by remember { mutableStateOf("") }
     var checking by remember { mutableStateOf(false) }
+    var expandedModel by remember(provider) { mutableStateOf<String?>(null) }
+    var quotaMessage by remember { mutableStateOf("") }
+    var quotaBusy by remember { mutableStateOf(false) }
+    var clockTick by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000)
+            clockTick = System.currentTimeMillis()
+        }
+    }
     val preset = OwnProviders.byId(provider)
     val cfgNow = SettingsStore.ownProviderConfig()
+    val selectedModel = OwnProviders.findModel(provider, model)
 
     fun edited() {
         checkMessage = ""
@@ -2453,6 +2464,8 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                             SettingsStore.ownProvider = item.id
                             showKey = false
                             checkMessage = ""
+                            expandedModel = null
+                            quotaMessage = ""
                         }
                     }
                 }
@@ -2480,7 +2493,8 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                 )
                 preset.models.forEach { item ->
                     val selected = model == item.id
-                    Row(
+                    val expanded = expandedModel == item.id
+                    Column(
                         Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(15.dp))
@@ -2490,33 +2504,83 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                                 if (selected) Coral.copy(alpha = 0.7f) else p.stroke,
                                 RoundedCornerShape(15.dp)
                             )
-                            .clickable {
-                                model = item.id
-                                SettingsStore.setOwnModel(provider, item.id)
-                                edited()
-                            }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(item.label, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.ink)
-                            Text(item.note, fontSize = 11.sp, lineHeight = 14.sp, color = p.muted)
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    model = item.id
+                                    SettingsStore.setOwnModel(provider, item.id)
+                                    edited()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(item.label, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.ink)
+                                Text(item.note, fontSize = 11.sp, lineHeight = 14.sp, color = p.muted)
+                            }
+                            if (item.free) {
+                                Text(
+                                    "Безкоштовно",
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ReadyGreen,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(ReadyGreen.copy(alpha = 0.12f))
+                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                )
+                            }
+                            if (selected) {
+                                Spacer(Modifier.width(6.dp))
+                                Text("✓", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Coral)
+                            }
                         }
-                        if (item.free) {
-                            Text(
-                                "Безкоштовно",
-                                fontSize = 9.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = ReadyGreen,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(ReadyGreen.copy(alpha = 0.12f))
-                                    .padding(horizontal = 7.dp, vertical = 3.dp)
-                            )
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(start = 8.dp, end = 12.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = { expandedModel = if (expanded) null else item.id },
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.heightIn(min = 30.dp)
+                            ) {
+                                Text(
+                                    if (expanded) "Згорнути" else "Детальніше",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Coral
+                                )
+                            }
+                            Spacer(Modifier.weight(1f))
+                            Text(OwnProviders.limitText(item), fontSize = 10.sp, color = p.muted)
                         }
-                        if (selected) {
-                            Spacer(Modifier.width(6.dp))
-                            Text("✓", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Coral)
+                        if (expanded) {
+                            Column(
+                                Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text(item.details, fontSize = 11.5.sp, lineHeight = 16.sp, color = p.body)
+                                Text(
+                                    "Скріншоти: ${OwnProviders.visionText(item)} · Швидкість: ${item.speed.ifBlank { "—" }}",
+                                    fontSize = 11.sp,
+                                    color = p.muted
+                                )
+                                Text(
+                                    "Безкоштовний ліміт: ${OwnProviders.limitText(item)}",
+                                    fontSize = 11.sp,
+                                    color = p.muted
+                                )
+                                Text(
+                                    OwnProviders.resetText(provider, clockTick),
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    color = p.muted
+                                )
+                            }
                         }
                     }
                 }
@@ -2578,6 +2642,107 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                     ),
                     shape = RoundedCornerShape(16.dp)
                 )
+            }
+        }
+
+        InfoCard {
+            Text("Ліміти й залишок", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
+            if (selectedModel != null) {
+                Text(
+                    "${selectedModel.label} · ${OwnProviders.limitText(selectedModel)}",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = p.body
+                )
+            } else if (OwnProviders.isCustom(provider)) {
+                Text(
+                    "Ліміти залежать від вашого провайдера",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = p.body
+                )
+            }
+            val usedToday = SettingsStore.ownUsedToday(provider, model)
+            Text(
+                "Сьогодні з цього телефону: $usedToday запитів",
+                fontSize = 12.sp,
+                color = p.body
+            )
+            val liveQuota = if (provider == "openrouter" && key.isNotBlank()) {
+                SettingsStore.ownLiveQuota(provider, key)
+            } else null
+            if (liveQuota != null) {
+                val atMs = SettingsStore.ownLiveQuotaAtMs(provider, key)
+                val atText = if (atMs > 0) SimpleDateFormat("HH:mm", Locale("uk")).format(Date(atMs)) else ""
+                Text(
+                    "OpenRouter зараз: залишилось ${liveQuota.remaining} із ${liveQuota.limit} безкоштовних запитів" +
+                        (if (atText.isNotBlank()) " (оновлено о $atText)" else ""),
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (liveQuota.remaining > 0) ReadyGreen else PauseAmber
+                )
+            }
+            if (selectedModel != null && selectedModel.dailyLimit > 0) {
+                val approxLeft = (selectedModel.dailyLimit - usedToday).coerceAtLeast(0)
+                Text(
+                    "Орієнтовно залишилось ~$approxLeft питань на сьогодні (ліміт ~${selectedModel.dailyLimit}/день; рахуються лише запити з цього телефону).",
+                    fontSize = 11.5.sp,
+                    lineHeight = 15.sp,
+                    color = p.muted
+                )
+            }
+            val pausedUntil = if (model.isNotBlank()) SettingsStore.ownModelPausedUntil(provider, model) else 0L
+            if (pausedUntil > clockTick) {
+                val untilText = SimpleDateFormat("HH:mm", Locale("uk")).format(Date(pausedUntil))
+                Text(
+                    "Ліміт вичерпано. Наступна спроба — після $untilText (через ${OwnProviders.formatDuration(pausedUntil - clockTick)}). Можна вибрати іншу модель.",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = p.coralDeep
+                )
+            }
+            val resetLine = OwnProviders.resetText(provider, clockTick)
+            if (resetLine.isNotBlank()) {
+                Text(resetLine, fontSize = 11.5.sp, lineHeight = 15.sp, color = p.muted)
+            }
+            if (preset.quotaNote.isNotBlank()) {
+                Text(preset.quotaNote, fontSize = 11.5.sp, lineHeight = 15.sp, color = p.muted)
+            }
+            if (provider == "openrouter") {
+                OutlinedButton(
+                    onClick = {
+                        val cfg = SettingsStore.ownProviderConfig()
+                        if (cfg == null) {
+                            quotaMessage = "Спочатку вкажіть ключ і модель"
+                            return@OutlinedButton
+                        }
+                        quotaBusy = true
+                        quotaMessage = ""
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) { AiClient.refreshQuota(cfg) }
+                            quotaMessage = res
+                            quotaBusy = false
+                        }
+                    },
+                    enabled = !quotaBusy,
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Coral)
+                ) {
+                    Text(
+                        if (quotaBusy) "Оновлюю…" else "Оновити залишок OpenRouter",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                if (quotaMessage.isNotBlank()) {
+                    Text(
+                        quotaMessage,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (quotaMessage.startsWith("OpenRouter:")) ReadyGreen else p.coralDeep
+                    )
+                }
             }
         }
 

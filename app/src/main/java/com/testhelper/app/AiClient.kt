@@ -210,7 +210,46 @@ object AiClient {
     private fun hasProviderKey(): Boolean =
         SettingsStore.ownProviderConfig() != null
 
-    private class OwnKeyHttpException(val code: Int, val detail: String) : Exception("own key http $code")
+    private class OwnKeyHttpException(
+        val code: Int,
+        val detail: String,
+        val untilMs: Long = 0L,
+        val retryAfterMs: Long = 0L
+    ) : Exception("own key http $code")
+
+    /** Parses Retry-After seconds or OpenRouter's X-RateLimit-Reset (epoch ms). */
+    private fun retryAfterFromHeaders(headers: okhttp3.Headers, nowMs: Long): Long {
+        val reset = headers["X-RateLimit-Reset"]?.trim()?.toLongOrNull()
+        if (reset != null && reset > nowMs) return reset - nowMs
+        val retry = headers["Retry-After"]?.trim()?.toLongOrNull()
+        if (retry != null && retry > 0) return retry * 1000L
+        return 0L
+    }
+
+    /** Residual provider body hints for a 429 (Gemini/OpenRouter include retry delay in text). */
+    private fun retryDelayFromBody(body: String): Long {
+        val patterns = listOf(
+            Regex("\"retryDelay\"\\s*:\\s*\"(\\d+(?:\\.\\d+)?)s\""),
+            Regex("retry in (\\d+(?:\\.\\d+)?)s", RegexOption.IGNORE_CASE),
+            Regex("\"retry_after\"\\s*:\\s*(\\d+)")
+        )
+        for (re in patterns) {
+            val m = re.find(body) ?: continue
+            val sec = m.groupValues[1].toDoubleOrNull() ?: continue
+            if (sec > 0) return (sec * 1000.0).toLong()
+        }
+        return 0L
+    }
+
+    /** Pause length when a provider answers 429 without a reset header or body hint. */
+    private fun fallbackRateLimitPauseMs(code: Int, nowMs: Long, providerId: String): Long {
+        if (code == 429) {
+            val next = OwnProviders.nextQuotaResetMs(providerId, nowMs)
+            return if (next != null) next - nowMs else 60_000L
+        }
+        if (code == 402) return 30 * 60 * 1000L
+        return 0L
+    }
 
     /**
      * Direct call to a user's OpenAI-compatible provider. The response is the
@@ -257,10 +296,21 @@ object AiClient {
             builder.header("HTTP-Referer", "https://solver.arewfast535.workers.dev")
             builder.header("X-Title", "Solver")
         }
+        SettingsStore.ownMarkRequest(cfg.id, cfg.model)
         ownHttp.newCall(builder.build()).execute().use { response ->
             val text = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                throw OwnKeyHttpException(response.code, text.take(220))
+                val nowMs = System.currentTimeMillis()
+                var retryAfterMs = retryAfterFromHeaders(response.headers, nowMs)
+                if (retryAfterMs <= 0 && response.code == 429) {
+                    retryAfterMs = retryDelayFromBody(text)
+                }
+                val pauseUntil = if (retryAfterMs > 0 && (response.code == 429 || response.code == 402)) {
+                    (nowMs + retryAfterMs).coerceAtMost(nowMs + 24 * 60 * 60 * 1000L)
+                } else {
+                    nowMs + fallbackRateLimitPauseMs(response.code, nowMs, cfg.id)
+                }
+                throw OwnKeyHttpException(response.code, text.take(220), pauseUntil, retryAfterMs)
             }
             captureUsage(text)
             val content = extractContent(text)
@@ -272,18 +322,79 @@ object AiClient {
     /**
      * Provider errors must stay understandable: there is no server fallback
      * that could hide them, so the user has to know whether the key, the
-     * model or the limit is the problem.
+     * model or the limit is the problem. [resetHintMs] is the pause time when
+     * the provider told us how long to wait (429 with reset/retry info).
      */
-    private fun ownErrorMessage(e: OwnKeyHttpException): String = when (e.code) {
+    private fun ownErrorMessage(cfg: OwnProviderConfig, e: OwnKeyHttpException): String = when (e.code) {
         401 -> "Ключ не підходить. Перевірте його в Налаштуваннях → «Свій API-ключ»."
         402 -> "На ключі закінчилися кошти або ліміт. Перевірте баланс у провайдера."
         403 -> "Провайдер відхилив запит (403). Перевірте ключ і доступ до вибраної моделі."
         404 -> "Модель не знайдена. Перевірте ID моделі в Налаштуваннях."
-        429 -> "Ліміт провайдера вичерпано. Зачекайте або виберіть іншу модель."
+        429 -> buildString {
+            append("Ліміт провайдера вичерпано. Зачекайте або виберіть іншу модель. ")
+            val wait = e.untilMs - System.currentTimeMillis()
+            if (wait > 0) {
+                append("Наступна спроба — о ${OwnProviders.clockText(e.untilMs)} (через ${OwnProviders.formatDuration(wait)}).")
+            } else {
+                append(OwnProviders.resetHint(cfg.id))
+            }
+        }.trim()
         400 -> "Провайдер відхилив запит (400). Перевірте модель і ключ."
         500, 502, 503, 504 -> "Провайдер тимчасово недоступний. Спробуйте ще раз."
         else -> "Провайдер відповів помилкою ${e.code}. Спробуйте ще раз."
     }
+
+    /**
+     * OpenRouter reports the exact free-model request counter per key
+     * (`free_model_daily_requests` in GET /api/v1/key). Refresh it after a
+     * successful call; any error is ignored (it is only supplementary info).
+     */
+    private fun refreshOpenRouterQuota(cfg: OwnProviderConfig) {
+        try {
+            val base = cfg.baseUrl.trimEnd('/')
+            val request = Request.Builder()
+                .url(base + "/key")
+                .header("Authorization", "Bearer ${cfg.key}")
+                .header("User-Agent", userAgent())
+                .get()
+                .build()
+            ownHttp.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) return@use
+                val data = JSONObject(text).optJSONObject("data") ?: return@use
+                val quota = data.optJSONObject("free_model_daily_requests") ?: return@use
+                val used = quota.optInt("used", 0)
+                val limit = quota.optInt("limit", 0)
+                val remaining = quota.optInt("remaining", 0)
+                if (limit > 0) {
+                    SettingsStore.setOwnLiveQuota(
+                        cfg.id, cfg.key,
+                        OwnQuota(used = used, limit = limit, remaining = remaining)
+                    )
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * "Оновити" button in settings: asks the provider how much free quota is
+     * left right now. OpenRouter answers with exact numbers; other providers
+     * do not expose this over API, so their text relies on local counting.
+     */
+    fun refreshQuota(cfg: OwnProviderConfig): String {
+        val host = try { java.net.URI(cfg.baseUrl.trimEnd('/') + "/chat/completions").host.orEmpty() } catch (_: Exception) { "" }
+        if (host.contains("openrouter.ai")) {
+            refreshOpenRouterQuota(cfg)
+            val q = SettingsStore.ownLiveQuota(cfg.id, cfg.key)
+            if (q != null) {
+                return "OpenRouter: залишилось ${q.remaining} із ${q.limit} безкоштовних запитів на сьогодні (використано ${q.used})."
+            }
+            return "Не вдалося отримати залишок від OpenRouter. Перевірте ключ та інтернет."
+        }
+        return "Цей провайдер не показує залишок ліміту через API. Точні ліміти — у кабінеті провайдера; Solver рахує ваші запити приблизно."
+    }
+
 
     /**
      * "Перевірити ключ" in settings. First tries the free /models endpoint;
@@ -383,13 +494,27 @@ object AiClient {
                 "Додайте свій API-ключ: Налаштування → «Свій API-ключ». " +
                     "Gemini, Groq і OpenRouter мають безкоштовні моделі."
             )
+        val nowMs = System.currentTimeMillis()
+        val pausedUntil = SettingsStore.ownModelPausedUntil(own.id, own.model)
+        if (pausedUntil > nowMs) {
+            val wait = OwnProviders.formatDuration(pausedUntil - nowMs)
+            val until = OwnProviders.clockText(pausedUntil)
+            throw AiException("Модель тимчасово на паузі через ліміт. Спробуйте іншу модель або зачекайте $wait (до $until).")
+        }
         val parsed = try {
             paceRequests(250)
             postOwn(own, bodyJson)
         } catch (e: AiException) {
             throw e
         } catch (e: OwnKeyHttpException) {
-            throw AiException(ownErrorMessage(e))
+            if (e.code == 429 && e.untilMs > nowMs) {
+                SettingsStore.setOwnModelPausedUntil(own.id, own.model, e.untilMs)
+                SettingsStore.setOwnLastAnswerMs(own.id, own.model, 0L)
+                if (e.untilMs > nowMs + 40 * 60 * 1000L) {
+                    SettingsStore.setOwnKeyPausedUntil(own.id, e.untilMs)
+                }
+            }
+            throw AiException(ownErrorMessage(own, e))
         } catch (_: java.net.SocketTimeoutException) {
             throw AiException("Провайдер не відповів вчасно. Перевірте інтернет і спробуйте ще раз.")
         } catch (_: Exception) {
@@ -397,6 +522,12 @@ object AiClient {
         }
         if (!accept(parsed)) {
             throw AiException("Провайдер повернув неочікувану відповідь. Перевірте модель або спробуйте ще раз.")
+        }
+        SettingsStore.setOwnLastAnswerMs(own.id, own.model, System.currentTimeMillis())
+        SettingsStore.clearOwnModelPause(own.id, own.model)
+        SettingsStore.clearOwnKeyPause(own.id)
+        if (own.providerCode == 72) {
+            refreshOpenRouterQuota(own)
         }
         return parsed
     }

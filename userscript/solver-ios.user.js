@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.7.0
+// @version      0.8.0
 // @description  Плаваюча кнопка на сторінці тесту: читає питання і варіанти зі сторінки та показує літеру правильної відповіді. Працює на вашому API-ключі.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -26,7 +26,7 @@
   var SOLVER_TOKEN = '';
   // Має збігатися з @version у шапці: сервер показує цю версію в адмінці й
   // може заблокувати старі скрипти, вимагаючи перевстановити актуальний.
-  var SCRIPT_VERSION = '0.7.0';
+  var SCRIPT_VERSION = '0.8.0';
 
   // Anonymous usage statistics (same dashboard as Android): a random install
   // id kept in localStorage, install/daily-open pings. No question contents
@@ -583,9 +583,10 @@
 
   // ---- Own API key (BYOK): all answers use the user's provider ----
   // Ready presets: Gemini, Groq, OpenRouter. Each lists free models that work
-  // for school screenshots and text questions. "custom" covers any other
-  // OpenAI-compatible API (base URL + model id + key). There is no server
-  // provider pool anymore.
+  // for school screenshots and text questions, with short notes, detailed
+  // descriptions, approximate daily limits and reset times. "custom" covers
+  // any other OpenAI-compatible API (base URL + model id + key). There is no
+  // server provider pool anymore.
   var DEFAULT_PROVIDER = 'gemini';
   var PRESETS = {
     gemini: {
@@ -593,11 +594,45 @@
       model: 'gemini-3.8-flash',
       label: 'Ключ Google Gemini',
       keyUrl: 'https://aistudio.google.com/apikey',
+      resetTz: 'America/Los_Angeles',
+      resetLabel: '00:00 за тихоокеанським часом (PT)',
+      quotaNote: 'Google показує точні ліміти для вашого проєкту в AI Studio — вони можуть відрізнятися від орієнтовних. Ліміт діє на проєкт, а не на окремий ключ.',
       models: [
-        { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', note: 'Найрозумніша · читає скріншоти' },
-        { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash', note: 'Швидка й стабільна' },
-        { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite', note: 'Легка · багато запитів' },
-        { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite', note: 'Запасна легка модель' }
+        {
+          id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash',
+          note: 'Найрозумніша Flash · найкраща для скріншотів',
+          details: 'Флагманська Flash-модель Google 2026 року. Найкраще серед Gemini розуміє скріншоти тестів: формули, дроби, степені, таблиці й український текст. Сильна в математиці, мові й логіці. На безкоштовному плані має найменший денний ліміт серед Gemini, тому це вибір для точності, а не для довгого тесту.',
+          vision: true, speed: 'Середня (~2–5 с)', dailyLimit: 0,
+          limitLabel: '≈ 20–500 питань/день залежно від проєкту'
+        },
+        {
+          id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash',
+          note: 'Попередня Flash · швидка й стабільна',
+          details: 'Попереднє покоління Flash-моделі. Майже така сама точна на скріншотах, як 3.8 Flash, але трохи швидша й стабільніша на простих тестах. Гарний запасний варіант, якщо 3.8 Flash вичерпала денний ліміт або недоступна на ключі.',
+          vision: true, speed: 'Середня (~2–5 с)', dailyLimit: 0,
+          limitLabel: '≈ 20–500 питань/день залежно від проєкту'
+        },
+        {
+          id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite',
+          note: 'Легка · до 500 питань/день',
+          details: 'Економна Flash-Lite-модель Google. Швидко відповідає, добре читає скріншоти й український текст, а на безкоштовному плані дає приблизно 500 запитів на день — у 25 разів більше за Flash. Найкраща для щоденної практики й довгих тестів; на дуже складних задачах може помилятися частіше за 3.8 Flash.',
+          vision: true, speed: 'Швидка (~1–3 с)', dailyLimit: 500,
+          limitLabel: '≈ 500 питань/день'
+        },
+        {
+          id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite',
+          note: 'Легка · 500 питань/день · запасна',
+          details: 'Попередня Flash-Lite-модель. Теж дає близько 500 запитів на день, добре працює з текстом і скріншотами. Тримайте як запасну, якщо 3.5 Flash-Lite вичерпала ліміт.',
+          vision: true, speed: 'Швидка (~1–3 с)', dailyLimit: 500,
+          limitLabel: '≈ 500 питань/день'
+        },
+        {
+          id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite',
+          note: 'Стара легка · невеликий ліміт',
+          details: 'Найстаріша з легких Gemini. Стабільна, але слабша за 3.x і має невеликий безкоштовний ліміт (≈20 запитів/день). Використовуйте лише як крайній запасний варіант.',
+          vision: true, speed: 'Швидка (~1–3 с)', dailyLimit: 20,
+          limitLabel: '≈ 20 питань/день'
+        }
       ]
     },
     groq: {
@@ -605,10 +640,31 @@
       model: 'qwen/qwen3.8-27b',
       label: 'Ключ Groq',
       keyUrl: 'https://console.groq.com/keys',
+      resetTz: 'UTC',
+      resetLabel: '00:00 UTC',
+      quotaNote: 'Ліміт безкоштовного плану Groq спільний для всіх ключів одного акаунта: ≈10 запитів/хв, ≈100/день на модель, 8 000 токенів/хв.',
       models: [
-        { id: 'qwen/qwen3.8-27b', label: 'Qwen 3.8 27B', note: 'Бачить скріншоти · дуже швидка' },
-        { id: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B', note: 'Сильний текст' },
-        { id: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B', note: 'Найшвидший текст' }
+        {
+          id: 'qwen/qwen3.8-27b', label: 'Qwen 3.8 27B',
+          note: 'Бачить скріншоти · дуже швидка',
+          details: 'Мультимодальна модель Alibaba (27B) на серверах Groq. Єдина безкоштовна модель Groq, яка читає зображення, тому для скріншотів підходить саме вона. Відповідає дуже швидко (зазвичай 1–3 с), добре дає раду з математикою й текстом середньої складності. Безкоштовний план: ≈100 питань/день і 8 000 токенів/хв — одне фото «зʼїдає» близько 2 000 токенів, тож при частих запитах можливий короткий тайм-аут.',
+          vision: true, speed: 'Дуже швидка (~1–3 с)', dailyLimit: 100,
+          limitLabel: '≈ 100 питань/день'
+        },
+        {
+          id: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B',
+          note: 'Текстовий · сильний у логіці',
+          details: 'Відкрита модель OpenAI (120B) із режимом міркування. Не бачить зображень, тому підходить для текстового режиму й «Перевір себе»: добре розв\'язує математику, логіку й задачі з текстом. Швидка. Безкоштовний план: ≈100 питань/день.',
+          vision: false, speed: 'Швидка (~1–2 с)', dailyLimit: 100,
+          limitLabel: '≈ 100 питань/день'
+        },
+        {
+          id: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B',
+          note: 'Текстовий · найшвидший і легкий',
+          details: 'Молодша версія GPT-OSS (20B). Дуже швидка й економна для простих текстових питань і коротких перевірок. Не читає скріншоти; на складних задачах слабша за 120B. ≈100 питань/день.',
+          vision: false, speed: 'Найшвидша (~1 с)', dailyLimit: 100,
+          limitLabel: '≈ 100 питань/день'
+        }
       ]
     },
     openrouter: {
@@ -616,14 +672,43 @@
       model: 'google/gemma-4-31b-it:free',
       label: 'Ключ OpenRouter',
       keyUrl: 'https://openrouter.ai/keys',
+      resetTz: 'UTC',
+      resetLabel: '00:00 UTC',
+      quotaNote: 'Усі безкоштовні моделі OpenRouter ділять один денний ліміт на акаунт. Залишок можна перевірити тут у застосунку — OpenRouter повертає його через API.',
       models: [
-        { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (free)', note: 'Безкоштовна · бачить скріншоти' },
-        { id: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL (free)', note: 'Vision-модель · повільніша' },
-        { id: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B A4B (free)', note: 'Легша й швидша' },
-        { id: 'openrouter/free', label: 'OpenRouter Free Router', note: 'Автовибір безкоштовної моделі' }
+        {
+          id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (free)',
+          note: 'Безкоштовна · бачить скріншоти',
+          details: 'Відкрита модель Google Gemma 4 (31B) через OpenRouter. Підтримує зображення, тож читає скріншоти тестів і добре працює з українською мовою. Ділить спільний ліміт безкоштовних моделей OpenRouter: 50 запитів на день і 20 на хвилину (1000/день, якщо на балансі є $10). Найзбалансованіший безкоштовний варіант OpenRouter для щоденного використання.',
+          vision: true, speed: 'Середня (~3–8 с)', dailyLimit: 50,
+          limitLabel: '≈ 50 питань/день (1000 після $10 на балансі)'
+        },
+        {
+          id: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL (free)',
+          note: 'Безкоштовна vision · розумна, але повільна',
+          details: 'Велика мультимодальна модель NVIDIA Nemotron 3.5 Super VL (120B, 12B активних). Добре розуміє скріншоти, документи й таблиці, має контекст до 1 млн токенів і сильне міркування. Мінус — повільна: складний скріншот може обробляти 10–25 с. Входить у той самий спільний ліміт 50 запитів/день. Беріть для складних завдань, коли час не критичний.',
+          vision: true, speed: 'Повільна (~10–25 с)', dailyLimit: 50,
+          limitLabel: '≈ 50 питань/день (1000 після $10 на балансі)'
+        },
+        {
+          id: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B A4B (free)',
+          note: 'Безкоштовна · легша й швидша',
+          details: 'Полегшена Gemma 4 (26B, MoE з ~4B активних). Швидша за 31B, бачить зображення, добре підходить для простих тестів і коротких питань. Той самий спільний ліміт 50/день.',
+          vision: true, speed: 'Середня (~2–5 с)', dailyLimit: 50,
+          limitLabel: '≈ 50 питань/день (1000 після $10 на балансі)'
+        },
+        {
+          id: 'openrouter/free', label: 'OpenRouter Free Router',
+          note: 'Автовибір безкоштовної моделі',
+          details: 'Службовий маршрутизатор OpenRouter: сам обирає безкоштовну модель під ваш запит (ураховує, чи є зображення). Зручно, коли не хочете думати про вибір, але якість відповіді менш передбачувана, ніж у конкретної моделі. Спільний ліміт 50/день.',
+          vision: true, speed: 'Залежить від моделі', dailyLimit: 50,
+          limitLabel: '≈ 50 питань/день (1000 після $10 на балансі)'
+        }
       ]
     }
   };
+
+  function pad2(n) { return n < 10 ? '0' + n : '' + n; }
 
   function apiKeysMap() {
     try { return JSON.parse(localStorage.getItem('solver_keys') || '{}') || {}; } catch (e) { return {}; }
@@ -631,6 +716,17 @@
   function presetModels(prov) {
     var p = PRESETS[prov];
     return p && p.models ? p.models : [];
+  }
+  function presetModel(prov, modelId) {
+    var list = presetModels(prov);
+    for (var i = 0; i < list.length; i++) if (list[i].id === modelId) return list[i];
+    return null;
+  }
+  function modelLimitText(m) {
+    if (!m) return '';
+    if (m.limitLabel) return m.limitLabel;
+    if (m.dailyLimit > 0) return '≈ ' + m.dailyLimit + ' питань/день';
+    return 'Залежить від тарифу';
   }
   function providerKeyPage(prov) {
     var p = PRESETS[prov];
@@ -699,6 +795,162 @@
     var prov = selectedProvider();
     var cfg = providerConfig(prov);
     return !!providerKey(prov) && !!cfg.url && !!cfg.model;
+  }
+
+  // --- Quota clock: daily counters follow the provider's reset timezone ---
+  function tzParts(date, tz) {
+    try {
+      var dtf = new Intl.DateTimeFormat('en-US', {
+        timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+      });
+      var out = {};
+      dtf.formatToParts(date).forEach(function (p) {
+        if (p.type !== 'literal') out[p.type] = parseInt(p.value, 10);
+      });
+      return out;
+    } catch (e) {
+      return { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate(), hour: 0, minute: 0, second: 0 };
+    }
+  }
+  function tzOffsetMs(date, tz) {
+    var p = tzParts(date, tz);
+    var asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+    return asUtc - Math.floor(date.getTime() / 1000) * 1000;
+  }
+  function zonedMidnightUtc(y, m, d, tz) {
+    var guess = Date.UTC(y, m - 1, d, 0, 0, 0);
+    var off = tzOffsetMs(new Date(guess), tz);
+    var cand = guess - off;
+    var off2 = tzOffsetMs(new Date(cand), tz);
+    return guess - off2;
+  }
+  function quotaDayKey(prov) {
+    var p = PRESETS[prov];
+    var tz = p && p.resetTz ? p.resetTz : null;
+    if (!tz) {
+      var d0 = new Date();
+      return d0.getFullYear() + '-' + pad2(d0.getMonth() + 1) + '-' + pad2(d0.getDate());
+    }
+    var q = tzParts(new Date(), tz);
+    return q.year + '-' + pad2(q.month) + '-' + pad2(q.day);
+  }
+  function nextResetMs(prov) {
+    var p = PRESETS[prov];
+    if (!p || !p.resetTz) return 0;
+    var now = new Date();
+    var q = tzParts(now, p.resetTz);
+    var next = new Date(Date.UTC(q.year, q.month - 1, q.day + 1));
+    return zonedMidnightUtc(next.getUTCFullYear(), next.getUTCMonth() + 1, next.getUTCDate(), p.resetTz);
+  }
+  function formatDuration(ms) {
+    var totalMin = Math.ceil(Math.max(0, ms) / 60000);
+    var h = Math.floor(totalMin / 60);
+    var m = totalMin % 60;
+    if (h > 0 && m > 0) return h + ' год ' + m + ' хв';
+    if (h > 0) return h + ' год';
+    if (m > 0) return m + ' хв';
+    return 'менше хвилини';
+  }
+  function clockText(ms) {
+    var d = new Date(ms);
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+  function resetText(prov) {
+    var p = PRESETS[prov];
+    if (!p || !p.resetTz) return '';
+    var next = nextResetMs(prov);
+    if (!next) return '';
+    return 'Ліміти оновлюються щодня о ' + p.resetLabel + '. Наступне оновлення — о ' + clockText(next) + ' за вашим часом (через ' + formatDuration(next - Date.now()) + ').';
+  }
+
+  // --- Local usage counters (per provider/model, reset at provider reset time) ---
+  function usageMap() {
+    try { return JSON.parse(localStorage.getItem('solver_usage') || '{}') || {}; } catch (e) { return {}; }
+  }
+  function usageKey(prov, model) { return prov + '|' + model; }
+  function usageToday(prov, model) {
+    var u = usageMap()[usageKey(prov, model)];
+    return u && u.day === quotaDayKey(prov) ? (u.n || 0) : 0;
+  }
+  function recordUsage(prov, model) {
+    try {
+      var map = usageMap();
+      var k = usageKey(prov, model);
+      var day = quotaDayKey(prov);
+      var cur = map[k];
+      map[k] = { day: day, n: cur && cur.day === day ? (cur.n || 0) + 1 : 1 };
+      localStorage.setItem('solver_usage', JSON.stringify(map));
+    } catch (e) {}
+  }
+
+  // --- Pause after 429: when the provider said the limit will reset ---
+  function pauseMap() {
+    try { return JSON.parse(localStorage.getItem('solver_limit_pause') || '{}') || {}; } catch (e) { return {}; }
+  }
+  function getPause(prov, model) {
+    var u = pauseMap()[usageKey(prov, model)];
+    return u && u.until > Date.now() ? u.until : 0;
+  }
+  function setPause(prov, model, until) {
+    try {
+      var map = pauseMap();
+      map[usageKey(prov, model)] = { until: until };
+      localStorage.setItem('solver_limit_pause', JSON.stringify(map));
+    } catch (e) {}
+  }
+  function clearPause(prov, model) {
+    try {
+      var map = pauseMap();
+      delete map[usageKey(prov, model)];
+      localStorage.setItem('solver_limit_pause', JSON.stringify(map));
+    } catch (e) {}
+  }
+  function retryDelayFromBody(text) {
+    var s = String(text || '');
+    var patterns = [
+      /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i,
+      /retry in (\d+(?:\.\d+)?)s/i,
+      /"retry_after"\s*:\s*(\d+)/i
+    ];
+    for (var i = 0; i < patterns.length; i++) {
+      var m = s.match(patterns[i]);
+      if (m) {
+        var sec = parseFloat(m[1]);
+        if (sec > 0) return Math.round(sec * 1000);
+      }
+    }
+    return 0;
+  }
+  function retryAfterFromHeader(v) {
+    var n = parseInt(String(v || '').trim(), 10);
+    return n > 0 ? n * 1000 : 0;
+  }
+
+  // --- OpenRouter live free quota (GET /api/v1/key -> free_model_daily_requests) ---
+  function getStoredOrQuota() {
+    try {
+      var q = JSON.parse(localStorage.getItem('solver_or_quota') || 'null');
+      if (q && q.limit > 0 && Date.now() - q.at < 30 * 60 * 1000) return q;
+    } catch (e) {}
+    return null;
+  }
+  function refreshOpenRouterQuota() {
+    var key = providerKey('openrouter');
+    if (!key) return Promise.resolve(null);
+    return fetch('https://openrouter.ai/api/v1/key', {
+      method: 'GET',
+      headers: { 'Authorization': 'Bearer ' + key }
+    }).then(function (r) {
+      if (!r.ok) return null;
+      return r.json().catch(function () { return {}; });
+    }).then(function (j) {
+      var q = j && j.data && j.data.free_model_daily_requests;
+      if (!q || !(q.limit > 0)) return null;
+      var obj = { used: q.used || 0, limit: q.limit || 0, remaining: q.remaining || 0, at: Date.now() };
+      try { localStorage.setItem('solver_or_quota', JSON.stringify(obj)); } catch (e) {}
+      return obj;
+    }).catch(function () { return null; });
   }
 
   function buildMessages(question, optionTexts, text) {
@@ -783,6 +1035,13 @@
     var cfg = providerConfig(prov);
     var key = providerKey(prov);
     if (!key || !cfg.url || !cfg.model) return Promise.reject(new Error('provider incomplete'));
+    var pausedUntil = getPause(prov, cfg.model);
+    if (pausedUntil > Date.now()) {
+      var pe = new Error('provider paused');
+      pe.paused = true;
+      pe.untilMs = pausedUntil;
+      return Promise.reject(pe);
+    }
     var url = cfg.url.slice(-16) === '/chat/completions'
       ? cfg.url
       : cfg.url.replace(/\/+$/, '') + '/chat/completions';
@@ -814,13 +1073,27 @@
       headers['HTTP-Referer'] = 'https://solver.arewfast535.workers.dev';
       headers['X-Title'] = 'Solver';
     }
+    recordUsage(prov, cfg.model);
     return fetch(url, {
       method: 'POST',
       headers: headers,
       body: JSON.stringify(body)
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
-        if (!r.ok) throw new Error('provider failed (' + r.status + ')');
+        if (!r.ok) {
+          var rawText = '';
+          try { rawText = JSON.stringify(j || {}); } catch (e0) {}
+          var err = new Error('provider failed (' + r.status + ')');
+          err.status = r.status;
+          if (r.status === 429) {
+            var retryMs = retryAfterFromHeader(r.headers.get('retry-after')) || retryDelayFromBody(rawText);
+            var until = retryMs > 0 ? Date.now() + retryMs : nextResetMs(prov);
+            if (until && until > Date.now()) setPause(prov, cfg.model, until);
+            err.untilMs = until;
+          }
+          throw err;
+        }
+        clearPause(prov, cfg.model);
         var msg = (j.choices && j.choices[0] && j.choices[0].message) || {};
         var content = msg.content || msg.reasoning_content || '';
         var parsed = parseModelJson(content);
@@ -831,8 +1104,13 @@
     });
   }
 
-  function providerErrorMessage(e) {
+  function providerErrorMessage(e, prov) {
     var m = String((e && e.message) || '');
+    if (e && e.paused) {
+      var waitP = e.untilMs - Date.now();
+      return 'Ліміт вичерпано. Наступна спроба — о ' + clockText(e.untilMs) +
+        (waitP > 0 ? ' (через ' + formatDuration(waitP) + ')' : '') + '. Виберіть іншу модель.';
+    }
     if (m === 'Failed to fetch' || m === 'Load failed' || m === 'NetworkError when attempting to fetch resource.') {
       return 'Немає зв’язку з провайдером. Перевірте інтернет.';
     }
@@ -841,7 +1119,14 @@
     if (code === '401' || code === '403') return 'Ключ не підходить або немає доступу до моделі';
     if (code === '402') return 'На ключі закінчилися кошти або ліміт';
     if (code === '404') return 'Модель не знайдена. Перевірте ID моделі';
-    if (code === '429') return 'Ліміт провайдера вичерпано. Зачекайте або змініть модель';
+    if (code === '429') {
+      var until = (e && e.untilMs) || (prov ? nextResetMs(prov) : 0);
+      if (until && until > Date.now()) {
+        return 'Ліміт провайдера вичерпано. Наступна спроба — о ' + clockText(until) +
+          ' (через ' + formatDuration(until - Date.now()) + '). Виберіть іншу модель.';
+      }
+      return 'Ліміт провайдера вичерпано. Зачекайте або змініть модель';
+    }
     if (code === '400') return 'Провайдер відхилив запит. Перевірте модель';
     if (/empty provider answer/.test(m)) return 'Модель не дала відповідь. Спробуйте іншу модель';
     return 'Не вдалося отримати відповідь. Спробуйте ще раз';
@@ -960,12 +1245,13 @@
         }
       })
       .catch(function (e) {
-        if (!ghostHideToast()) showToast(providerErrorMessage(e), 4500, true);
+        var errText = providerErrorMessage(e, selectedProvider());
+        if (!ghostHideToast()) showToast(errText, 4500, true);
         statsAnswer('answer_error', {
           mode: 'IOS',
           durationMs: Date.now() - solveStartedMs,
           keyIndex: providerCode(selectedProvider()),
-          error: providerErrorMessage(e).slice(0, 120)
+          error: errText.slice(0, 120)
         });
         revertPill();
       })
@@ -976,6 +1262,7 @@
   }
 
   var panelProvider = null;
+  var panelExpandedModel = null;
 
   function providerDisplayName(prov) {
     if (prov === 'custom') return 'Свій варіант';
@@ -1039,6 +1326,78 @@
     }
   }
 
+  function refreshLimitsPanel(panel, prov, cfg, isCustom) {
+    var sec = panel.querySelector('#solver-limits-sec');
+    var card = panel.querySelector('#solver-limits');
+    if (!sec || !card) return;
+    if (isCustom) {
+      sec.style.display = 'none';
+      card.style.display = 'none';
+      return;
+    }
+    sec.style.display = 'flex';
+    card.style.display = 'block';
+    var m = presetModel(prov, cfg.model);
+    var modelEl = panel.querySelector('#solver-limit-model');
+    var capEl = panel.querySelector('#solver-limit-cap');
+    var todayEl = panel.querySelector('#solver-limit-today');
+    var liveRow = panel.querySelector('#solver-limit-live-row');
+    var liveEl = panel.querySelector('#solver-limit-live');
+    var pauseEl = panel.querySelector('#solver-limit-pause');
+    var resetEl = panel.querySelector('#solver-limit-reset');
+    var noteEl = panel.querySelector('#solver-limit-note');
+    var refreshBtn = panel.querySelector('#solver-limit-refresh');
+    var preset = PRESETS[prov] || {};
+    if (modelEl) modelEl.textContent = m ? m.label : (cfg.model || '—');
+    if (capEl) capEl.textContent = m ? modelLimitText(m) : 'Залежить від провайдера';
+    var used = usageToday(prov, cfg.model);
+    var left = m && m.dailyLimit > 0 ? Math.max(0, m.dailyLimit - used) : -1;
+    if (todayEl) todayEl.textContent = used + ' зап.' + (left >= 0 ? ' · залишилось ≈ ' + left : '');
+    if (liveRow && liveEl) {
+      if (prov === 'openrouter') {
+        var q = getStoredOrQuota();
+        if (q) {
+          liveRow.style.display = 'flex';
+          liveEl.textContent = q.remaining + ' із ' + q.limit + ' (оновлено о ' + clockText(q.at) + ')';
+          liveEl.style.color = q.remaining > 0 ? '#86EFAC' : '#FCD34D';
+        } else {
+          liveRow.style.display = 'none';
+        }
+      } else {
+        liveRow.style.display = 'none';
+      }
+    }
+    if (pauseEl) {
+      var until = getPause(prov, cfg.model);
+      if (until > Date.now()) {
+        pauseEl.style.display = 'block';
+        pauseEl.textContent = 'Ліміт вичерпано. Наступна спроба — о ' + clockText(until) +
+          ' (через ' + formatDuration(until - Date.now()) + '). Можна вибрати іншу модель.';
+      } else {
+        pauseEl.style.display = 'none';
+      }
+    }
+    if (resetEl) resetEl.textContent = resetText(prov);
+    if (noteEl) noteEl.textContent = preset.quotaNote || '';
+    if (refreshBtn) {
+      refreshBtn.style.display = prov === 'openrouter' ? 'flex' : 'none';
+      refreshBtn.textContent = 'Оновити залишок OpenRouter';
+    }
+  }
+
+  function maybeRefreshOpenRouterQuota(panel) {
+    if (!panel) return;
+    if (selectedProvider() !== 'openrouter' || !providerKey('openrouter')) return;
+    var raw = null;
+    try { raw = JSON.parse(localStorage.getItem('solver_or_quota') || 'null'); } catch (e) {}
+    if (raw && raw.at && Date.now() - raw.at < 2 * 60 * 1000) return;
+    refreshOpenRouterQuota().then(function (q) {
+      if (q && panel.style.display !== 'none' && (panelProvider || selectedProvider()) === 'openrouter') {
+        refreshSettingsPanel(panel);
+      }
+    });
+  }
+
   function refreshSettingsPanel(panel, provOverride) {
     var prov = provOverride || selectedProvider();
     panelProvider = prov;
@@ -1085,6 +1444,8 @@
       modelChips.innerHTML = '';
       if (!isCustom) {
         presetModels(prov).forEach(function (m) {
+          var item = document.createElement('div');
+          item.className = 'solver-model-item';
           var chip = document.createElement('button');
           chip.type = 'button';
           chip.className = 'solver-model' + (cfg.model === m.id ? ' solver-chip-active' : '');
@@ -1115,10 +1476,42 @@
             if (modelInput) modelInput.value = m.id;
             refreshSettingsPanel(panel, prov);
           });
-          modelChips.appendChild(chip);
+          item.appendChild(chip);
+          var expanded = panelExpandedModel === m.id;
+          var more = document.createElement('button');
+          more.type = 'button';
+          more.className = 'solver-model-more';
+          more.setAttribute('data-model-more', m.id);
+          more.textContent = expanded ? 'Згорнути' : 'Детальніше';
+          more.addEventListener('click', function (e) {
+            e.stopPropagation();
+            panelExpandedModel = panelExpandedModel === m.id ? null : m.id;
+            refreshSettingsPanel(panel, prov);
+          });
+          item.appendChild(more);
+          var det = document.createElement('div');
+          det.className = 'solver-model-details';
+          det.style.display = expanded ? 'block' : 'none';
+          var dp = document.createElement('div');
+          dp.className = 'solver-model-details-text';
+          dp.textContent = m.details || '';
+          var meta = document.createElement('div');
+          meta.className = 'solver-model-meta';
+          meta.textContent = 'Скріншоти: ' + (m.vision ? 'так' : 'ні') +
+            ' · Швидкість: ' + (m.speed || '—') +
+            ' · Безкоштовний ліміт: ' + modelLimitText(m);
+          var rst = document.createElement('div');
+          rst.className = 'solver-model-meta';
+          rst.textContent = resetText(prov);
+          det.appendChild(dp);
+          det.appendChild(meta);
+          det.appendChild(rst);
+          item.appendChild(det);
+          modelChips.appendChild(item);
         });
       }
     }
+    refreshLimitsPanel(panel, prov, cfg, isCustom);
     var saveLabel = panel.querySelector('#solver-save-label');
     if (saveLabel) saveLabel.textContent = 'Зберегти';
     var deleteBtn = panel.querySelector('#solver-delete-key');
@@ -1150,6 +1543,7 @@
     if (open) {
       panel.scrollTop = 0;
       refreshSettingsPanel(panel);
+      maybeRefreshOpenRouterQuota(panel);
     }
     var gear = document.getElementById('solver-gear-btn');
     if (gear) {
@@ -1368,6 +1762,19 @@
       '.solver-model-free{font:700 9px/1 system-ui,sans-serif;letter-spacing:.04em;text-transform:uppercase;padding:4px 6px;border-radius:999px;border:1px solid rgba(74,222,128,.28);color:#86EFAC;background:rgba(74,222,128,.09);white-space:nowrap;flex:0 0 auto;}' +
       '.solver-model.solver-chip-active{border-color:rgba(255,150,110,.66);background:linear-gradient(135deg,rgba(255,106,61,.22),rgba(255,61,110,.13));box-shadow:0 8px 18px rgba(255,80,80,.14),inset 0 1px 0 rgba(255,255,255,.14);}' +
       '.solver-model.solver-chip-active .solver-model-name{color:#fff;}' +
+      '.solver-model-item{display:flex;flex-direction:column;gap:0;}' +
+      '.solver-model-more{align-self:flex-start;margin:0 0 0 4px;padding:2px 6px 6px;border:none;background:none;color:#FFB18F;font:600 11px/1.3 system-ui,sans-serif;cursor:pointer;-webkit-tap-highlight-color:transparent;}' +
+      '.solver-model-more:active{opacity:.6;}' +
+      '.solver-model-details{margin:0 2px 6px;padding:9px 11px;border-radius:13px;border:1px solid rgba(255,255,255,.08);background:rgba(8,10,20,.35);}' +
+      '.solver-model-details-text{font:500 11.5px/1.45 system-ui,sans-serif;color:rgba(216,224,242,.86);}' +
+      '.solver-model-meta{margin-top:6px;font:500 10.5px/1.35 system-ui,sans-serif;color:rgba(190,202,228,.62);}' +
+      '.solver-limits{padding:0 12px 10px;}' +
+      '.solver-limit-row{display:flex;align-items:baseline;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.06);font:500 11px/1.3 system-ui,sans-serif;color:rgba(190,202,228,.64);}' +
+      '.solver-limit-row:last-of-type{border-bottom:none;}' +
+      '.solver-limit-row b{font:650 11.5px/1.3 system-ui,sans-serif;color:#E8EDF9;text-align:right;}' +
+      '.solver-limit-msg{margin:7px 0 0;padding:8px 10px;border-radius:11px;border:1px solid rgba(251,191,36,.3);background:rgba(251,191,36,.08);font:600 11px/1.4 system-ui,sans-serif;color:#FCD34D;}' +
+      '.solver-limit-note{margin:6px 0 0;font:500 10.5px/1.4 system-ui,sans-serif;color:rgba(190,202,228,.58);}' +
+      '#solver-limit-refresh{margin-top:8px;width:100%;justify-content:center;padding:8px 10px;font-size:11.5px;}' +
       '.solver-prov{position:relative;display:flex;align-items:center;gap:8px;padding:10px;border-radius:16px;border:1px solid rgba(255,255,255,.09);background:rgba(255,255,255,.05);color:#D5DDEE;font:600 13px system-ui,sans-serif;text-align:left;cursor:pointer;box-shadow:inset 0 1px 0 rgba(255,255,255,.06);transition:background .16s,border-color .16s,box-shadow .16s,transform .12s;-webkit-tap-highlight-color:transparent;min-height:60px;min-width:0;}' +
       '.solver-prov:active{transform:scale(.97);}' +
       '.solver-prov-ico{width:30px;height:30px;border-radius:10px;flex:0 0 30px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.08);}' +
@@ -1585,6 +1992,17 @@
         '</div>' +
         '<div class="solver-sec" id="solver-model-sec">Модель</div>' +
         '<div class="solver-models" id="solver-model-chips"></div>' +
+        '<div class="solver-sec" id="solver-limits-sec">Ліміти й залишок</div>' +
+        '<div class="solver-card solver-limits" id="solver-limits">' +
+          '<div class="solver-limit-row"><span>Модель</span><b id="solver-limit-model">—</b></div>' +
+          '<div class="solver-limit-row"><span>Ліміт</span><b id="solver-limit-cap">—</b></div>' +
+          '<div class="solver-limit-row"><span>Сьогодні з цього пристрою</span><b id="solver-limit-today">0 зап.</b></div>' +
+          '<div class="solver-limit-row" id="solver-limit-live-row" style="display:none"><span>OpenRouter зараз</span><b id="solver-limit-live">—</b></div>' +
+          '<div class="solver-limit-msg" id="solver-limit-pause" style="display:none"></div>' +
+          '<div class="solver-limit-note" id="solver-limit-reset"></div>' +
+          '<div class="solver-limit-note" id="solver-limit-note"></div>' +
+          '<button type="button" id="solver-limit-refresh" class="solver-secondary" style="display:none">Оновити залишок OpenRouter</button>' +
+        '</div>' +
         '<div id="solver-connection">' +
           '<div class="solver-sec">Підключення</div>' +
           '<div class="solver-card">' +
@@ -1703,9 +2121,22 @@
         e.stopPropagation();
         var nextProv = chip.getAttribute('data-provider');
         try { localStorage.setItem('solver_provider', nextProv); } catch (err) {}
+        panelExpandedModel = null;
         refreshSettingsPanel(panel, nextProv);
+        maybeRefreshOpenRouterQuota(panel);
       });
     });
+    var limitRefreshBtn = panel.querySelector('#solver-limit-refresh');
+    if (limitRefreshBtn) {
+      limitRefreshBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        limitRefreshBtn.textContent = 'Оновлюю…';
+        refreshOpenRouterQuota().then(function (q) {
+          refreshSettingsPanel(panel);
+          if (!q) showToast('Не вдалося отримати залишок OpenRouter. Перевірте ключ та інтернет.', 3500, true);
+        });
+      });
+    }
     panel.querySelectorAll('[data-ghost-toggle]').forEach(function (chip) {
       chip.addEventListener('click', function (e) {
         e.stopPropagation();
