@@ -608,6 +608,13 @@ const MAX_GATEWAY_ATTEMPTS = 40;
 const MAX_MODEL_ATTEMPTS = 4;
 const GATEWAY_DEADLINE_MS = 32000;
 
+// Solver is BYOK-only: the shared key pool must not be reachable through any
+// public endpoint. Keys stay in D1 for the owner (admin panel), but the app
+// and the iOS userscript answer with the user's own provider key. Flip this
+// to true only for a deliberate, temporary server-side pool experiment.
+const PUBLIC_MODEL_ENDPOINTS = false;
+const OWN_KEY_REQUIRED_MESSAGE = 'Solver працює лише на власному API-ключі користувача. Додайте ключ у Налаштуваннях.';
+
 const POOL_CACHE_TTL_MS = 6000;
 const POOL_FLUSH_DELAY_MS = 700;
 
@@ -2292,6 +2299,7 @@ async function autoSearchRefine(env, baseBody, firstContent, ctx, opts = {}) {
 }
 
 const KNOWN_VERSION_CODES = {
+  '2.1.0': 10,
   '2.0.0': 9,
   '1.3.2': 8, '1.3.1': 7, '1.3.0': 6, '1.2.2': 5,
   '1.2.1': 4, '1.2': 3, '1.1': 2, '1.0': 1
@@ -4096,7 +4104,7 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
 
   <h2 id="access">Керування доступом</h2>
   <div class="panel">
-    ${ctl.killSwitch ? '<div class="alert"><b>АВАРІЙНА ЗУПИНКА УВІМКНЕНА.</b> Усі версії заблоковані на сервері: нові запити до /api/llm, пошуку та iOS-шлюзу відхиляються, а застосунок показує повідомлення блокування.</div>' : ''}
+    ${ctl.killSwitch ? '<div class="alert"><b>АВАРІЙНА ЗУПИНКА УВІМКНЕНА.</b> Застосунок і iOS-скрипт отримують блокування через /api/config і не показують відповіді.</div>' : ''}
     <div class="muted" style="line-height:1.55;margin-bottom:6px">Поточний стан: мінімальна версія — <b style="color:#67E8F9">${esc(ctl.minVersionCode || 1)}</b> (versionCode), аварійна зупинка — <b style="color:${ctl.killSwitch ? '#FCA5A5' : '#4ADE80'}">${ctl.killSwitch ? 'УВІМКНЕНО (усі версії)' : 'вимкнено'}</b>, забанено установок: <b style="color:#67E8F9">${bannedCount}</b>.</div>
     <div class="acform">
       <label>Мін. versionCode</label>
@@ -4104,7 +4112,7 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
       <button class="btn" onclick="postAction({action:'set_min_version', minVersionCode: parseInt(document.getElementById('acMinVersion').value,10)||1})">Зберегти мінімальну версію</button>
       <button class="btn ${ctl.killSwitch ? 'ghost' : 'danger'}" onclick="if(confirm('${ctl.killSwitch ? 'Вимкнути аварійну зупинку?' : 'УВІМКНУТИ аварійну зупинку для ВСІХ версій? Це миттєво заблокує відповіді на сервері.'}')) postAction({action:'set_kill_switch', enabled:${ctl.killSwitch ? 'false' : 'true'}})">${ctl.killSwitch ? 'Вимкнути аварійну зупинку' : 'УВІМКНУТИ аварійну зупинку для ВСІХ'}</button>
     </div>
-    <div class="note" style="margin-top:4px">Аварійна зупинка тепер діє і на сервері: блокує <span class="mono">/api/llm</span>, <span class="mono">/api/search</span> та iOS-шлюз для всіх клієнтів, які звертаються до нашого сервера (не лише тих, хто встиг оновити <span class="mono">/api/config</span>). Дуже старі версії з вбудованими ключами провайдерів сервер зупинити не може — їх треба блокувати через оновлення/мінімальну версію, якщо вони ще десь працюють.</div>
+    <div class="note" style="margin-top:4px">Solver працює лише на власних API-ключах користувачів. Публічні <span class="mono">/api/llm</span>, <span class="mono">/api/search</span> та iOS-шлюз вимкнені (410): ключі з пулу залишаються в D1 для майбутніх експериментів, але назовні не віддаються. Kill switch і блокування версій далі діють через <span class="mono">/api/config</span>.</div>
     <div class="acform">
       <label>Повідомлення користувачам</label>
       <input id="acMessage" type="text" placeholder="Необовʼязкове повідомлення при блокуванні/оновленні" value="${esc(ctl.message || '')}" style="flex:1;min-width:260px">
@@ -4126,7 +4134,7 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
     </table></div>
   </div>
 
-  <h2 id="keypool">Ключі сервісів (пул на сервері)</h2>
+  <h2 id="keypool">Ключі сервісів (архів, публічно не використовуються)</h2>
   <div class="panel">
     <div class="muted" style="line-height:1.55;margin-bottom:8px">Ключі зберігаються в базі Cloudflare і підставляються у відповіді без оновлення застосунку. <b>Пауза</b> — це автоматичний cooldown після ліміту/помилки, а не ручне вимкнення; після закінчення часу ключ знову доступний. Кнопка «Перевірити всі ключі» робить живий тест кожного ключа зараз. Якщо ключ вичерпав ліміт — запит автоматично переходить на наступний.</div>
     <div class="acform">
@@ -4150,7 +4158,7 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
     <thead><tr><th>Провайдер / ключ</th><th>Стан</th><th>Запитів сьогодні</th><th>Моделі</th><th>Успіх / помилки</th><th>Токени</th><th>Останній успіх</th><th>Остання помилка</th><th>Дії</th></tr></thead>
     <tbody>${poolRows || '<tr><td colspan="9" class="muted">Ключів ще немає — додайте перший ключ вище</td></tr>'}</tbody>
     </table></div>
-    <div class="note"><b>Як додавати:</b> виберіть провайдера, вставте ключ і натисніть «Додати ключ». Ключ одразу почне ротуватися. «Тест» перевіряє один ключ зараз, «Перевірити всі ключі» — усі одразу. «Скинути паузу» прибирає cooldown, «Видалити» прибирає ключ із пулу. Ключі показуються замаскованими.</div>
+    <div class="note"><b>Архів:</b> ключі можна додавати/перевіряти для майбутнього, але публічні endpoint-и відповідей вимкнені. «Тест» перевіряє один ключ зараз, «Перевірити всі ключі» — усі одразу. «Скинути паузу» прибирає cooldown, «Видалити» прибирає ключ із пулу. Ключі показуються замаскованими.</div>
   </div>
 
   <h2 id="password">Пароль для входу на сайт</h2>
@@ -4639,6 +4647,9 @@ export default {
     }
 
     if (path === '/api/llm' && request.method === 'POST') {
+      if (!PUBLIC_MODEL_ENDPOINTS) {
+        return json({ error: { message: OWN_KEY_REQUIRED_MESSAGE, code: 'own_key_required' } }, 410);
+      }
       if (checkToken(request, env, 'x-stats-token', 'token') !== 'ok') {
         return json({ error: { message: 'unauthorized' } }, 401);
       }
@@ -4708,6 +4719,9 @@ export default {
     }
 
     if (path === '/api/search' && request.method === 'POST') {
+      if (!PUBLIC_MODEL_ENDPOINTS) {
+        return json({ error: OWN_KEY_REQUIRED_MESSAGE, code: 'own_key_required', results: [] }, 410);
+      }
       if (checkToken(request, env, 'x-stats-token', 'token') !== 'ok') {
         return json({ error: 'unauthorized' }, 401);
       }
@@ -4730,6 +4744,9 @@ export default {
     // iOS userscript gateway (worker/worker.js forwards /solve here). The
     // scoring prompt lives here so the iOS worker only forwards the payload.
     if ((path === '/api/gateway/solve' || path === '/api/gateway/search') && request.method === 'POST') {
+      if (!PUBLIC_MODEL_ENDPOINTS) {
+        return json({ error: OWN_KEY_REQUIRED_MESSAGE, code: 'own_key_required' }, 410);
+      }
       const expected = (env.GATEWAY_TOKEN || env.STATS_TOKEN || '').trim();
       const given = (request.headers.get('X-Gateway-Token') || '').trim();
       if (expected && given !== expected) return json({ error: 'unauthorized' }, 401);
@@ -4952,10 +4969,11 @@ export default {
       const vc = url.searchParams.get('vc') || url.searchParams.get('versionCode') || '';
       const vn = url.searchParams.get('vn') || url.searchParams.get('versionName') || url.searchParams.get('appVersion') || '';
       const access = await loadAccessControl(env);
-      const decision = accessDecision(access, installId, vc, vn, 'android');
-      const keys = await loadAllKeys(env);
-      decision.llmGateway = keys.some(k => k.enabled && k.provider !== 'exa');
-      decision.searchGateway = keys.some(k => k.enabled && k.provider === 'exa');
+      const platform = normalizeBlockPlatform(url.searchParams.get('platform')) || 'android';
+      const decision = accessDecision(access, installId, vc, vn, platform);
+      const keys = PUBLIC_MODEL_ENDPOINTS ? await loadAllKeys(env) : [];
+      decision.llmGateway = PUBLIC_MODEL_ENDPOINTS && keys.some(k => k.enabled && k.provider !== 'exa');
+      decision.searchGateway = PUBLIC_MODEL_ENDPOINTS && keys.some(k => k.enabled && k.provider === 'exa');
       return json(decision);
     }
 

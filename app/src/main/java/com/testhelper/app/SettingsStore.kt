@@ -136,6 +136,7 @@ object SettingsStore {
                 .putBoolean("use_search_v2", true)
                 .apply()
         }
+        migrateOwnProviderPrefs()
         if (!prefsCache.contains("card_autopos_v2")) {
             // Card position is now chosen automatically (avoiding answers);
             // drop any previously dragged manual position once.
@@ -203,14 +204,60 @@ object SettingsStore {
 
     // --- Own API key (BYOK), stored only on this device ---
 
-    /** "server" (default) or one of OwnProviders.presets ids. */
+    /**
+     * There is no shared server pool anymore: the app always answers through
+     * the user's own provider. "gemini" is the default preset; "custom" is an
+     * arbitrary OpenAI-compatible API.
+     */
     var ownProvider: String
-        get() = prefsCache.getString("own_provider", OwnProviders.SERVER) ?: OwnProviders.SERVER
+        get() = OwnProviders.byId(
+            prefsCache.getString("own_provider", OwnProviders.DEFAULT_ID) ?: OwnProviders.DEFAULT_ID
+        ).id
         set(value) {
             val id = OwnProviders.byId(value).id
             prefsCache.edit().putString("own_provider", id).apply()
             recordSettingChange("own_provider", id)
         }
+
+    /**
+     * Older builds had a "server" option and a DeepSeek preset that no longer
+     * exists. Keep a user's DeepSeek key by moving it into the custom preset;
+     * "server"/unknown values become the default Gemini preset. Runs once.
+     */
+    private fun migrateOwnProviderPrefs() {
+        val saved = prefsCache.getString("own_provider", "") ?: ""
+        if (saved.isBlank()) {
+            prefsCache.edit().putString("own_provider", OwnProviders.DEFAULT_ID).apply()
+            return
+        }
+        if (saved == "deepseek") {
+            val key = prefsCache.getString("own_key_deepseek", "") ?: ""
+            val model = prefsCache.getString("own_model_deepseek", "") ?: ""
+            val base = prefsCache.getString("own_base_deepseek", "") ?: ""
+            prefsCache.edit()
+                .putString("own_provider", OwnProviders.CUSTOM)
+                .putString("own_key_custom", key)
+                .putString("own_model_custom", model.ifBlank { "deepseek-chat" })
+                .putString("own_base_custom", base.ifBlank { "https://api.deepseek.com/v1" })
+                .apply()
+            return
+        }
+        if (saved == "openai") {
+            val key = prefsCache.getString("own_key_openai", "") ?: ""
+            val model = prefsCache.getString("own_model_openai", "") ?: ""
+            val base = prefsCache.getString("own_base_openai", "") ?: ""
+            prefsCache.edit()
+                .putString("own_provider", OwnProviders.CUSTOM)
+                .putString("own_key_custom", key)
+                .putString("own_model_custom", model.ifBlank { "gpt-4o-mini" })
+                .putString("own_base_custom", base.ifBlank { "https://api.openai.com/v1" })
+                .apply()
+            return
+        }
+        if (saved == "server" || OwnProviders.byId(saved).id != saved) {
+            prefsCache.edit().putString("own_provider", OwnProviders.DEFAULT_ID).apply()
+        }
+    }
 
     private fun providerPrefKey(prefix: String, provider: String): String =
         prefix + "_" + OwnProviders.byId(provider).id
@@ -232,8 +279,13 @@ object SettingsStore {
         prefsCache.edit().putString(providerPrefKey("own_model", provider), value.trim()).apply()
     }
 
+    /**
+     * Ready presets always use their official endpoint. Only the custom
+     * provider needs a user-entered base URL.
+     */
     fun ownBaseUrl(provider: String): String {
         val preset = OwnProviders.byId(provider)
+        if (!OwnProviders.isCustom(preset.id)) return preset.baseUrl
         return prefsCache.getString(providerPrefKey("own_base", provider), null)
             ?.takeIf { it.isNotBlank() } ?: preset.baseUrl
     }
@@ -242,10 +294,9 @@ object SettingsStore {
         prefsCache.edit().putString(providerPrefKey("own_base", provider), value.trim()).apply()
     }
 
-    /** Returns null when the shared server should be used. */
+    /** Returns null when no usable own key is configured yet. */
     fun ownProviderConfig(): OwnProviderConfig? {
         val preset = OwnProviders.byId(ownProvider)
-        if (OwnProviders.isServer(preset.id)) return null
         val key = ownKey(preset.id).trim()
         val model = ownModel(preset.id).trim()
         val base = ownBaseUrl(preset.id).trim().trimEnd('/')
@@ -260,6 +311,8 @@ object SettingsStore {
             providerCode = preset.providerCode
         )
     }
+
+    fun hasOwnProvider(): Boolean = ownProviderConfig() != null
 
     var themeDark: Boolean
         get() = prefsCache.getBoolean("theme_dark", false)
@@ -459,9 +512,6 @@ object SettingsStore {
 
     fun parseKeys(raw: String): List<String> =
         raw.split('\n', ',', ';').map { it.trim() }.filter { it.isNotBlank() }
-
-    /** Web search goes through the owner's gateway when STATS_URL is configured. */
-    fun searchKey(): String = if (BuildConfig.STATS_URL.trim().isNotBlank()) "gateway" else ""
 
     // --- Anonymous usage statistics (per-install counters; stable id per device) ---
 

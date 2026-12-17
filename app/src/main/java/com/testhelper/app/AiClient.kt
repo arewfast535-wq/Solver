@@ -18,52 +18,26 @@ class AiException(message: String) : Exception(message)
  */
 object AiClient {
 
-    // Provider keys are NOT bundled in the app anymore: requests go to the
-    // owner's stats worker gateway (STATS_URL/api/llm), which rotates a
-    // server-side key pool. "model" is only a placeholder.
+    // Answers come only from the user's own provider key (BYOK). There is no
+    // shared server pool anymore, so nothing provider-related is bundled in
+    // the APK. "model" is a placeholder that postOwn replaces.
     private const val MODEL = "solver"
 
     private fun userAgent(): String = "Solver/${BuildConfig.VERSION_NAME} (Android)"
 
-    private fun applyGatewayHeaders(builder: Request.Builder) {
-        builder.header("User-Agent", userAgent())
-        val statsToken = BuildConfig.STATS_TOKEN.trim()
-        if (statsToken.isNotBlank()) builder.header("X-Stats-Token", statsToken)
-        builder.header("X-Solver-App-Version", BuildConfig.VERSION_NAME)
-        builder.header("X-Solver-Version-Code", BuildConfig.VERSION_CODE.toString())
-        try {
-            val installId = SettingsStore.installId
-            if (installId.isNotBlank()) builder.header("X-Solver-Install-Id", installId)
-        } catch (_: Exception) {
-        }
-    }
-
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .writeTimeout(120, TimeUnit.SECONDS)
-        .callTimeout(150, TimeUnit.SECONDS)
-        .build()
-
-    // Own-key calls are shorter: if the user's provider is down we fall back
-    // to the gateway quickly instead of making them wait for a timeout.
+    // Own-key calls: provider timeouts must not keep the user waiting forever;
+    // a clear error is better than a silent failure without a fallback.
     private val ownHttp = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(55, TimeUnit.SECONDS)
-        .writeTimeout(55, TimeUnit.SECONDS)
-        .callTimeout(65, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(90, TimeUnit.SECONDS)
+        .callTimeout(110, TimeUnit.SECONDS)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     @Volatile
     private var lastPostAtMs: Long = 0L
-
-    @Volatile
-    private var ownCooldownUntilMs: Long = 0L
-
-    @Volatile
-    private var ownCooldownKey: String = ""
 
     /**
      * Provider code of the last successful request for statistics:
@@ -125,7 +99,7 @@ object AiClient {
         includeImage: Boolean? = null
     ): AnalysisResult {
         if (!hasProviderKey()) {
-            throw AiException("Немає ключа доступу.")
+            throw AiException("Додайте свій API-ключ у Налаштуваннях → «Свій API-ключ».")
         }
         val langName = if (languageCode == "en") "English" else "Ukrainian"
 
@@ -233,68 +207,14 @@ object AiClient {
         return parseResult(raw)
     }
 
-    private fun gatewayBase(): String = BuildConfig.STATS_URL.trim().trimEnd('/')
-
-    fun searchAvailable(): Boolean = gatewayBase().isNotBlank()
-
     private fun hasProviderKey(): Boolean =
-        gatewayBase().isNotBlank() || SettingsStore.ownProviderConfig() != null
-
-    /** A key was edited in settings: let it work immediately again. */
-    fun resetOwnCooldown() {
-        ownCooldownUntilMs = 0L
-        ownCooldownKey = ""
-    }
-
-    private fun gatewaySearchWeb(query: String): String {
-        if (gatewayBase().isBlank()) throw AiException("Пошук тимчасово недоступний.")
-        // Token economy: 2 short results are enough to settle a disputed
-        // fact; the text is fed into a second model call, so keep it tight.
-        val payload = JSONObject()
-            .put("query", query)
-            .put("numResults", 2)
-
-        val builder = Request.Builder()
-            .url(gatewayBase() + "/api/search")
-            .header("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody(jsonMedia))
-        applyGatewayHeaders(builder)
-
-        return http.newCall(builder.build()).execute().use { response ->
-            val text = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw AiException("Пошук тимчасово недоступний (код ${response.code}). Спробуйте ще раз.")
-            }
-            val root = JSONObject(text)
-            val results = root.optJSONArray("results") ?: return@use "No results."
-            val sb = StringBuilder()
-            for (i in 0 until minOf(results.length(), 2)) {
-                val r = results.optJSONObject(i) ?: continue
-                sb.append("- ").append(r.optString("title", "")).append('\n')
-                val highlights = r.optJSONArray("highlights")
-                val hlText = if (highlights != null) {
-                    (0 until minOf(highlights.length(), 2))
-                        .joinToString("\n") { highlights.optString(it, "") }
-                } else {
-                    ""
-                }
-                val snippet = hlText.ifBlank {
-                    r.optString("text", "").ifBlank { r.optString("snippet", "") }
-                }
-                if (snippet.isNotBlank()) sb.append(snippet.take(550)).append('\n')
-                sb.append('\n')
-            }
-            sb.toString().take(1800).ifBlank { "No results." }
-        }
-    }
-
-    fun searchWeb(query: String, apiKey: String = ""): String = gatewaySearchWeb(query)
+        SettingsStore.ownProviderConfig() != null
 
     private class OwnKeyHttpException(val code: Int, val detail: String) : Exception("own key http $code")
 
     /**
      * Direct call to a user's OpenAI-compatible provider. The response is the
-     * same chat-completions shape the gateway returns, so parsing stays shared.
+     * standard chat-completions shape, so parsing stays shared.
      */
     private fun postOwn(
         cfg: OwnProviderConfig,
@@ -302,20 +222,37 @@ object AiClient {
     ): String {
         val body = JSONObject(bodyJson)
         body.put("model", cfg.model)
-        // Gemini 3.x always spends tokens on thinking; keep enough budget so a
-        // long JSON answer is not truncated, and ask for the lightest level.
-        if (cfg.id == "gemini" || cfg.model.contains("gemini-", ignoreCase = true)) {
-            if (body.optInt("max_tokens", 0) in 1..3200) body.put("max_tokens", 3200)
-            body.put("reasoning_effort", "low")
-        }
         val url = cfg.baseUrl.trimEnd('/') + "/chat/completions"
+        val host = try { java.net.URI(url).host.orEmpty() } catch (_: Exception) { "" }
+        when {
+            // Gemini's OpenAI-compatible endpoint always spends tokens on
+            // thinking; keep enough budget so the JSON answer is not truncated.
+            host.contains("googleapis.com") -> {
+                body.put("max_tokens", maxOf(body.optInt("max_tokens", 0), 3200))
+                body.put("reasoning_effort", "low")
+            }
+            host.contains("openrouter.ai") -> {
+                // Free reasoning models can burn the whole budget before the
+                // answer; give room and ask for light reasoning.
+                body.put("max_tokens", maxOf(body.optInt("max_tokens", 0), 4000))
+                if (!body.has("reasoning")) {
+                    body.put("reasoning", JSONObject().put("effort", "low"))
+                }
+            }
+            host.contains("groq.com") -> {
+                body.put("max_tokens", maxOf(body.optInt("max_tokens", 0), 2600))
+                body.put("reasoning_effort", "low")
+            }
+            cfg.model.contains("gemini-", ignoreCase = true) -> {
+                body.put("max_tokens", maxOf(body.optInt("max_tokens", 0), 3200))
+            }
+        }
         val builder = Request.Builder()
             .url(url)
             .header("Content-Type", "application/json")
             .header("Authorization", "Bearer ${cfg.key}")
             .header("User-Agent", userAgent())
             .post(body.toString().toRequestBody(jsonMedia))
-        val host = try { java.net.URI(url).host.orEmpty() } catch (_: Exception) { "" }
         if (host.contains("openrouter.ai")) {
             builder.header("HTTP-Referer", "https://solver.arewfast535.workers.dev")
             builder.header("X-Title", "Solver")
@@ -333,27 +270,29 @@ object AiClient {
     }
 
     /**
-     * A broken/limited own key should not slow every solve down: back off for a
-     * while and keep answering through the shared gateway.
+     * Provider errors must stay understandable: there is no server fallback
+     * that could hide them, so the user has to know whether the key, the
+     * model or the limit is the problem.
      */
-    private fun noteOwnFailure(cfg: OwnProviderConfig, e: Exception) {
-        ownCooldownKey = cfg.id + ":" + cfg.key
-        val code = (e as? OwnKeyHttpException)?.code ?: 0
-        val cooldownMs = when (code) {
-            401, 403 -> 10 * 60 * 1000L
-            402 -> 30 * 60 * 1000L
-            429 -> 60 * 1000L
-            400, 404 -> 5 * 60 * 1000L
-            else -> 30 * 1000L
-        }
-        ownCooldownUntilMs = System.currentTimeMillis() + cooldownMs
+    private fun ownErrorMessage(e: OwnKeyHttpException): String = when (e.code) {
+        401 -> "Ключ не підходить. Перевірте його в Налаштуваннях → «Свій API-ключ»."
+        402 -> "На ключі закінчилися кошти або ліміт. Перевірте баланс у провайдера."
+        403 -> "Провайдер відхилив запит (403). Перевірте ключ і доступ до вибраної моделі."
+        404 -> "Модель не знайдена. Перевірте ID моделі в Налаштуваннях."
+        429 -> "Ліміт провайдера вичерпано. Зачекайте або виберіть іншу модель."
+        400 -> "Провайдер відхилив запит (400). Перевірте модель і ключ."
+        500, 502, 503, 504 -> "Провайдер тимчасово недоступний. Спробуйте ще раз."
+        else -> "Провайдер відповів помилкою ${e.code}. Спробуйте ще раз."
     }
 
     /**
-     * "Перевірити ключ" in settings. Uses the free /models endpoint, so a check
-     * costs no tokens; never throws (returns a short user-facing message).
+     * "Перевірити ключ" in settings. First tries the free /models endpoint;
+     * when a provider has no model list (some custom APIs), it sends a tiny
+     * chat request instead. Never throws — returns a short user-facing text.
      */
     fun testOwnProvider(cfg: OwnProviderConfig): String {
+        if (cfg.key.isBlank()) return "Спочатку вставте API-ключ"
+        if (cfg.model.isBlank()) return "Вкажіть ID моделі"
         return try {
             val url = cfg.baseUrl.trimEnd('/') + "/models"
             val request = Request.Builder()
@@ -384,110 +323,82 @@ object AiClient {
                             else -> "Ключ працює, але модель «${cfg.model}» не знайдена у списку"
                         }
                     }
-                    response.code == 401 || response.code == 403 -> "Ключ не підходить (${response.code})"
-                    response.code == 404 -> "Адреса API не знайдена (404). Перевірте поле адреси."
+                    response.code == 401 || response.code == 403 ->
+                        "Ключ не підходить (${response.code})"
+                    response.code == 400 ->
+                        "Ключ не підходить або запит відхилено (400)"
+                    response.code == 429 -> "Ключ працює, але ліміт зараз вичерпано"
+                    response.code == 404 || response.code == 405 ->
+                        // Custom OpenAI-compatible APIs often have no /models.
+                        pingOwnChat(cfg)
                     else -> "Провайдер відповів кодом ${response.code}"
                 }
             }
         } catch (_: Exception) {
-            "Немає з'єднання з провайдером"
+            "Немає з'єднання з провайдером. Перевірте інтернет і адресу API."
+        }
+    }
+
+    /** Tiny real request used only by "Перевірити ключ" when /models is absent. */
+    private fun pingOwnChat(cfg: OwnProviderConfig): String {
+        return try {
+            val body = JSONObject()
+                .put("model", cfg.model)
+                .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "ping")))
+                .put("max_tokens", 8)
+                .put("stream", false)
+            val request = Request.Builder()
+                .url(cfg.baseUrl.trimEnd('/') + "/chat/completions")
+                .header("Content-Type", "application/json")
+                .header("Authorization", "Bearer ${cfg.key}")
+                .header("User-Agent", userAgent())
+                .post(body.toString().toRequestBody(jsonMedia))
+                .build()
+            ownHttp.newCall(request).execute().use { response ->
+                response.body?.string()
+                when (response.code) {
+                    in 200..299 -> "Ключ працює · модель відповідає"
+                    401, 403 -> "Ключ не підходить (${response.code})"
+                    402 -> "Ключ прийнято, але на балансі немає коштів"
+                    404 -> "Модель не знайдена. Перевірте ID моделі."
+                    429 -> "Ключ працює, але ліміт зараз вичерпано"
+                    else -> "Провайдер відповів кодом ${response.code}"
+                }
+            }
+        } catch (_: Exception) {
+            "Немає з'єднання з провайдером. Перевірте інтернет і адресу API."
         }
     }
 
     /**
-     * Sends the request to the owner's server gateway (STATS_URL/api/llm).
-     * The server picks a free key from its pool, rotates on limits and hides
-     * provider errors from users; it answers with a standard OpenAI-style
-     * completion plus X-Solver-Provider-Code for statistics.
+     * Solves through the user's own provider only. There is deliberately no
+     * server fallback: the server pool is not public anymore.
      */
     private fun postChain(
         bodyJson: String,
         accept: (String) -> Boolean = { true }
     ): String {
-        val base = gatewayBase()
         val own = SettingsStore.ownProviderConfig()
-        if (base.isBlank() && own == null) {
-            throw AiException("Сервіс відповідей не налаштований. Оновіть застосунок.")
-        }
-        // Own key first (BYOK), then the shared gateway. Any own-key problem is
-        // silent: the user gets a normal answer from the server instead of an
-        // error they cannot fix in the middle of a test.
-        if (own != null) {
-            val ownId = own.id + ":" + own.key
-            if (ownId != ownCooldownKey) resetOwnCooldown()
-            if (System.currentTimeMillis() >= ownCooldownUntilMs) {
-                try {
-                    paceRequests(250)
-                    val parsed = postOwn(own, bodyJson)
-                    if (accept(parsed)) return parsed
-                } catch (e: Exception) {
-                    noteOwnFailure(own, e)
-                }
-            }
-        }
-        if (base.isBlank()) {
-            throw AiException("Сервіс відповідей не налаштований. Оновіть застосунок.")
-        }
-        var lastError = "Не вдалося отримати відповідь. Спробуйте ще раз."
-        var retryable = false
-        for (attempt in 0 until 2) {
-            val builder = Request.Builder()
-                .url(base + "/api/llm")
-                .header("Content-Type", "application/json")
-                .post(bodyJson.toRequestBody(jsonMedia))
-            applyGatewayHeaders(builder)
-            retryable = false
-            var content: String? = null
-            try {
-                paceRequests(200)
-                http.newCall(builder.build()).execute().use { response ->
-                    val text = response.body?.string().orEmpty()
-                    if (response.isSuccessful) {
-                        val parsed = extractContent(text)
-                        if (!accept(parsed)) {
-                            throw AiException("Не вдалося розібрати відповідь. Натисніть ще раз.")
-                        }
-                        captureUsage(text)
-                        lastProviderCode = response.header("X-Solver-Provider-Code")?.toIntOrNull() ?: -1
-                        content = parsed
-                        return@use
-                    }
-                    if (response.code == 502 || response.code == 503 || response.code == 504) {
-                        // Gateway has no working key right now; retry once,
-                        // then show a calm message without provider details.
-                        lastError = "Сервіс тимчасово недоступний. Спробуйте ще раз трохи згодом."
-                        retryable = true
-                        return@use
-                    }
-                    throw AiException(errorDetail(text, response.code))
-                }
-                val done = content
-                if (done != null) return done
-            } catch (e: AiException) {
-                throw e
-            } catch (_: Exception) {
-                lastError = "Немає з'єднання. Перевірте інтернет і спробуйте ще раз."
-                retryable = true
-            }
-            if (!retryable) break
-            try { Thread.sleep(800) } catch (_: InterruptedException) {}
-        }
-        throw AiException(lastError)
-    }
-
-    private fun errorDetail(body: String, code: Int): String {
-        return try {
-            val msg = JSONObject(body).optJSONObject("error")?.optString("message", "") ?: ""
-            when (code) {
-                401 -> "Ключ не підходить."
-                402 -> "Недостатньо коштів або ліміт ключа вичерпано. Спробуйте інший ключ."
-                403 -> if (msg.isNotBlank()) msg.take(220) else "Доступ обмежено адміністратором."
-                429 -> "Забагато запитів. Зачекайте кілька секунд і натисніть ще раз."
-                else -> if (msg.isNotBlank()) "Помилка сервісу ($code): ${msg.take(160)}" else "Сервіс відповів з помилкою $code."
-            }
+            ?: throw AiException(
+                "Додайте свій API-ключ: Налаштування → «Свій API-ключ». " +
+                    "Gemini, Groq і OpenRouter мають безкоштовні моделі."
+            )
+        val parsed = try {
+            paceRequests(250)
+            postOwn(own, bodyJson)
+        } catch (e: AiException) {
+            throw e
+        } catch (e: OwnKeyHttpException) {
+            throw AiException(ownErrorMessage(e))
+        } catch (_: java.net.SocketTimeoutException) {
+            throw AiException("Провайдер не відповів вчасно. Перевірте інтернет і спробуйте ще раз.")
         } catch (_: Exception) {
-            "Сервіс відповів з помилкою $code."
+            throw AiException("Немає з'єднання з провайдером. Перевірте інтернет і ключ у Налаштуваннях.")
         }
+        if (!accept(parsed)) {
+            throw AiException("Провайдер повернув неочікувану відповідь. Перевірте модель або спробуйте ще раз.")
+        }
+        return parsed
     }
 
     private fun extractContent(responseJson: String): String {
@@ -516,7 +427,7 @@ object AiClient {
         languageCode: String,
         onUpdate: (letter: String, question: String) -> Unit
     ): VideoResult {
-        if (!hasProviderKey()) throw AiException("Немає ключа доступу.")
+        if (!hasProviderKey()) throw AiException("Додайте свій API-ключ у Налаштуваннях → «Свій API-ключ».")
         val langName = if (languageCode == "en") "English" else "Ukrainian"
 
         val out = ByteArrayOutputStream()
@@ -585,7 +496,7 @@ object AiClient {
         languageCode: String,
         mode: AssistMode = AssistMode.FAST
     ): VideoResult {
-        if (!hasProviderKey()) throw AiException("Немає ключа доступу.")
+        if (!hasProviderKey()) throw AiException("Додайте свій API-ключ у Налаштуваннях → «Свій API-ключ».")
         val langName = if (languageCode == "en") "English" else "Ukrainian"
         val system = "You are an expert Ukrainian school tutor and precise quiz solver. The user gives you a quiz question as text. " +
             "Output ONLY one valid JSON object, no markdown, with \"solution\" FIRST: " +

@@ -31,18 +31,10 @@ android {
         applicationId = "com.testhelper.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "2.0.0"
+        versionCode = 10
+        versionName = "2.1.0"
 
         buildConfigField("boolean", "VIDEO_SECTION", "true")
-        buildConfigField(
-            "String", "TG_BOT_TOKEN",
-            (env["TG_BOT_TOKEN"] ?: "").asBuildConfigString()
-        )
-        buildConfigField(
-            "String", "TG_CHAT_ID",
-            (env["TG_CHAT_ID"] ?: "").asBuildConfigString()
-        )
         buildConfigField(
             "String", "UPDATE_URL",
             (env["UPDATE_URL"] ?: "").asBuildConfigString()

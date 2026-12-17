@@ -14,6 +14,14 @@
 
 ---
 
+### 2026-12-17 — BYOK-only: без серверного пулу й без власних ключів у публічному коді
+
+- **Що:** Solver переведено на модель «користувач приносить свій ключ». Android та iOS мають пресети Gemini, Groq, OpenRouter і «Інший» (base URL + model id + key); кожен пресет містить безкоштовні моделі під скріншоти/текст. Серверний пул `/api/llm`, `/api/search`, `/api/gateway/*` закрито (`410 own_key_required`); ключі залишено в D1 `llm_keys` лише для власника. З APK прибрано Telegram-бот токен і всі провайдерські ключі. iOS-скрипт звертається до провайдера напряму; kill switch/блокування версій перевіряються через `/config` → `/api/config?platform=ios` (fail-open).
+- **Чому:** власник більше не хоче платити за спільний пул і тримати свої ключі в публічному доступі. Власні ключі знімають ліміти з сервера, дають користувачу контроль над моделлю/витратами, а безкоштовні пресети роблять старт без картки. Серверний фолбек прибрано свідомо: він би знову відкривав пул і приховував помилки ключа, які користувач має виправити.
+- **Чому саме такі моделі:** Gemini 3.8/3.6 Flash — найсильніші безкоштовні Flash-моделі з vision; Gemini 3.5/3.1 Flash-Lite — дешеві/швидкі запасні (офіційний free tier). Groq `qwen/qwen3.8-27b` — безкоштовна multimodal-модель (100 RPD, 8K TPM); GPT-OSS 120B/20B — швидкий текст. OpenRouter `google/gemma-4-31b-it:free`, `gemma-4-26b-a4b-it:free`, `nvidia/nemotron-3.5-super-vl:free`, `openrouter/free` — безкоштовні vision-моделі з каталогу (перевірено через `/api/v1/models`: 7 free+image, з них обрані придатні для шкільних тестів).
+- **Де:** `app/.../OwnProvider.kt`, `AiClient.kt`, `SettingsStore.kt`, `MainActivity.kt`, `Telemetry.kt`, `app/build.gradle.kts`, `userscript/solver-ios.user.js` (0.7.0), `worker/worker.js`, `stats-worker/worker.js` (`PUBLIC_MODEL_ENDPOINTS`), `AGENTS.md`, `docs/STATE.md`. Тести: `%TEMP%\opencode\byok-worker-test.mjs`, `byok-gate-test.mjs`, `%TEMP%\opencode\pwtest\ios_byok_070.mjs`.
+- **Нюанс:** старі Android 2.0.0 та iOS 0.6.1 після деплою отримають помилку/повідомлення про оновлення — це очікувано, бо пул закритий. Для iOS блокування версій тепер не серверне: скрипт сам відмовляється вирішувати, тому fail-open гейт не можна прибирати з `/config`. Прямі запити з Safari перевірені на CORS для Gemini/Groq/OpenRouter; для custom-провайдера CORS залежить від нього.
+
 ### 2026-12-17 — iOS: новий дизайн Naurok — окремі `.tb-answer` + чистка опцій на шлюзі
 
 - **Що:** у userscript 0.6.1 варіанти нового раннера Naurok беруться з `.tb-answers button.tb-answer`; fallback використовує лише видимий `innerText`, питання — з `.tb-question-text`. На `/api/gateway/solve` додано `gatewayPromptOptions` (прибирає HUD/контейнер/бейджі з промпту, мапить індекси назад) і `gatewayLettersForIndexes` (показує видиму літеру варіанта замість позиції).

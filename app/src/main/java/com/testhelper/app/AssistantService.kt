@@ -719,32 +719,9 @@ class AssistantService : Service() {
                     mode != AssistMode.FAST &&
                     (result.confidence < escalateThreshold ||
                         (result.needsSearch && result.confidence < 0.92))
-                val exaKeyEarly = if (AiClient.searchAvailable()) "gateway" else ""
-                val fallbackQueryEarly = result.searchQuery.ifBlank {
-                    listOf(result.question, result.answers.joinToString(" ") { it.text })
-                        .joinToString(" ")
-                        .trim()
-                }
-                // The setting is a master switch for web search: when it is
-                // off, no mode searches (deep checks still run, just without
-                // the web). When it is on, search runs only when the model
-                // itself flags uncertainty (needs_search) and is not confident
-                // — the confidence limit is stricter for faster modes. When a
-                // deep check is needed too, both share one second pass.
-                val searchConfLimit = when (mode) {
-                    AssistMode.MAX -> 0.95
-                    AssistMode.BALANCED -> 0.88
-                    AssistMode.AUTO -> 0.8
-                    AssistMode.FAST -> 0.7
-                }
-                val willSearch = SettingsStore.useSearch &&
-                    exaKeyEarly.isNotBlank() &&
-                    fallbackQueryEarly.isNotBlank() && !fromCache &&
-                    result.needsSearch &&
-                    result.confidence < searchConfLimit
-                var escalated = false
-                if (needsDeepCheck && !willSearch) {
-                    escalated = true
+                // A deep check is the only second pass: server-side web search
+                // is not available anymore, everything runs on the user key.
+                if (needsDeepCheck) {
                     try {
                         val r2 = withContext(Dispatchers.IO) {
                             AiClient.analyzeScreenshot(
@@ -763,48 +740,6 @@ class AssistantService : Service() {
                         }
                         if (r2.answers.isNotEmpty()) result = mergeInputFlags(r2, result)
                     } catch (_: Exception) {
-                    }
-                }
-
-                // Search refinement (willSearch computed before escalation).
-                // When a deep check is also needed, this single pass uses
-                // the image + search results together at deep effort.
-                if (willSearch) {
-                    try {
-                        val searchText = withContext(Dispatchers.IO) {
-                            AiClient.searchWeb(fallbackQueryEarly, exaKeyEarly)
-                        }
-                        val deepMode = needsDeepCheck &&
-                            (mode == AssistMode.AUTO || mode == AssistMode.BALANCED ||
-                                mode == AssistMode.MAX)
-                        val contextText = buildString {
-                            append(searchText)
-                            if (deepMode) {
-                                append("\n\nYour first quick answer may be wrong ")
-                                append("(confidence ${result.confidence}). ")
-                                append("Re-evaluate carefully from the image together with the search results above.")
-                            }
-                        }
-                        val refined = withContext(Dispatchers.IO) {
-                            AiClient.analyzeScreenshot(
-                                bitmap = bitmap!!,
-                                mode = when {
-                                    deepMode && mode == AssistMode.AUTO -> AssistMode.AUTO
-                                    deepMode && mode == AssistMode.MAX -> AssistMode.MAX
-                                    deepMode -> AssistMode.BALANCED
-                                    else -> AssistMode.FAST
-                                },
-                                languageCode = language,
-                                searchContext = contextText,
-                                previousJson = AiClient.resultToJson(result),
-                                includeImage = deepMode
-                            )
-                        }
-                        if (refined.answers.isNotEmpty() || result.answers.isEmpty()) {
-                            result = mergeInputFlags(refined, result)
-                        }
-                    } catch (_: Exception) {
-                        // keep the first answer if search refinement fails
                     }
                 }
 
@@ -840,7 +775,7 @@ class AssistantService : Service() {
                         mode = mode.name,
                         durationMs = System.currentTimeMillis() - startedMs,
                         confidence = result.confidence,
-                        searchUsed = willSearch,
+                        searchUsed = false,
                         question = result.question,
                         answerText = result.answers.joinToString(" • ") { it.text },
                         tokens = AiClient.lastTotalTokens,

@@ -439,6 +439,11 @@ private fun HelperScreen() {
     }
 
     fun launchAssistant() {
+        if (!SettingsStore.hasOwnProvider()) {
+            screen = AppScreen.OWN_KEY
+            Toast.makeText(context, "Спочатку додайте свій API-ключ", Toast.LENGTH_LONG).show()
+            return
+        }
         if (!Settings.canDrawOverlays(context)) {
             openOverlaySettings(context)
             return
@@ -818,6 +823,7 @@ private fun HelperScreen() {
                         batteryTitle = if (isXiaomi) "Автозапуск і фон" else "Робота у фоні",
                         onOverlayClick = { openOverlaySettings(context) },
                         onBatteryClick = { showOemHint = true },
+                        onOpenOwnKey = { screen = AppScreen.OWN_KEY },
                         updateBanner = updateBanner,
                         onUpdateOpen = { updateBanner?.let { updateInfo = it } },
                         onUpdateAction = {
@@ -1259,6 +1265,7 @@ private fun HomeScreen(
     batteryTitle: String,
     onOverlayClick: () -> Unit,
     onBatteryClick: () -> Unit,
+    onOpenOwnKey: () -> Unit = {},
     updateBanner: UpdateChecker.Info? = null,
     onUpdateOpen: () -> Unit = {},
     onUpdateAction: () -> Unit = {},
@@ -1323,6 +1330,69 @@ private fun HomeScreen(
                     onUpdate = onUpdateAction,
                     onHide = onUpdateHide
                 )
+            }
+        }
+
+        // BYOK is the only way Solver answers now: keep the key card visible
+        // until a usable key exists, then collapse it into a quiet status row.
+        val ownCfg = SettingsStore.ownProviderConfig()
+        val ownPreset = OwnProviders.byId(SettingsStore.ownProvider)
+        if (ownCfg == null) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(p.coralSoft)
+                    .border(1.dp, Coral.copy(alpha = 0.35f), RoundedCornerShape(22.dp))
+                    .padding(16.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Додайте свій API-ключ", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
+                    Text(
+                        "Solver відповідає лише через ваш ключ. Gemini, Groq і OpenRouter мають безкоштовні моделі — налаштування займає пару хвилин.",
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        color = p.body
+                    )
+                    Button(
+                        onClick = onOpenOwnKey,
+                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
+                    ) {
+                        Text("Додати ключ", fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        } else {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(p.card)
+                    .border(1.dp, p.stroke, RoundedCornerShape(18.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(ReadyGreen)
+                )
+                Spacer(Modifier.width(9.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text("Ключ активний", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
+                    Text(
+                        ownPreset.label + " · " + ownCfg.model,
+                        fontSize = 11.sp,
+                        color = p.muted,
+                        maxLines = 1
+                    )
+                }
+                TextButton(onClick = onOpenOwnKey) {
+                    Text("Змінити", fontSize = 12.5.sp, color = Coral)
+                }
             }
         }
 
@@ -2085,10 +2155,10 @@ private fun SettingsScreen(
     val p = LocalPalette.current
     val ownPreset = OwnProviders.byId(SettingsStore.ownProvider)
     val ownCfg = SettingsStore.ownProviderConfig()
-    val ownSummary = when {
-        OwnProviders.isServer(ownPreset.id) -> "Сервер Solver"
-        ownCfg != null -> ownPreset.label + " · " + ownCfg.model
-        else -> ownPreset.label + " · ключ не додано"
+    val ownSummary = if (ownCfg != null) {
+        ownPreset.label + " · " + ownCfg.model
+    } else {
+        ownPreset.label + " · ключ не додано"
     }
     ScreenColumn {
         Text("Налаштування", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
@@ -2237,14 +2307,6 @@ private fun SettingsScreen(
             HorizontalDivider(color = p.stroke)
             SettingToggle("Вібрація", vibration, onVibration)
             HorizontalDivider(color = p.stroke)
-            SettingToggle("Веб-пошук", useSearch, onUseSearch)
-            Text(
-                "Додатковий крок перевірки, коли режим роботи сам вирішує, що відповідь сумнівна. Вимкнено — програма відповідає без пошуку в інтернеті.",
-                fontSize = 11.5.sp,
-                lineHeight = 15.sp,
-                color = p.muted
-            )
-            HorizontalDivider(color = p.stroke)
             SettingToggle("Стелс-режим", stealth, onStealth)
             Text(
                 "Маленька напівпрозора зірка, приглушена картка відповіді і без вібрації.",
@@ -2260,10 +2322,10 @@ private fun SettingsScreen(
                 ownSummary,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = p.coralDeep
+                color = if (ownCfg != null) ReadyGreen else p.coralDeep
             )
             Text(
-                "Підключіть власний ключ Gemini, Groq, OpenRouter або DeepSeek — запити йтимуть напряму до провайдера, а ліміти будуть ваші. Ключ зберігається лише на цьому телефоні.",
+                "Solver відповідає лише через ваш ключ. Gemini, Groq і OpenRouter мають безкоштовні моделі — ключ створюється за кілька хвилин. Ключ зберігається тільки на цьому телефоні.",
                 fontSize = 12.sp,
                 lineHeight = 17.sp,
                 color = p.muted
@@ -2274,7 +2336,7 @@ private fun SettingsScreen(
                 shape = RoundedCornerShape(15.dp),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Coral)
             ) {
-                Text("Налаштувати", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(if (ownCfg != null) "Змінити ключ" else "Додати ключ", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             }
         }
 
@@ -2329,10 +2391,10 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
     var checkMessage by remember { mutableStateOf("") }
     var checking by remember { mutableStateOf(false) }
     val preset = OwnProviders.byId(provider)
+    val cfgNow = SettingsStore.ownProviderConfig()
 
     fun edited() {
         checkMessage = ""
-        AiClient.resetOwnCooldown()
     }
 
     ScreenColumn {
@@ -2361,6 +2423,35 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
         }
 
         InfoCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(if (cfgNow != null) ReadyGreen.copy(alpha = 0.14f) else p.coralSoft),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(if (cfgNow != null) "✓" else "!", fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                        color = if (cfgNow != null) ReadyGreen else p.coralDeep)
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        if (cfgNow != null) "Ключ додано · можна користуватися" else "Ключ ще не додано",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = p.ink
+                    )
+                    Text(
+                        if (cfgNow != null) preset.label + " · " + cfgNow.model else "Виберіть провайдера й вставте ключ нижче",
+                        fontSize = 11.5.sp,
+                        color = p.muted
+                    )
+                }
+            }
+        }
+
+        InfoCard {
             Text("Провайдер", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.body)
             OwnProviders.presets.chunked(2).forEach { rowItems ->
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2370,74 +2461,72 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                             SettingsStore.ownProvider = item.id
                             showKey = false
                             checkMessage = ""
-                            AiClient.resetOwnCooldown()
                         }
                     }
                 }
             }
             Text(preset.note, fontSize = 11.5.sp, lineHeight = 15.sp, color = p.muted)
+            if (preset.keyUrl.isNotBlank()) {
+                TextButton(onClick = {
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(preset.keyUrl)))
+                    }
+                }) {
+                    Text("Отримати ключ у " + preset.label, fontSize = 13.sp, color = Coral)
+                }
+            }
         }
 
-        if (OwnProviders.isServer(provider)) {
+        if (!OwnProviders.isCustom(provider)) {
             InfoCard {
-                Text("Сервер Solver", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
+                Text("Модель", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
                 Text(
-                    "Зараз відповіді йдуть через спільний сервер Solver — свій ключ не потрібен.",
-                    fontSize = 12.5.sp,
-                    lineHeight = 17.sp,
-                    color = p.body
-                )
-                Text(
-                    "Якщо хочете працювати на своїх лімітах, виберіть вище Gemini, Groq, OpenRouter, DeepSeek або «Інший» і вставте ключ.",
-                    fontSize = 12.5.sp,
-                    lineHeight = 17.sp,
+                    "Безкоштовні моделі вже підібрані під тести й скріншоти. Виберіть одну — ID можна змінити вручну.",
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
                     color = p.muted
                 )
-            }
-        } else {
-            InfoCard {
-                Text("Підключення", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
-                OutlinedTextField(
-                    value = key,
-                    onValueChange = {
-                        key = it
-                        SettingsStore.setOwnKey(provider, it)
-                        edited()
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text("API-ключ", fontSize = 13.sp) },
-                    placeholder = { Text("Вставте ключ провайдера", fontSize = 13.sp) },
-                    singleLine = true,
-                    visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = Coral.copy(alpha = 0.65f),
-                        unfocusedBorderColor = p.stroke,
-                        focusedContainerColor = p.soft,
-                        unfocusedContainerColor = p.soft,
-                        focusedTextColor = p.ink,
-                        unfocusedTextColor = p.ink,
-                        focusedLabelColor = p.coralDeep,
-                        unfocusedLabelColor = p.muted,
-                        cursorColor = Coral
-                    ),
-                    shape = RoundedCornerShape(16.dp)
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = { showKey = !showKey }) {
-                        Text(if (showKey) "Сховати" else "Показати", fontSize = 13.sp, color = Coral)
-                    }
-                    if (preset.keyUrl.isNotBlank()) {
-                        TextButton(onClick = {
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(preset.keyUrl)))
+                preset.models.forEach { item ->
+                    val selected = model == item.id
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(15.dp))
+                            .background(if (selected) p.coralSoft else p.soft)
+                            .border(
+                                if (selected) 1.5.dp else 1.dp,
+                                if (selected) Coral.copy(alpha = 0.7f) else p.stroke,
+                                RoundedCornerShape(15.dp)
+                            )
+                            .clickable {
+                                model = item.id
+                                SettingsStore.setOwnModel(provider, item.id)
+                                edited()
                             }
-                        }) {
-                            Text("Отримати ключ", fontSize = 13.sp, color = Coral)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(item.label, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.ink)
+                            Text(item.note, fontSize = 11.sp, lineHeight = 14.sp, color = p.muted)
+                        }
+                        if (item.free) {
+                            Text(
+                                "Безкоштовно",
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ReadyGreen,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(ReadyGreen.copy(alpha = 0.12f))
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                            )
+                        }
+                        if (selected) {
+                            Spacer(Modifier.width(6.dp))
+                            Text("✓", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Coral)
                         }
                     }
-                    Spacer(Modifier.weight(1f))
-                    Text("Зберігається автоматично", fontSize = 10.5.sp, color = p.faint)
                 }
                 OutlinedTextField(
                     value = model,
@@ -2447,8 +2536,8 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                         edited()
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Модель", fontSize = 13.sp) },
-                    placeholder = { Text("наприклад, gemini-3.5-flash-lite", fontSize = 13.sp) },
+                    label = { Text("ID моделі", fontSize = 13.sp) },
+                    placeholder = { Text(preset.model, fontSize = 13.sp) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = Coral.copy(alpha = 0.65f),
@@ -2463,20 +2552,79 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                     ),
                     shape = RoundedCornerShape(16.dp)
                 )
-                if (preset.models.isNotEmpty()) {
-                    Row(
-                        Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        preset.models.forEach { item ->
-                            PositionChip(item, model == item) {
-                                model = item
-                                SettingsStore.setOwnModel(provider, item)
-                                edited()
-                            }
-                        }
-                    }
+            }
+        } else {
+            InfoCard {
+                Text("Свій провайдер", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
+                Text(
+                    "Будь-який OpenAI-сумісний API. Адреса має починатися з https://, а ID моделі — точно збігатися з провайдером.",
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    color = p.muted
+                )
+                OutlinedTextField(
+                    value = model,
+                    onValueChange = {
+                        model = it
+                        SettingsStore.setOwnModel(provider, it)
+                        edited()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("ID моделі", fontSize = 13.sp) },
+                    placeholder = { Text("наприклад, gpt-4o-mini або deepseek-chat", fontSize = 12.5.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Coral.copy(alpha = 0.65f),
+                        unfocusedBorderColor = p.stroke,
+                        focusedContainerColor = p.soft,
+                        unfocusedContainerColor = p.soft,
+                        focusedTextColor = p.ink,
+                        unfocusedTextColor = p.ink,
+                        focusedLabelColor = p.coralDeep,
+                        unfocusedLabelColor = p.muted,
+                        cursorColor = Coral
+                    ),
+                    shape = RoundedCornerShape(16.dp)
+                )
+            }
+        }
+
+        InfoCard {
+            Text("Підключення", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
+            OutlinedTextField(
+                value = key,
+                onValueChange = {
+                    key = it
+                    SettingsStore.setOwnKey(provider, it)
+                    edited()
+                },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("API-ключ", fontSize = 13.sp) },
+                placeholder = { Text("Вставте ключ провайдера", fontSize = 13.sp) },
+                singleLine = true,
+                visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Coral.copy(alpha = 0.65f),
+                    unfocusedBorderColor = p.stroke,
+                    focusedContainerColor = p.soft,
+                    unfocusedContainerColor = p.soft,
+                    focusedTextColor = p.ink,
+                    unfocusedTextColor = p.ink,
+                    focusedLabelColor = p.coralDeep,
+                    unfocusedLabelColor = p.muted,
+                    cursorColor = Coral
+                ),
+                shape = RoundedCornerShape(16.dp)
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { showKey = !showKey }) {
+                    Text(if (showKey) "Сховати" else "Показати", fontSize = 13.sp, color = Coral)
                 }
+                Spacer(Modifier.weight(1f))
+                Text("Зберігається автоматично", fontSize = 10.5.sp, color = p.faint)
+            }
+            if (OwnProviders.isCustom(provider)) {
                 OutlinedTextField(
                     value = base,
                     onValueChange = {
@@ -2485,8 +2633,8 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                         edited()
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Адреса API", fontSize = 13.sp) },
-                    placeholder = { Text("https://...", fontSize = 13.sp) },
+                    label = { Text("Адреса API (Base URL)", fontSize = 13.sp) },
+                    placeholder = { Text("https://api.example.com/v1", fontSize = 13.sp) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = Coral.copy(alpha = 0.65f),
@@ -2501,52 +2649,58 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                     ),
                     shape = RoundedCornerShape(16.dp)
                 )
-                Button(
-                    onClick = {
-                        val cfg = SettingsStore.ownProviderConfig()
-                        if (cfg == null) {
-                            checkMessage = "Заповніть ключ, модель і адресу (https://...)"
-                            return@Button
+            }
+            Button(
+                onClick = {
+                    val cfg = SettingsStore.ownProviderConfig()
+                    if (cfg == null) {
+                        checkMessage = if (key.isBlank()) {
+                            "Спочатку вставте API-ключ"
+                        } else if (model.isBlank()) {
+                            "Вкажіть ID моделі"
+                        } else {
+                            "Адреса API має починатися з https://"
                         }
-                        checking = true
-                        checkMessage = ""
-                        scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                AiClient.testOwnProvider(cfg)
-                            }
-                            checkMessage = result
-                            checking = false
+                        return@Button
+                    }
+                    checking = true
+                    checkMessage = ""
+                    scope.launch {
+                        val result = withContext(Dispatchers.IO) {
+                            AiClient.testOwnProvider(cfg)
                         }
-                    },
-                    enabled = !checking,
-                    modifier = Modifier.fillMaxWidth().height(50.dp),
-                    shape = RoundedCornerShape(15.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
-                ) {
-                    Text(
-                        if (checking) "Перевіряю…" else "Перевірити ключ",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                if (checkMessage.isNotBlank()) {
-                    Text(
-                        checkMessage,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (checkMessage.startsWith("Ключ працює")) ReadyGreen else p.coralDeep
-                    )
-                }
+                        checkMessage = result
+                        checking = false
+                    }
+                },
+                enabled = !checking,
+                modifier = Modifier.fillMaxWidth().height(50.dp),
+                shape = RoundedCornerShape(15.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
+            ) {
+                Text(
+                    if (checking) "Перевіряю…" else "Перевірити ключ",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            if (checkMessage.isNotBlank()) {
+                Text(
+                    checkMessage,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (checkMessage.startsWith("Ключ працює")) ReadyGreen else p.coralDeep
+                )
             }
         }
 
         InfoCard {
             Text("Як це працює", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
             Text(
-                "• Ключ зберігається у налаштуваннях застосунку і не надсилається на сервер Solver.\n" +
-                    "• Запити йдуть напряму до вибраного провайдера — витрати й ліміти ваші.\n" +
-                    "• Якщо ключ не працює, модель недоступна або ліміт вичерпано, Solver тихо переходить на свій сервер, щоб відповідь все одно зʼявилась.\n" +
-                    "• Для Gemini ключ безкоштовний у Google AI Studio; для Groq — у Groq Console; для OpenRouter — в OpenRouter Keys.",
+                "• Ключ зберігається лише на цьому телефоні й не надсилається на сервер Solver.\n" +
+                    "• Запити йдуть напряму до вашого провайдера — витрати й ліміти ваші.\n" +
+                    "• Серверної підстраховки немає: якщо ключ не працює або ліміт вичерпано, виберіть іншу модель чи провайдера.\n" +
+                    "• Безкоштовні ключі: Google AI Studio (Gemini), Groq Console, OpenRouter (моделі з «free»).",
                 fontSize = 12.5.sp,
                 lineHeight = 18.sp,
                 color = p.body

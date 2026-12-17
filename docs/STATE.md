@@ -2,6 +2,26 @@
 
 > Оновлюй цей файл у кінці кожної сесії. На початку сесії читай його разом із `AGENTS.md` та `docs/DECISIONS.md`, а також перевіряй `git status` і `git log --oneline -5`.
 
+## 2026-12-17 — BYOK-only: власні ключі Gemini/Groq/OpenRouter + «Інший», серверний пул закрито
+
+- **Що:**
+  - **Android 2.1.0 (versionCode 10):** застосунок більше не має серверного фолбеку. `AiClient` робить лише прямий запит до провайдера користувача; ключі не вшиті в APK. Прибрано Telegram-бот токен і `TG_BOT_TOKEN`/`TG_CHAT_ID` з `BuildConfig`, прибрано `/api/llm`, `/api/search` і серверний Exa-пошук із клієнта.
+  - **Новий екран «Свій API-ключ»:** 4 пресети — Gemini, Groq, OpenRouter, «Інший». Кожен готовий пресет має список безкоштовних моделей із поясненням, навіщо вона; модель можна змінити вручну. Для «Інший» — ID моделі, Base URL і ключ. Є перевірка ключа через `/models`, а якщо провайдер не має `/models` — маленький реальний запит. На головній картка «Додайте свій API-ключ», поки ключа немає; запуск помічника без ключа відкриває екран ключа.
+  - **Міграції:** старий `own_provider=server` → Gemini; старий DeepSeek/OpenAI → «Інший» зі збереженим ключем; Gemini-ключі з давно видаленого пресета знову працюють.
+  - **iOS 0.7.0:** скрипт відповідає напряму з Safari (CORS перевірено для Gemini/Groq/OpenRouter), пресети Gemini/Groq/OpenRouter/«Інший», ті самі безкоштовні моделі, вибір моделі кнопками. Без ключа відкриває налаштування й не робить запитів. Старий DeepSeek/OpenAI мігрує в custom. Kill switch/блокування версій тепер перевіряються через `/config` → `/api/config?platform=ios` (fail-open).
+  - **Сервер:** `worker/worker.js` переписано у маленький воркер статистики + гейту; `/solve` повертає `410 own_key_required`. У `stats-worker/worker.js` публічні `/api/llm`, `/api/search`, `/api/gateway/*` повертають `410`; ключі лишилися в D1 `llm_keys` для власника, але назовні не віддаються. `/api/config` приймає `platform=ios`.
+- **Чому:** власник відмовився від своїх ключів і хоче, щоб користувачі платили/користувалися своїми лімітами; серверний пул більше не має бути загальнодоступним. Безкоштовні моделі підібрані під скріншоти й шкільні питання: Gemini 3.8/3.6 Flash, Gemini 3.5/3.1 Flash-Lite; Groq Qwen 3.8 27B (vision), GPT-OSS 120B/20B; OpenRouter Gemma 4 31B/26B A4B (free), Nemotron 3.5 Super VL (free), `openrouter/free`.
+- **Перевірено:**
+  - `.\gradlew.bat compileDebugKotlin` — OK; `assembleDebug` + `assemblePublic` — BUILD SUCCESSFUL; public APK 2 332 117 байт, `versionCode=10`, `versionName=2.1.0`; у DEX немає `TG_BOT_TOKEN`, `TG_CHAT_ID`, `OPENROUTER_API_KEY`, `DL_API_KEY`, `VAAYA_API_KEY`, `PACKET_API_KEY`, `KADO_API_KEYS`, `SEARCH_KEY_FROM_BUILD`.
+  - `node --check worker/worker.js`, `stats-worker/worker.js`, `userscript/solver-ios.user.js` — OK.
+  - `byok-worker-test.mjs` — 8/8 PASS: `/api/llm`, `/api/search`, `/api/gateway/solve` → 410; `/api/config` для iOS 200 з `llmGateway:false`; iOS `/solve` → 410; `/event` (install + answer telemetry) працює; `/config` fail-open.
+  - `byok-ios-answer-db-test.mjs` — PASS: iOS `answer_success` пишеться у 25 колонок D1 з правильними полями (question/answer/letter/options), не ламаючи статистику.
+  - `byok-gate-test.mjs` — 4/4 PASS: блокування iOS 0.7.0 через адмінку → `/api/config?platform=ios` повертає кастомний текст; Android-версія не блокується iOS-записом; розблокування працює.
+  - Playwright WebKit (`ios_byok_070.mjs`, iPhone 14 Pro) — 20/20 PASS: Gemini/Groq/OpenRouter/custom прямі запити з правильними моделями, `Bearer`-ключем, vision-бюджетом; без ключа — панель і тост; старий DeepSeek-ключ мігрує і відповідає; gate-блок не робить запит; 401 показує «Ключ не підходить» без фолбеку; у налаштуваннях 4 пресети, без «Сервера», з безкоштовними моделями.
+  - Емулятор `Medium_Phone_API_37.0`: public APK встановлено, головна показує картку «Додайте свій API-ключ»; перехід у «Свій API-ключ» показує пресети Gemini/Groq/OpenRouter/«Інший», безкоштовні моделі (Gemini 3.8/3.6/3.5 Flash-Lite) і поле ключа; введений тестовий ключ зберігся, «Перевірити ключ» повернув повідомлення провайдера без падіння.
+- **Не задеплоєно й не випущено:** зміни лише в коді/APK. Щоб дійшло до користувачів, потрібні явні команди власника: деплой `stats-worker` + `worker`, push userscript у `main` і публікація APK `Solver.apk`.
+- **Наступні кроки:** повний тест на емуляторі/реальних пристроях, перевірка живих безкоштовних ключів на реальних тестових сторінках, рішення власника про реліз.
+
 ## 2026-12-17 — Нові no-card провайдери в пулі + Gemini 3.8/3.6 Flash
 
 - **Що:** у `stats-worker/worker.js` додано провайдерів `zai` (GLM-4.7/4.6V Flash, code 100), `cloudflare` (Workers AI, code 101), `requesty` (free router, code 102), `github` (GitHub Models, code 103); усі — з `/models`/test-перевіркою, місцем у vision/text-ланцюгах і підписами в адмінці. Cloudflare використовує фіксований Account ID `9fed7e7fc453e18ee0320979d7f801aa`. Requesty підключено до безкоштовних `nvidia/nemotron-3.5-lightning-30b-a3b` (текст) і `google/gemma-4-31b-it` (vision). Додано Gemini `3.8-flash`/`3.6-flash` (free tier, 500/день на модель, 14 RPM) і поставлено їх перед 3.1/3.5 Lite; для 3.5+ більше не надсилається `reasoning_effort`.

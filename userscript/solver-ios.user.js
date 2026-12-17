@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.6.1
-// @description  Плаваюча кнопка на сторінці тесту: читає питання і варіанти зі сторінки та показує літеру правильної відповіді.
+// @version      0.7.0
+// @description  Плаваюча кнопка на сторінці тесту: читає питання і варіанти зі сторінки та показує літеру правильної відповіді. Працює на вашому API-ключі.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
 // @match        https://naurok.ua/*
@@ -18,18 +18,21 @@
 (function () {
   'use strict';
 
-  // Адреса твого сервера (Cloudflare Worker). Заміни після деплою.
+  // Адреса сервера Solver: тільки статистика й перевірка доступу.
+  // Відповіді йдуть напряму до API-провайдера з ключем користувача.
   var WORKER_URL = 'https://solver-ios.arewfast535.workers.dev/solve';
+  var WORKER_BASE = WORKER_URL.replace(/\/solve$/, '');
   // Токен доступу до сервера (якщо задано на сервері). Порожньо — без токена.
   var SOLVER_TOKEN = '';
   // Має збігатися з @version у шапці: сервер показує цю версію в адмінці й
   // може заблокувати старі скрипти, вимагаючи перевстановити актуальний.
-  var SCRIPT_VERSION = '0.6.1';
+  var SCRIPT_VERSION = '0.7.0';
 
   // Anonymous usage statistics (same dashboard as Android): a random install
-  // id kept in localStorage, install/daily-open pings, and the server records
-  // every answer itself. No question contents are stored.
-  var STATS_EVENT_URL = WORKER_URL.replace(/\/solve$/, '') + '/event';
+  // id kept in localStorage, install/daily-open pings. No question contents
+  // are stored and provider keys never leave the device.
+  var STATS_EVENT_URL = WORKER_BASE + '/event';
+  var GATE_URL = WORKER_BASE + '/config';
 
   function installId() {
     try {
@@ -70,9 +73,30 @@
     } catch (e) { /* stats must never break the script */ }
   }
 
+  // Answer telemetry for the owner's dashboard (no keys, no provider bodies).
+  function statsAnswer(evt, data) {
+    try {
+      var headers = { 'Content-Type': 'application/json' };
+      if (SOLVER_TOKEN) headers['X-Solver-Token'] = SOLVER_TOKEN;
+      fetch(STATS_EVENT_URL, {
+        method: 'POST',
+        headers: headers,
+        body: JSON.stringify({ installId: installId(), event: evt, version: SCRIPT_VERSION, data: data || {} }),
+        keepalive: true
+      }).catch(function () {});
+    } catch (e) { /* stats must never break the script */ }
+  }
+
+  function providerCode(prov) {
+    if (prov === 'gemini') return 70;
+    if (prov === 'groq') return 71;
+    if (prov === 'openrouter') return 72;
+    return 74;
+  }
+
   var LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
 
-  var btn, label, answerDetail, busy = false, revertTimer = null;
+  var btn, label, answerDetail, busy = false, gateBusy = false, revertTimer = null;
   var SOLVER_UI_SELECTOR = '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-toast,#solver-blocked-notice';
 
   function normalize(s) {
@@ -557,53 +581,93 @@
     });
   }
 
-  // ---- Optional own provider key (direct calls, bypasses our worker) ----
-  // Gemini preset was removed on purpose. Gemini can still be used through
-  // "Свій варіант" (custom URL/model), but it is not offered as a preset.
+  // ---- Own API key (BYOK): all answers use the user's provider ----
+  // Ready presets: Gemini, Groq, OpenRouter. Each lists free models that work
+  // for school screenshots and text questions. "custom" covers any other
+  // OpenAI-compatible API (base URL + model id + key). There is no server
+  // provider pool anymore.
+  var DEFAULT_PROVIDER = 'gemini';
   var PRESETS = {
-    deepseek: { url: 'https://api.deepseek.com/v1', model: 'deepseek-chat', label: 'Ключ DeepSeek' },
+    gemini: {
+      url: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      model: 'gemini-3.8-flash',
+      label: 'Ключ Google Gemini',
+      keyUrl: 'https://aistudio.google.com/apikey',
+      models: [
+        { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', note: 'Найрозумніша · читає скріншоти' },
+        { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash', note: 'Швидка й стабільна' },
+        { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite', note: 'Легка · багато запитів' },
+        { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite', note: 'Запасна легка модель' }
+      ]
+    },
+    groq: {
+      url: 'https://api.groq.com/openai/v1',
+      model: 'qwen/qwen3.8-27b',
+      label: 'Ключ Groq',
+      keyUrl: 'https://console.groq.com/keys',
+      models: [
+        { id: 'qwen/qwen3.8-27b', label: 'Qwen 3.8 27B', note: 'Бачить скріншоти · дуже швидка' },
+        { id: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B', note: 'Сильний текст' },
+        { id: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B', note: 'Найшвидший текст' }
+      ]
+    },
+    openrouter: {
+      url: 'https://openrouter.ai/api/v1',
+      model: 'google/gemma-4-31b-it:free',
+      label: 'Ключ OpenRouter',
+      keyUrl: 'https://openrouter.ai/keys',
+      models: [
+        { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (free)', note: 'Безкоштовна · бачить скріншоти' },
+        { id: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL (free)', note: 'Vision-модель · повільніша' },
+        { id: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B A4B (free)', note: 'Легша й швидша' },
+        { id: 'openrouter/free', label: 'OpenRouter Free Router', note: 'Автовибір безкоштовної моделі' }
+      ]
+    }
   };
 
   function apiKeysMap() {
     try { return JSON.parse(localStorage.getItem('solver_keys') || '{}') || {}; } catch (e) { return {}; }
   }
+  function presetModels(prov) {
+    var p = PRESETS[prov];
+    return p && p.models ? p.models : [];
+  }
+  function providerKeyPage(prov) {
+    var p = PRESETS[prov];
+    return p ? p.keyUrl : '';
+  }
   function selectedProvider() {
-    var prov = 'server';
-    try { prov = localStorage.getItem('solver_provider') || 'server'; } catch (e) {}
-    // Gemini preset was removed. Old installs that selected it fall back to
-    // the server instead of trying a preset that no longer exists. The key is
-    // left in localStorage; the user can still use Gemini via "Свій варіант".
-    if (prov === 'gemini') {
-      prov = 'server';
-      try { localStorage.setItem('solver_provider', 'server'); } catch (e0) {}
-    }
-    if (prov === 'openai' || prov === 'anthropic' || prov === 'openrouter') {
+    var prov = '';
+    try { prov = localStorage.getItem('solver_provider') || ''; } catch (e) {}
+    var map = apiKeysMap();
+    // Old DeepSeek/OpenAI/Anthropic presets become "custom" with their key kept.
+    if (prov === 'deepseek' || prov === 'openai' || prov === 'anthropic') {
+      var legacy = {
+        deepseek: { url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+        openai: { url: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+        anthropic: { url: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-5' }
+      }[prov];
       try {
-        var legacy = {
-          openai: { url: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
-          anthropic: { url: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-5' },
-          openrouter: { url: 'https://openrouter.ai/api/v1', model: '' }
-        }[prov];
-        var fields = {};
-        try { fields = (JSON.parse(localStorage.getItem('solver_preset_fields') || '{}') || {})[prov] || {}; } catch (e2) {}
-        var map = apiKeysMap();
-        var key = (map[prov] || '').trim();
-        if (!key && prov === 'openrouter') {
-          try { key = (localStorage.getItem('solver_or_key') || '').trim(); } catch (e3) {}
-        }
-        var model = fields.model || legacy.model;
-        if (prov === 'openrouter' && !model) {
-          model = (Date.now() < OR_FREE_UNTIL) ? 'meta/muse-ember-1.1:free' : 'meta/muse-ember';
-        }
+        var fields = (JSON.parse(localStorage.getItem('solver_preset_fields') || '{}') || {})[prov] || {};
         localStorage.setItem('solver_custom_url', fields.url || legacy.url);
-        localStorage.setItem('solver_custom_model', model);
-        localStorage.setItem('solver_custom_key', key);
-        map.custom = key;
-        localStorage.setItem('solver_keys', JSON.stringify(map));
-        localStorage.setItem('solver_provider', 'custom');
-        prov = 'custom';
-      } catch (e4) { prov = 'custom'; }
+        localStorage.setItem('solver_custom_model', fields.model || legacy.model);
+        localStorage.setItem('solver_custom_key', (map[prov] || '').trim());
+      } catch (e2) {}
+      prov = 'custom';
     }
+    // The old OpenRouter fallback stored its key in a separate slot.
+    if (prov === 'openrouter' && !map.openrouter) {
+      try {
+        var orKey = (localStorage.getItem('solver_or_key') || '').trim();
+        if (orKey) {
+          map.openrouter = orKey;
+          localStorage.setItem('solver_keys', JSON.stringify(map));
+        }
+      } catch (e3) {}
+    }
+    if (!prov || prov === 'server') prov = DEFAULT_PROVIDER;
+    if (!PRESETS[prov] && prov !== 'custom') prov = DEFAULT_PROVIDER;
+    try { localStorage.setItem('solver_provider', prov); } catch (e4) {}
     return prov;
   }
   function providerKey(prov) {
@@ -629,17 +693,13 @@
       var all = JSON.parse(localStorage.getItem('solver_preset_fields') || '{}') || {};
       saved = all[prov] || {};
     } catch (e) {}
-    var model = saved.model || preset.model;
-    return { url: saved.url || preset.url, model: model };
+    return { url: preset.url, model: saved.model || preset.model };
   }
   function useDirectProvider() {
     var prov = selectedProvider();
-    if (prov === 'server') return false;
     var cfg = providerConfig(prov);
     return !!providerKey(prov) && !!cfg.url && !!cfg.model;
   }
-
-  var OR_FREE_UNTIL = Date.parse('2026-12-16T07:59:00Z');
 
   function buildMessages(question, optionTexts, text) {
     var system =
@@ -734,14 +794,26 @@
       temperature: tp.temperature,
       max_tokens: tp.maxTokens
     };
-    if (tp.level === 'deep') {
-      var u = cfg.url || '';
-      if (u.indexOf('openrouter.ai') >= 0 || u.indexOf('api.openai.com') >= 0) body.reasoning_effort = 'high';
+    var host = cfg.url || '';
+    if (host.indexOf('googleapis.com') >= 0) {
+      // Gemini always spends tokens on thinking; keep a safe JSON budget.
+      body.max_tokens = Math.max(body.max_tokens, 3200);
+      body.reasoning_effort = 'low';
+    } else if (host.indexOf('openrouter.ai') >= 0) {
+      body.max_tokens = Math.max(body.max_tokens, 4000);
+      body.reasoning = { effort: tp.level === 'deep' ? 'high' : 'low' };
+    } else if (host.indexOf('groq.com') >= 0) {
+      body.max_tokens = Math.max(body.max_tokens, 2600);
+      body.reasoning_effort = 'low';
     }
     var headers = {
       'Content-Type': 'application/json',
       'Authorization': 'Bearer ' + key
     };
+    if (host.indexOf('openrouter.ai') >= 0) {
+      headers['HTTP-Referer'] = 'https://solver.arewfast535.workers.dev';
+      headers['X-Title'] = 'Solver';
+    }
     return fetch(url, {
       method: 'POST',
       headers: headers,
@@ -749,7 +821,8 @@
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
         if (!r.ok) throw new Error('provider failed (' + r.status + ')');
-        var content = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
+        var msg = (j.choices && j.choices[0] && j.choices[0].message) || {};
+        var content = msg.content || msg.reasoning_content || '';
         var parsed = parseModelJson(content);
         var normalized = normalizeAnswer(parsed, optionTexts);
         if (!normalized || (!normalized.letter && !normalized.text)) throw new Error('empty provider answer');
@@ -758,34 +831,75 @@
     });
   }
 
-  function solveViaWorker(question, optionTexts, text) {
-    var headers = { 'Content-Type': 'application/json' };
-    if (SOLVER_TOKEN) headers['X-Solver-Token'] = SOLVER_TOKEN;
-    return fetch(WORKER_URL, {
-      method: 'POST',
-      headers: headers,
-      body: JSON.stringify({
-        installId: installId(),
-        version: SCRIPT_VERSION,
-        question: question,
-        options: optionTexts,
-        text: text,
-        thinking: thinkingLevel()
-      })
-    }).then(function (r) {
-      return r.json().catch(function () { return {}; }).then(function (j) {
-        if (!r.ok) {
-          var err = new Error(j.error || ('Помилка сервера (' + r.status + ')'));
-          err.code = j.code || '';
-          throw err;
-        }
-        return j;
-      });
+  function providerErrorMessage(e) {
+    var m = String((e && e.message) || '');
+    if (m === 'Failed to fetch' || m === 'Load failed' || m === 'NetworkError when attempting to fetch resource.') {
+      return 'Немає зв’язку з провайдером. Перевірте інтернет.';
+    }
+    if (m === 'provider incomplete') return 'Додайте API-ключ у налаштуваннях';
+    var code = (m.match(/\((\d{3})\)/) || [])[1] || '';
+    if (code === '401' || code === '403') return 'Ключ не підходить або немає доступу до моделі';
+    if (code === '402') return 'На ключі закінчилися кошти або ліміт';
+    if (code === '404') return 'Модель не знайдена. Перевірте ID моделі';
+    if (code === '429') return 'Ліміт провайдера вичерпано. Зачекайте або змініть модель';
+    if (code === '400') return 'Провайдер відхилив запит. Перевірте модель';
+    if (/empty provider answer/.test(m)) return 'Модель не дала відповідь. Спробуйте іншу модель';
+    return 'Не вдалося отримати відповідь. Спробуйте ще раз';
+  }
+
+  // iOS has no server-side solve anymore, so the kill switch / version block
+  // is checked through the small stats endpoint (fail-open on network errors).
+  var gatePromise = null;
+  function ensureGate() {
+    if (gatePromise) return gatePromise;
+    var opts = { method: 'GET', cache: 'no-store' };
+    var ctrl = null;
+    try {
+      if (window.AbortController) {
+        ctrl = new AbortController();
+        opts.signal = ctrl.signal;
+        setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 4000);
+      }
+    } catch (e) {}
+    var url = GATE_URL + '?installId=' + encodeURIComponent(installId()) +
+      '&version=' + encodeURIComponent(SCRIPT_VERSION);
+    gatePromise = fetch(url, opts).then(function (r) {
+      return r.json().catch(function () { return {}; });
+    }).then(function (j) {
+      return { blocked: !!(j && j.blocked), code: (j && j.code) || '', message: (j && j.message) || '' };
+    }).catch(function () {
+      return { blocked: false, code: '', message: '' };
     });
+    setTimeout(function () { gatePromise = null; }, 60000);
+    return gatePromise;
   }
 
   function solve() {
+    if (busy || gateBusy) return;
+    gateBusy = true;
+    ensureGate().then(function (g) {
+      gateBusy = false;
+      if (g.blocked) {
+        clearAnswerCache();
+        if (!isBlockNoticeSnoozed()) showBlockedNotice(g.message || 'Доступ обмежено', g.code);
+        return;
+      }
+      solveNow();
+    }).catch(function () {
+      gateBusy = false;
+      solveNow();
+    });
+  }
+
+  function solveNow() {
     if (busy) return;
+    if (!useDirectProvider()) {
+      var panel = document.getElementById('solver-settings-panel');
+      if (panel) setPanelOpen(panel, true);
+      if (!ghostHideToast()) showToast('Спочатку додайте свій API-ключ у налаштуваннях', 4500, true);
+      return;
+    }
+    var solveStartedMs = Date.now();
     hideBlockedNotice();
     var options = extractOptions();
     var question = extractQuestion(options);
@@ -817,11 +931,7 @@
       }
     }
     var page = pageText();
-    var promise = useDirectProvider()
-      ? solveViaProvider(question, optionTexts, page).catch(function () {
-          return solveViaWorker(question, optionTexts, page);
-        })
-      : solveViaWorker(question, optionTexts, page);
+    var promise = solveViaProvider(question, optionTexts, page);
 
     promise
       .then(function (ans) {
@@ -833,19 +943,30 @@
           markOption(options, ans);
           if (!ghostHideToast()) showToast(letter ? ('Відповідь: ' + letter + (text ? ' — ' + text.slice(0, 80) : '')) : text.slice(0, 120), 6000);
           scheduleRevert();
+          statsAnswer('answer_success', {
+            mode: 'IOS',
+            durationMs: Date.now() - solveStartedMs,
+            confidence: typeof ans.confidence === 'number' ? ans.confidence : 0,
+            keyIndex: providerCode(selectedProvider()),
+            question: String(question || '').slice(0, 400),
+            answerText: String(ans.text || '').slice(0, 300),
+            answerLetter: String(letter || '').slice(0, 40),
+            optionsCount: optionTexts.length,
+            options: optionTexts
+          });
         } else {
           if (!ghostHideToast()) showToast('Не вдалося отримати відповідь', 4000, true);
           revertPill();
         }
       })
       .catch(function (e) {
-        var blockCodes = { kill_switch: 1, version_blocked: 1, banned: 1, outdated: 1 };
-        if (e && blockCodes[e.code]) {
-          clearAnswerCache();
-          if (!isBlockNoticeSnoozed()) showBlockedNotice(e.message || 'Доступ обмежено', e.code);
-        } else if (!ghostHideToast()) {
-          showToast(e.message === 'Failed to fetch' ? 'Немає зв’язку із сервером' : e.message, 4500, true);
-        }
+        if (!ghostHideToast()) showToast(providerErrorMessage(e), 4500, true);
+        statsAnswer('answer_error', {
+          mode: 'IOS',
+          durationMs: Date.now() - solveStartedMs,
+          keyIndex: providerCode(selectedProvider()),
+          error: providerErrorMessage(e).slice(0, 120)
+        });
         revertPill();
       })
       .finally(function () {
@@ -857,9 +978,10 @@
   var panelProvider = null;
 
   function providerDisplayName(prov) {
-    if (prov === 'server') return 'Сервер Solver';
     if (prov === 'custom') return 'Свій варіант';
-    if (prov === 'deepseek') return 'DeepSeek';
+    if (prov === 'gemini') return 'Google Gemini';
+    if (prov === 'groq') return 'Groq';
+    if (prov === 'openrouter') return 'OpenRouter';
     return prov ? prov.charAt(0).toUpperCase() + prov.slice(1) : 'Провайдер';
   }
   function thinkingLabel(lvl) {
@@ -871,7 +993,6 @@
     var state = panel.querySelector('#solver-key-state');
     var text = panel.querySelector('#solver-key-state-text');
     if (!state || !text) return;
-    if (prov === 'server') { state.style.display = 'none'; return; }
     state.style.display = 'flex';
     var input = panel.querySelector('#solver-or-key-input');
     var typed = input ? input.value.trim() : '';
@@ -884,7 +1005,7 @@
       text.textContent = 'Ключ збережено на цьому пристрої';
     } else {
       state.className = 'solver-key-state is-empty';
-      text.textContent = 'Ключ не вказано — запити йтимуть на сервер Solver';
+      text.textContent = 'Ключ не вказано — без нього Solver не відповідатиме';
     }
   }
   function refreshPanelSummary(panel) {
@@ -892,7 +1013,7 @@
     var prov = panelProvider || selectedProvider();
     var cfg = providerConfig(prov);
     var hasKey = !!providerKey(prov);
-    var directReady = prov !== 'server' && hasKey && !!cfg.url && !!cfg.model;
+    var directReady = hasKey && !!cfg.url && !!cfg.model;
     var title = panel.querySelector('#solver-summary-title');
     var sub = panel.querySelector('#solver-summary-sub');
     var badge = panel.querySelector('#solver-summary-badge');
@@ -900,22 +1021,21 @@
     var ah = autoRevertMs();
     var ahLabel = ah > 0 ? (Math.round(ah / 1000) + ' с') : 'не ховається';
     var parts = [ahLabel, thinkingLabel(thinkingLevel()), ghostOn() ? 'Ghost увімк.' : 'Ghost вимк.'];
-    if (title) title.textContent = prov === 'custom' && cfg.model ? 'Свій варіант · ' + cfg.model : providerDisplayName(prov);
+    if (title) title.textContent = providerDisplayName(prov) + (cfg.model ? ' · ' + cfg.model : '');
     if (sub) {
-      if (prov === 'server') sub.textContent = 'Ключ не потрібен · ' + parts.join(' · ');
-      else if (directReady) sub.textContent = 'Свій ключ · ' + parts.join(' · ');
+      if (directReady) sub.textContent = 'Ключ додано · ' + parts.join(' · ');
       else {
-        var why = !hasKey ? 'Ключ не вказано' : 'Вкажіть URL і модель';
-        sub.textContent = why + ' · працює сервер Solver · ' + parts.join(' · ');
+        var why = !hasKey ? 'Додайте ключ' : 'Вкажіть модель';
+        sub.textContent = why + ' · ' + parts.join(' · ');
       }
     }
     if (badge) {
-      badge.textContent = prov === 'server' ? 'Сервер' : (directReady ? 'Готово' : 'Сервер');
-      badge.className = 'solver-summary-badge ' + (prov === 'server' ? 'is-server' : (directReady ? 'is-ready' : 'is-fallback'));
+      badge.textContent = directReady ? 'Готово' : 'Ключ';
+      badge.className = 'solver-summary-badge ' + (directReady ? 'is-ready' : 'is-fallback');
     }
     if (box) {
       box.classList.toggle('is-ready', directReady);
-      box.classList.toggle('is-fallback', prov !== 'server' && !directReady);
+      box.classList.toggle('is-fallback', !directReady);
     }
   }
 
@@ -942,15 +1062,67 @@
       eyeBtn.setAttribute('aria-label', 'Показати ключ');
     }
     if (label) {
-      var preset = PRESETS[prov];
-      label.textContent = preset ? preset.label : (prov === 'custom' ? 'Ключ провайдера' : 'Ключ провайдера (необов’язково)');
+      var presetLabel = PRESETS[prov];
+      label.textContent = presetLabel ? presetLabel.label : 'Ключ провайдера';
     }
+    var keyLinkRow = panel.querySelector('#solver-key-link-row');
+    var keyLink = panel.querySelector('#solver-key-link');
+    var keyPage = providerKeyPage(prov);
+    if (keyLinkRow) keyLinkRow.style.display = keyPage ? 'block' : 'none';
+    if (keyLink && keyPage) keyLink.setAttribute('href', keyPage);
     if (urlInput) urlInput.value = cfg.url;
     if (modelInput) modelInput.value = cfg.model;
+    var isCustom = prov === 'custom';
+    var urlField = panel.querySelector('#solver-url-field');
+    var modelField = panel.querySelector('#solver-model-field');
+    var modelSec = panel.querySelector('#solver-model-sec');
+    var modelChips = panel.querySelector('#solver-model-chips');
+    if (urlField) urlField.style.display = isCustom ? 'block' : 'none';
+    if (modelField) modelField.style.display = isCustom ? 'block' : 'none';
+    if (modelSec) modelSec.style.display = isCustom ? 'none' : 'flex';
+    if (modelChips) {
+      modelChips.style.display = isCustom ? 'none' : 'flex';
+      modelChips.innerHTML = '';
+      if (!isCustom) {
+        presetModels(prov).forEach(function (m) {
+          var chip = document.createElement('button');
+          chip.type = 'button';
+          chip.className = 'solver-model' + (cfg.model === m.id ? ' solver-chip-active' : '');
+          chip.setAttribute('data-model', m.id);
+          var txt = document.createElement('span');
+          txt.className = 'solver-model-txt';
+          var nm = document.createElement('span');
+          nm.className = 'solver-model-name';
+          nm.textContent = m.label;
+          var nt = document.createElement('span');
+          nt.className = 'solver-model-note';
+          nt.textContent = m.note || '';
+          txt.appendChild(nm);
+          txt.appendChild(nt);
+          var free = document.createElement('span');
+          free.className = 'solver-model-free';
+          free.textContent = 'Безкоштовно';
+          chip.appendChild(txt);
+          chip.appendChild(free);
+          chip.addEventListener('click', function (e) {
+            e.stopPropagation();
+            try {
+              var all = JSON.parse(localStorage.getItem('solver_preset_fields') || '{}') || {};
+              all[prov] = all[prov] || {};
+              all[prov].model = m.id;
+              localStorage.setItem('solver_preset_fields', JSON.stringify(all));
+            } catch (err) {}
+            if (modelInput) modelInput.value = m.id;
+            refreshSettingsPanel(panel, prov);
+          });
+          modelChips.appendChild(chip);
+        });
+      }
+    }
     var saveLabel = panel.querySelector('#solver-save-label');
-    if (saveLabel) saveLabel.textContent = prov === 'server' ? 'Готово' : 'Зберегти';
+    if (saveLabel) saveLabel.textContent = 'Зберегти';
     var deleteBtn = panel.querySelector('#solver-delete-key');
-    if (deleteBtn) deleteBtn.style.display = (prov !== 'server' && providerKey(prov)) ? 'flex' : 'none';
+    if (deleteBtn) deleteBtn.style.display = providerKey(prov) ? 'flex' : 'none';
     refreshGhostControls(panel);
     refreshThinkingControls(panel);
     refreshAutoHideControls(panel);
@@ -967,10 +1139,9 @@
     var conn = panel.querySelector('#solver-connection');
     var connNote = panel.querySelector('#solver-connection-note');
     var serverNote = panel.querySelector('#solver-server-note');
-    var isServer = prov === 'server';
-    if (conn) conn.style.display = isServer ? 'none' : 'block';
-    if (connNote) connNote.style.display = isServer ? 'none' : 'block';
-    if (serverNote) serverNote.style.display = isServer ? 'block' : 'none';
+    if (conn) conn.style.display = 'block';
+    if (connNote) connNote.style.display = 'block';
+    if (serverNote) serverNote.style.display = 'none';
   }
 
   function setPanelOpen(panel, open) {
@@ -1188,6 +1359,15 @@
       '.solver-sec:after{content:"";flex:1;height:1px;background:rgba(255,255,255,.09);}' +
       '.solver-card{background:rgba(255,255,255,.055);border:1px solid rgba(255,255,255,.09);border-radius:20px;overflow:hidden;box-shadow:inset 0 1px 0 rgba(255,255,255,.06);}' +
       '.solver-providers{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}' +
+      '.solver-models{display:flex;flex-direction:column;gap:7px;margin:0 0 2px;}' +
+      '.solver-model{display:flex;align-items:center;gap:9px;width:100%;padding:10px 12px;border-radius:15px;border:1px solid rgba(255,255,255,.09);background:rgba(255,255,255,.045);color:#D5DDEE;text-align:left;cursor:pointer;transition:background .16s,border-color .16s,box-shadow .16s,transform .12s;-webkit-tap-highlight-color:transparent;}' +
+      '.solver-model:active{transform:scale(.985);}' +
+      '.solver-model-txt{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;line-height:1.2;}' +
+      '.solver-model-name{font:650 12.5px/1.25 system-ui,sans-serif;color:#E8EDF9;}' +
+      '.solver-model-note{font:500 10.5px/1.3 system-ui,sans-serif;color:rgba(190,202,228,.58);}' +
+      '.solver-model-free{font:700 9px/1 system-ui,sans-serif;letter-spacing:.04em;text-transform:uppercase;padding:4px 6px;border-radius:999px;border:1px solid rgba(74,222,128,.28);color:#86EFAC;background:rgba(74,222,128,.09);white-space:nowrap;flex:0 0 auto;}' +
+      '.solver-model.solver-chip-active{border-color:rgba(255,150,110,.66);background:linear-gradient(135deg,rgba(255,106,61,.22),rgba(255,61,110,.13));box-shadow:0 8px 18px rgba(255,80,80,.14),inset 0 1px 0 rgba(255,255,255,.14);}' +
+      '.solver-model.solver-chip-active .solver-model-name{color:#fff;}' +
       '.solver-prov{position:relative;display:flex;align-items:center;gap:8px;padding:10px;border-radius:16px;border:1px solid rgba(255,255,255,.09);background:rgba(255,255,255,.05);color:#D5DDEE;font:600 13px system-ui,sans-serif;text-align:left;cursor:pointer;box-shadow:inset 0 1px 0 rgba(255,255,255,.06);transition:background .16s,border-color .16s,box-shadow .16s,transform .12s;-webkit-tap-highlight-color:transparent;min-height:60px;min-width:0;}' +
       '.solver-prov:active{transform:scale(.97);}' +
       '.solver-prov-ico{width:30px;height:30px;border-radius:10px;flex:0 0 30px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.08);}' +
@@ -1391,28 +1571,31 @@
         '<div class="solver-summary" id="solver-summary">' +
           '<span class="solver-summary-dot"></span>' +
           '<div class="solver-summary-body">' +
-            '<div class="solver-summary-title" id="solver-summary-title">Сервер Solver</div>' +
-            '<div class="solver-summary-sub" id="solver-summary-sub">Ключ не потрібен · 10 с · Стандарт · Ghost вимк.</div>' +
+            '<div class="solver-summary-title" id="solver-summary-title">Google Gemini · gemini-3.8-flash</div>' +
+            '<div class="solver-summary-sub" id="solver-summary-sub">Додайте ключ · 10 с · Стандарт · Ghost вимк.</div>' +
           '</div>' +
-          '<span class="solver-summary-badge is-server" id="solver-summary-badge">Сервер</span>' +
+          '<span class="solver-summary-badge is-fallback" id="solver-summary-badge">Ключ</span>' +
         '</div>' +
         '<div class="solver-sec">Провайдер</div>' +
         '<div class="solver-providers">' +
-          '<button type="button" data-provider="server" class="solver-prov"><span class="solver-prov-ico" style="color:#FF9A6B">' + ICON.cloud + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Сервер</span><span class="solver-prov-sub">Без ключа</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
-          '<button type="button" data-provider="deepseek" class="solver-prov"><span class="solver-prov-ico" style="color:#7AA2FF">' + ICON.wave + '</span><span class="solver-prov-txt"><span class="solver-prov-name">DeepSeek</span><span class="solver-prov-sub">Свій ключ</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
-          '<button type="button" data-provider="custom" class="solver-prov"><span class="solver-prov-ico" style="color:#FCD34D">' + ICON.code + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Свій варіант</span><span class="solver-prov-sub">URL + модель</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
+          '<button type="button" data-provider="gemini" class="solver-prov"><span class="solver-prov-ico" style="color:#FF9A6B">' + ICON.spark + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Gemini</span><span class="solver-prov-sub">Безкоштовні моделі</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
+          '<button type="button" data-provider="groq" class="solver-prov"><span class="solver-prov-ico" style="color:#7AA2FF">' + ICON.wave + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Groq</span><span class="solver-prov-sub">Швидкий · безкоштовно</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
+          '<button type="button" data-provider="openrouter" class="solver-prov"><span class="solver-prov-ico" style="color:#67E8F9">' + ICON.cloud + '</span><span class="solver-prov-txt"><span class="solver-prov-name">OpenRouter</span><span class="solver-prov-sub">Багато моделей</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
+          '<button type="button" data-provider="custom" class="solver-prov"><span class="solver-prov-ico" style="color:#FCD34D">' + ICON.code + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Інший</span><span class="solver-prov-sub">URL + модель</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
         '</div>' +
+        '<div class="solver-sec" id="solver-model-sec">Модель</div>' +
+        '<div class="solver-models" id="solver-model-chips"></div>' +
         '<div id="solver-connection">' +
           '<div class="solver-sec">Підключення</div>' +
           '<div class="solver-card">' +
-            '<div class="solver-field"><label>Base URL провайдера</label><input id="solver-custom-url" type="text" placeholder="https://api.example.com/v1" autocapitalize="off" autocorrect="off" spellcheck="false"></div>' +
-            '<div class="solver-field"><label>ID моделі</label><input id="solver-custom-model" type="text" placeholder="напр. deepseek-chat" autocapitalize="off" autocorrect="off" spellcheck="false"></div>' +
+            '<div class="solver-field" id="solver-model-field" style="display:none"><label>ID моделі</label><input id="solver-custom-model" type="text" placeholder="напр. gpt-4o-mini" autocapitalize="off" autocorrect="off" spellcheck="false"></div>' +
+            '<div class="solver-field" id="solver-url-field" style="display:none"><label>Base URL провайдера</label><input id="solver-custom-url" type="text" placeholder="https://api.example.com/v1" autocapitalize="off" autocorrect="off" spellcheck="false"></div>' +
             '<div class="solver-field"><label id="solver-key-label">Ключ провайдера</label><div class="solver-key-row"><input id="solver-or-key-input" type="password" placeholder="API key…" autocapitalize="off" autocorrect="off" spellcheck="false"><button type="button" id="solver-key-eye" class="solver-key-eye" aria-label="Показати ключ">' + ICON.eye + '</button></div></div>' +
           '</div>' +
-          '<div class="solver-key-state" id="solver-key-state"><span class="solver-key-state-dot"></span><span id="solver-key-state-text">Ключ не вказано — запити йтимуть на сервер Solver</span></div>' +
-          '<div class="solver-note" id="solver-connection-note">Зберігається лише на цьому пристрої. Якщо провайдер недоступний — автоматичний перехід на сервер Solver.</div>' +
+          '<div class="solver-key-state" id="solver-key-state"><span class="solver-key-state-dot"></span><span id="solver-key-state-text">Ключ не вказано — без нього Solver не відповідатиме</span></div>' +
+          '<div class="solver-note" id="solver-key-link-row" style="display:none"><a id="solver-key-link" href="#" target="_blank" rel="noopener" style="color:#FFB18F">Де взяти ключ</a></div>' +
+          '<div class="solver-note" id="solver-connection-note">Зберігається лише на цьому пристрої. Запити йдуть напряму до провайдера.</div>' +
         '</div>' +
-        '<div class="solver-note" id="solver-server-note" style="display:none;margin-top:10px">Сервер Solver уже налаштований — ключ не потрібен. Обери інший провайдер, щоб вказати свій ключ.</div>' +
         '<div class="solver-sec">Автоприховування відповіді</div>' +
         '<div class="solver-seg">' +
           '<button type="button" data-autohide="0" class="solver-seg-btn">Не ховати</button>' +
@@ -1518,7 +1701,9 @@
     panel.querySelectorAll('[data-provider]').forEach(function (chip) {
       chip.addEventListener('click', function (e) {
         e.stopPropagation();
-        refreshSettingsPanel(panel, chip.getAttribute('data-provider'));
+        var nextProv = chip.getAttribute('data-provider');
+        try { localStorage.setItem('solver_provider', nextProv); } catch (err) {}
+        refreshSettingsPanel(panel, nextProv);
       });
     });
     panel.querySelectorAll('[data-ghost-toggle]').forEach(function (chip) {
@@ -1590,26 +1775,28 @@
         var modelInput = panel.querySelector('#solver-custom-model');
         var keyInput = panel.querySelector('#solver-or-key-input');
         var keyVal = keyInput ? keyInput.value.trim() : '';
+        var activeModel = panel.querySelector('#solver-model-chips .solver-model.solver-chip-active');
+        var chosenModel = prov === 'custom'
+          ? (modelInput ? modelInput.value.trim() : '')
+          : (activeModel ? activeModel.getAttribute('data-model') : (modelInput ? modelInput.value.trim() : ''));
         var map = apiKeysMap();
         map[prov] = keyVal;
         localStorage.setItem('solver_keys', JSON.stringify(map));
         localStorage.setItem('solver_provider', prov);
         if (prov === 'custom') {
           localStorage.setItem('solver_custom_url', urlInput ? urlInput.value.trim() : '');
-          localStorage.setItem('solver_custom_model', modelInput ? modelInput.value.trim() : '');
+          localStorage.setItem('solver_custom_model', chosenModel);
           localStorage.setItem('solver_custom_key', keyVal);
         } else if (PRESETS[prov]) {
           var allFields = {};
           try { allFields = JSON.parse(localStorage.getItem('solver_preset_fields') || '{}') || {}; } catch (err) {}
-          allFields[prov] = {
-            url: urlInput ? urlInput.value.trim() : '',
-            model: modelInput ? modelInput.value.trim() : ''
-          };
+          allFields[prov] = allFields[prov] || {};
+          allFields[prov].model = chosenModel || PRESETS[prov].model;
           localStorage.setItem('solver_preset_fields', JSON.stringify(allFields));
         }
       } catch (err) {}
       setPanelOpen(panel, false);
-      showToast(prov === 'server' ? 'Використовується сервер Solver' : 'Провайдера збережено: ' + prov, 3500);
+      showToast(keyVal ? ('Збережено: ' + providerDisplayName(prov)) : 'Ключ не вказано — додайте його, щоб отримувати відповіді', 3500, !keyVal);
     });
     if (deleteBtn) deleteBtn.addEventListener('click', function (e) {
       e.stopPropagation();
