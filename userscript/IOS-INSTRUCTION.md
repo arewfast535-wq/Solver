@@ -121,6 +121,8 @@ Orion від Kagi підтримує Chrome/Firefox-розширення на iP
 
 ## 5. Gear Browser (вбудований рушій userscript)
 
+**Детальна покрокова інструкція для Gear: [GEAR-INSTRUCTION.md](GEAR-INSTRUCTION.md).**
+
 Gear — браузер для iOS із вбудованим рушієм, сумісним із Tampermonkey/Greasemonkey/Violentmonkey. Окремий менеджер не потрібен, і сам рушій userscript безкоштовний; Gear Pro потрібен лише для професійних інструментів (інспектор, консоль, редактор), не для встановлення скрипта.
 
 1. Встановіть **Gear** з App Store.
