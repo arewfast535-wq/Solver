@@ -33,7 +33,7 @@
   - `ios_block_test_v052.mjs` — `IOS BLOCK UI TESTS OK`;
   - `test_naurok_new_dom.mjs` — `NAUROK NEW DOM TEST OK`;
   - `node --check` — OK.
-- **Gear:** застосунок Gear не можна запустити з Windows, тому реальний App Store UI не перевірено. Сумісність підтверджена документацією Gear: вбудований рушій підтримує `@match`, `@grant none`, `@run-at`, `@updateURL`/`@downloadURL`; скрипт не використовує `GM_*`, lookbehind/lookahead чи інші несумісні API, а WebKit-тести (той самий рушій, що в Gear) проходять. Потрібен реальний тест на iPhone: Gear → відкрити `.user.js` → встановити → відкрити тест.
+- **Gear:** застосунок Gear не можна запустити з Windows, тому реальний App Store UI не перевірено. Сумісність підтверджена документацією Gear: вбудований рушій підтримує `@match`, `@grant none`, `@run-at`, `@updateURL`/`@downloadURL`; скрипт не використовує `GM_*`, lookbehind/lookahead чи інші несумісні API. Додатково `gear_like_test.mjs` (WebKit, iPhone 14 Pro, пізня ін'єкція після `load`, як у Gear) — 7/7 PASS: кнопка, solve `B/56`, підсвітка, `v0.6.1`, 3 провайдери без Gemini, міграція старого Gemini→server, 0 page errors. Реальний тест у Gear все одно потрібен на iOS-пристрої.
 - **Не опубліковано:** версія лишилася `0.6.1`, `main` не пушився, raw-посилання досі віддає старий скрипт із пресетом Gemini. Щоб зміна дійшла до користувачів, потрібне явне рішення власника: підняти `@version`/`SCRIPT_VERSION` до `0.6.2`, push у `main`, після чого перевірити Gear на живій версії.
 
 ## 2026-12-17 — Перевірка iOS-інструкції та userscript (WebKit + worker)
