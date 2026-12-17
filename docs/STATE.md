@@ -2,6 +2,15 @@
 
 > Оновлюй цей файл у кінці кожної сесії. На початку сесії читай його разом із `AGENTS.md` та `docs/DECISIONS.md`, а також перевіряй `git status` і `git log --oneline -5`.
 
+## 2026-12-17 — Нові no-card провайдери в пулі + Gemini 3.8/3.6 Flash
+
+- **Що:** у `stats-worker/worker.js` додано провайдерів `zai` (GLM-4.7/4.6V Flash, code 100), `cloudflare` (Workers AI, code 101), `requesty` (free router, code 102), `github` (GitHub Models, code 103); усі — з `/models`/test-перевіркою, місцем у vision/text-ланцюгах і підписами в адмінці. Cloudflare використовує фіксований Account ID `9fed7e7fc453e18ee0320979d7f801aa`. Requesty підключено до безкоштовних `nvidia/nemotron-3.5-lightning-30b-a3b` (текст) і `google/gemma-4-31b-it` (vision). Додано Gemini `3.8-flash`/`3.6-flash` (free tier, 500/день на модель, 14 RPM) і поставлено їх перед 3.1/3.5 Lite; для 3.5+ більше не надсилається `reasoning_effort`.
+- **Чому:** пул 17.12 був перевантажений (7 713 відповідей до 12:27 проти 2 339 за весь 16.12); Gemini/OpenRouter/NVIDIA/DL.new у cooldown, Groq упирався в org-ліміт. Ноу-кард провайдери дають запас без картки; Gemini 3.8/3.6 — безкоштовний приріст на наявних ключах.
+- **Перевірено:** локальні mock-тести `test-new-provider-integration.mjs` (текст+vision для Z.ai/Cloudflare/Requesty/GitHub, коди 100–103, відсутність `thinking`, max_tokens), `test-new-provider-fallback.mjs` (401/400/429 → наступний провайдер), `test-gemini-new-models.mjs` (3.8, без `reasoning_effort`, 1400 max_tokens) — усі PASS. Endpoint-перевірки: Z.ai/Cloudflare без ключа дають 401 (шляхи валідні), Cloudflare-модель є в каталозі, Requesty `/v1/models` віддає 4 безкоштовні моделі. Адмінка показує всі 4 провайдери у `keyProvider`.
+- **Нюанс:** GitHub Models у локальній мережі віддає `200 OK` навіть без PAT/з фейковим PAT; `testKeyRow` тепер перевіряє, що відповідь є OpenAI-JSON (`choices[0].message`), тому такий ключ честно покаже помилку. Cloudflare-токен має бути з того ж акаунта, чий Account ID прописаний. Gemini 3.8/3.6 можуть бути недоступні на конкретних ключах — тоді 404 і fallback.
+- **Задеплоєно:** `solver-stats` `2a946a71-b3b7-4ec3-b5ba-0a58cda8f397` (до нього `c330ee58`, `d4a57e22`, `207ab360`, `81a5fde5`); коміти `f3d072c`, `2b1d458`, `d7bca01`, `7179ee4`; `main` запушено.
+- **Наступні кроки:** власник додає ключі в адмінці та тисне «Тест»; після ключів перевірити реальні відповіді. Якщо Gemini-ключі в cooldown — «Скинути всі паузи», щоб спробувати 3.8/3.6.
+
 ## 2026-12-17 — iOS 0.6.1: новий дизайн Naurok (кнопки варіантів) + чистка опцій на сервері
 
 - **Що:**
