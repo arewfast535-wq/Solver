@@ -23,6 +23,16 @@
 - **Нюанс:** старі встановлені скрипти (73 користувачі `ios-script` + 0.6.0) одразу отримують серверне виправлення літер/індексів без оновлення; клієнтське виправлення приходить після авто-оновлення до 0.6.1 або перевстановлення.
 - **Наступні кроки:** перевірити на реальному iPhone (поява 0.6.1 у панелі, правильні букви A–D на новому Naurok); за потреби — опублікувати пост у каналі; спостерігати за `answer_letter`/помилками iOS у статистиці.
 
+## 2026-12-17 — Перевірка iOS-інструкції та userscript (WebKit + worker)
+
+- **Що:** `userscript/IOS-INSTRUCTION.md` розширено до повного письмового гайда: коротка версія для Telegram, вимоги, Userscripts (посилання + файл), перевірка після встановлення, Gear як друга лінія, Stay/Tampermonkey/Orion, Shortcuts/bookmarklet, Android/ПК, чекліст, безпека, оновлення, видалення, FAQ. `userscript/README.md` посилається на гайд і нагадує про Gear.
+- **Перевірено:**
+  - Прямий URL `raw.githubusercontent.com/.../solver-ios.user.js` → 200, `content-type: text/plain`, `@version 0.6.1` = `SCRIPT_VERSION`; після нормалізації CRLF вміст збігається з локальним файлом; `@match` — 6 доменів, `@updateURL`/`@downloadURL` коректні.
+  - `node --check userscript/solver-ios.user.js` — OK.
+  - Playwright WebKit (iPhone 14 Pro / SE / 12 mini): `ios_test_v05.mjs` — `IOS_V05_TEST_OK (42)`; `ios_test_settings_v053.mjs` — усі PASS; `ios_block_test_v052.mjs` — усі PASS.
+  - `POST /solve` на `solver-ios.arewfast535.workers.dev` з UA `sdk_gphone64_x86_64` (внутрішній пристрій, статистика не пише) → 200 за 1.3 с, `{"index":1,"indexes":[1],"letter":"B","text":"56","confidence":1}`.
+- **Нюанс:** реальний UI App Store (встановлення Userscripts/Stay/Gear) автоматизувати з цієї машини не можна; кроки звірені з офіційною документацією Userscripts (URL/файл), Gear (безкоштовний userscript-рушій), Stay (Add from URL, `stay://install`). У userscript пресет Gemini — `gemini-2.5-flash`, не 3.5 Flash Lite; для 3.5 можна використати «Свій варіант» або оновити пресет окремим релізом.
+
 ## 2026-12-17 — Аудит серверних ключів (пул D1)
 
 - **Стан (12:10 за Києвом):**
