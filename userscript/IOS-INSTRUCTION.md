@@ -27,7 +27,7 @@ Solver на iPhone:
 
 ## Вимоги
 
-- iPhone або iPad. Для Userscripts — iOS 15.1+; для Gear — iOS 14.2+.
+- iPhone або iPad. Для Userscripts — iOS 15.1+; для Gear — iOS 15.5+ (поточна версія з App Store).
 - Safari (або Gear/Orion, якщо вибрали їх). Chrome на iOS розширення не підтримує.
 - Інтернет під час встановлення й під час тесту.
 - Mac, Apple ID developer account і платний акаунт не потрібні.
