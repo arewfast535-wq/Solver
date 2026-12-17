@@ -2128,9 +2128,21 @@ async function testKeyRow(env, row) {
         signal: AbortSignal.timeout(15000)
       });
       const text = await r.text();
+      let ok = r.ok;
+      let detail = text.replace(/\s+/g, ' ').slice(0, 160);
+      if (ok) {
+        try {
+          const j = JSON.parse(text);
+          const hasAnswer = !!(j && j.choices && j.choices[0] && j.choices[0].message);
+          if (!hasAnswer) { ok = false; detail = 'не OpenAI-відповідь: ' + detail; }
+        } catch {
+          ok = false;
+          detail = 'не JSON: ' + detail;
+        }
+      }
       return {
-        ok: r.ok, status: r.status, ms: Date.now() - t0,
-        detail: r.ok ? (cfg.label + ': ключ працює') : text.replace(/\s+/g, ' ').slice(0, 160)
+        ok, status: r.status, ms: Date.now() - t0,
+        detail: ok ? (cfg.label + ': ключ працює') : detail
       };
     }
     return { ok: false, status: 0, ms: 0, detail: 'Невідомий провайдер' };
