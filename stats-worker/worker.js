@@ -1173,9 +1173,11 @@ function extractFirstJsonObject(raw) {
 //  - Latin option labels (A/B/C) being turned into Cyrillic (А/Б/В);
 //  - several/all answers returned for a single-choice test.
 const ANDROID_SERVER_RULES = '\n\nCRITICAL SERVER CHECKS (highest priority; apply before answering): ' +
-  '1) OPTION LABEL ALPHABET: Look at the visible option labels on the screen. If they are Latin letters A/B/C/D..., every letter field and option label MUST be Latin A/B/C/D (never Cyrillic А/Б/В/Г or lookalikes). If they are Cyrillic letters А/Б/В/Г/Д..., every letter MUST be Cyrillic (never Latin lookalikes). Cyrillic А is visually identical to Latin A and Cyrillic В looks like Latin B — decide the alphabet from the other labels (Б, Г, Д...) and from the language of the question/options, not from the first glyph alone. If labels are not visible, use Latin for an English test/question and Cyrillic for a Ukrainian one. Put the label at the start of every options item (e.g. "A. text" or "А. text") when the test has labeled options. Add "label_script":"latin" or "label_script":"cyrillic" and "labels_visible":true|false to the JSON. ' +
-  '2) SINGLE CHOICE BY DEFAULT: Unless the question explicitly allows several answers (text like "кілька правильних відповідей", "оберіть усі", "select all", checkboxes/multiple-select), the task is single-choice: return EXACTLY ONE answers entry — the single best option, placed FIRST — and set "selection_mode":"single". Never return all options or several alternative answers because several look plausible; pick the single most likely correct option. Use "selection_mode":"multiple" only for an explicitly multiple-answer question, and "selection_mode":"matching" for matching/ordering tasks. ' +
-  '3) Keep all requested answer fields; label_script, labels_visible and selection_mode are required metadata fields (the server uses them and removes them before showing the answer).';
+  'A) ACCURACY PROTOCOL: Read the screen carefully and transcribe the question and EVERY option exactly (numbers, signs, exponents, fractions, punctuation, NOT/EXCEPT/only/all words, units). Do not rely on typical textbook patterns — solve the exact question and options shown. Solve from first principles in "solution" with real step-by-step work, then run an independent verification pass: re-read the question, recheck the calculations/grammar/rules, compare EVERY option, and explicitly eliminate wrong distractors. If two options look plausible, re-read the exact wording for restrictions (NOT/EXCEPT/only/at least) and choose the one that satisfies ALL conditions. For math: show the actual computation and verify by substitution/back-check; for Ukrainian language: apply the exact rule to every word in every option; for English: check tense/time markers, agreement and the whole sentence; for facts/literature/history: verify exact names, dates and works; for matching/ordering: verify every pair/position independently. If the first answer fails verification, correct it before returning JSON. Never answer from a quick guess. ' +
+  'B) OPTION LABELS & NO-LABEL TESTS: Look at the visible option labels on the screen. If they are Latin letters A/B/C/D..., every letter field and option label MUST be Latin A/B/C/D (never Cyrillic А/Б/В/Г or lookalikes). If they are Cyrillic letters А/Б/В/Г/Д..., every letter MUST be Cyrillic (never Latin lookalikes). Cyrillic А is visually identical to Latin A and Cyrillic В looks like Latin B — decide the alphabet from the other labels (Б, Г, Д...) and from the language of the question/options, not from the first glyph alone. If options have NO visible letter labels (for example Vseosvita shows only plain answer text without letters), DO NOT invent visible labels: copy the option texts exactly in order, set "labels_visible":false; the server will number the options by order for the app. If labels are visible, set "labels_visible":true and put the label at the start of each options item (e.g. "A. text" or "А. text"). If labels are not visible, use Latin letters for an English test/question and Cyrillic letters for a Ukrainian one. Always add "label_script":"latin" or "label_script":"cyrillic". ' +
+  'C) SINGLE CHOICE BY DEFAULT: Unless the task explicitly allows several answers (text like "кілька правильних відповідей", "оберіть усі", "select all", checkboxes/multiple-select), it is single-choice: return EXACTLY ONE answers entry — the single best option, placed FIRST — and set "selection_mode":"single". Never return all options or several alternative answers because several look plausible; pick the single most likely correct option. Use "selection_mode":"multiple" only for an explicitly multiple-answer question, and "selection_mode":"matching" for matching/ordering tasks (one entry per pair/position). ' +
+  'D) HONEST CONFIDENCE & SEARCH: Set confidence only after verification: 0.98–1.0 only for a fully verified, unambiguous answer (never 0.90+ for a guess); 0.70–0.85 when there is any doubt, ambiguity or possible trap; 0.50–0.69 when guessing. Set needs_search:true with a short self-contained search_query whenever a factual detail is uncertain and a web search could confirm it (never for pure math/grammar calculations). If web search results are provided in the user message, use them to verify and correct the answer; do not ignore them. ' +
+  'E) Keep all requested answer fields; label_script, labels_visible and selection_mode are required metadata fields (the server uses them and removes them before showing the answer).';
 
 const OPTION_LATIN_ALPHABET = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
 // Must mirror AiClient.kt letterForIndex(cyrillic = true) in existing APKs.
@@ -1261,10 +1263,17 @@ function inferLabelScript(obj, options) {
   // (models often transcribe Cyrillic "А" as Latin "A" because they look identical).
   if (stats.cyrStrong > 0 && stats.latStrong === 0) return 'cyrillic';
   if (stats.latStrong > 0 && stats.cyrStrong === 0) return 'latin';
-  if (meta) return meta;
+  const metaLabelsRaw = obj && obj.labels_visible;
+  const metaSaysNoLabels = metaLabelsRaw === false || metaLabelsRaw === 'false';
   const textCounts = { cyr: 0, lat: 0 };
   countLettersInValue(obj && obj.question, textCounts);
   countLettersInValue(options || [], textCounts);
+  // When options have NO visible labels, the script follows the test language
+  // (Vseosvita plain-text options): Ukrainian test -> Cyrillic, English -> Latin.
+  if (metaSaysNoLabels && textCounts.cyr !== textCounts.lat && (textCounts.cyr > 0 || textCounts.lat > 0)) {
+    return textCounts.cyr > textCounts.lat ? 'cyrillic' : 'latin';
+  }
+  if (meta) return meta;
   if (textCounts.cyr !== textCounts.lat && (textCounts.cyr > 0 || textCounts.lat > 0)) {
     return textCounts.cyr > textCounts.lat ? 'cyrillic' : 'latin';
   }
@@ -1363,7 +1372,13 @@ function normalizeAndroidLlmContent(rawContent) {
     ? obj.options.map(o => String(o == null ? '' : o).trim()).filter(Boolean)
     : [];
   const seqScript = detectSequentialLabelScript(rawOptions);
-  const labelsVisible = obj.labels_visible === true || obj.labels_visible === 'true' || !!seqScript;
+  const metaLabelsRaw = obj.labels_visible;
+  const metaLabels = (metaLabelsRaw === true || metaLabelsRaw === 'true') ? true
+    : ((metaLabelsRaw === false || metaLabelsRaw === 'false') ? false : null);
+  const rawLabelStats = optionLabelStats(rawOptions);
+  const allOptionsLookLabeled = rawOptions.length >= 2 &&
+    (rawLabelStats.lat + rawLabelStats.cyr) >= rawOptions.length;
+  const labelsVisible = metaLabels !== null ? metaLabels : (!!seqScript || allOptionsLookLabeled);
   const script = inferLabelScript(obj, rawOptions);
   const answersIn = Array.isArray(obj.answers)
     ? obj.answers.filter(a => a && typeof a === 'object')
@@ -1373,18 +1388,21 @@ function normalizeAndroidLlmContent(rawContent) {
   const isMatching = mode === 'matching' || answersMatching;
 
   const alphabet = script === 'latin' ? OPTION_LATIN_ALPHABET : (script === 'cyrillic' ? OPTION_CYRILLIC_ALPHABET : []);
+  const stripOptionLabels = labelsVisible || !!seqScript || (metaLabels === false && allOptionsLookLabeled);
   const cleanOptions = rawOptions.map((o, i) => {
     const sp = splitOptionLabel(o);
     const expected = alphabet[i] || '';
-    if (sp.label && (labelsVisible || (expected && sp.label === expected && sp.script === script))) return sp.text;
+    if (sp.label && (stripOptionLabels || (expected && sp.label === expected && sp.script === script))) return sp.text;
     return o;
   });
-  if (rawOptions.length && script && !isMatching && mode !== 'input') {
+  if (rawOptions.length && script && labelsVisible && !isMatching && mode !== 'input') {
     obj.options = rawOptions.map((o, i) => {
       const label = alphabet[i];
       if (!label) return cleanOptions[i];
       return label + '. ' + cleanOptions[i];
     });
+  } else if (rawOptions.length && !labelsVisible) {
+    obj.options = cleanOptions;
   }
 
   if (answersIn.length) {
@@ -1396,17 +1414,47 @@ function normalizeAndroidLlmContent(rawContent) {
       const allSelected = kept.length >= rawOptions.length;
       if (mode === 'single' || allSelected) kept = [kept[0]];
     }
+    const annotateOrder = !labelsVisible && rawOptions.length >= 2 && !isMatching;
     obj.answers = kept.map(ans => {
       const a = { ...ans };
-      if (script && typeof a.letter === 'string' && a.letter.trim()) {
-        const idx = rawOptions.length ? findOptionIndexForText(a.text, cleanOptions) : -1;
-        const pairMatch = a.letter.match(/^(\d+)\s*[-–—]\s*([A-Za-zА-Яа-яІіЄє])$/);
+      const idx = rawOptions.length ? findOptionIndexForText(a.text, cleanOptions) : -1;
+      const rawLetter = typeof a.letter === 'string' ? a.letter.trim() : '';
+      if (script) {
+        const pairMatch = rawLetter.match(/^(\d+)\s*[-–—]\s*([A-Za-zА-Яа-яІіЄє])$/);
         if (pairMatch) {
           a.letter = pairMatch[1] + '-' + convertLabelToken(pairMatch[2], script);
         } else if (idx >= 0 && alphabet[idx]) {
-          a.letter = alphabet[idx];
-        } else {
-          a.letter = convertLetterField(a.letter, script);
+          // Also fills an empty model letter: Vseosvita has no visible labels,
+          // so models often leave "letter" blank even when the option is found.
+          const baseLetter = alphabet[idx];
+          if (annotateOrder) {
+            a.letter = baseLetter + ' (' + (idx + 1) + '-й)';
+            a.input = true;
+          } else {
+            a.letter = baseLetter;
+            if (a.input === true) a.input = false;
+          }
+        } else if (rawLetter) {
+          const conv = convertLetterField(rawLetter, script);
+          if (annotateOrder && conv.length === 1) {
+            const li = alphabet.indexOf(conv.toUpperCase());
+            if (li >= 0) {
+              a.letter = conv.toUpperCase() + ' (' + (li + 1) + '-й)';
+              a.input = true;
+            } else {
+              a.letter = conv;
+            }
+          } else {
+            a.letter = conv;
+          }
+        }
+      }
+      // Strip a redundant visible label prefix from the displayed answer text
+      // ("C. Are you going to" -> "Are you going to").
+      if (idx >= 0 && cleanOptions[idx]) {
+        const spText = splitOptionLabel(String(a.text == null ? '' : a.text));
+        if (spText.label && spText.text && normAnswerText(spText.text) === normAnswerText(cleanOptions[idx])) {
+          a.text = cleanOptions[idx];
         }
       }
       return a;
@@ -4338,9 +4386,10 @@ export default {
         'For math: show the actual calculation — common denominators, exponent rules (aᵐ·aⁿ=aᵐ⁺ⁿ, (aᵐ)ⁿ=aᵐⁿ, a⁻ⁿ=1/aⁿ, (a/b)⁻ⁿ=(b/a)ⁿ), simplification, solving the equation, checking the domain (denominator ≠ 0; reject extraneous roots), then substitute back and verify. Compare every option with your computed result. Checks: 5⁰=1; (−a) even power is positive; (x²−4)/(x−2)=0 has only ONE root x=−2; 0,00072=7,2·10⁻⁴; 45 600=4,56·10⁴. ' +
         'For Ukrainian language: apply the exact rule and check EVERY word in EVERY option. Apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об\'єм, подвір\'я, в\'ялий, бур\'як, комп\'ютер, черв\'як, з\'їсти, під\'їхати, роз\'яснення; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути). Soft sign ь (більярд, сільський, близько, льон, сьогодні; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик). Doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя, ніччю; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). Watch straight-quote traps: осв"ячений, рив"єра, прем"єра are wrong; check each word separately. ' +
         'For literature/history/facts: identify the exact work/event and verify that similar options are not traps. ' +
+        'For English: check tense/time markers, agreement and the whole sentence. Re-read the question and verify EVERY option before finalizing; if the first answer fails verification, correct it before returning JSON. ' +
         'STEP 3 — Choose the final answer. In a multiple-choice test there is always at least one correct option: never answer that none of the options is correct or return empty indexes for an option-based question. index is the 0-based position of the first correct option (-1 only if there are no options / a typed answer is needed); indexes lists ALL correct positions (multiple-select asks for several); letters/letter are A,B,C,D... for positions 0,1,2,3...; text copies the exact correct option text(s), or the typed answer for open questions, joined by " • " if several. For matching tasks use pairs like "1-В. Листя • 2-А. Море" and letters like ["1-В","2-А"]. ' +
         'DEFAULT TO SINGLE CHOICE: unless the question/options explicitly say several answers are correct (e.g. "кілька правильних відповідей", "оберіть усі", "select all", multiple-select/checkboxes), return exactly ONE index (the single best option) in index/indexes — never several/all options just because several look plausible. ' +
-        'confidence: honest 0..1 after verification. needs_search: true only for a genuinely uncertain factual detail where a web search would decide it (never for math calculations); then search_query is one short self-contained query. ' +
+        'confidence: 0.98–1.0 only for a fully verified unambiguous answer (never 0.90+ for a guess); 0.70–0.85 when there is any doubt, ambiguity or possible trap; 0.50–0.69 when guessing. needs_search: true whenever a factual detail is uncertain and a web search could confirm it (never for pure math/grammar calculations); then search_query is one short self-contained query. If web search results are provided, use them to verify and correct the answer. ' +
         'For any other task type do your best instead of refusing. Use the page text only to identify the current question.';
       const lines = [];
       if (question) lines.push('Question: ' + question);
