@@ -1176,7 +1176,7 @@ const ANDROID_SERVER_RULES = '\n\nCRITICAL SERVER CHECKS (highest priority; appl
   'A) ACCURACY PROTOCOL: Read the screen carefully and transcribe the question and EVERY option exactly (numbers, signs, exponents, fractions, punctuation, NOT/EXCEPT/only/all words, units). Do not rely on typical textbook patterns — solve the exact question and options shown. Solve from first principles in "solution" with real step-by-step work, then run an independent verification pass: re-read the question, recheck the calculations/grammar/rules, compare EVERY option, and explicitly eliminate wrong distractors. If two options look plausible, re-read the exact wording for restrictions (NOT/EXCEPT/only/at least) and choose the one that satisfies ALL conditions. For math: show the actual computation and verify by substitution/back-check; for Ukrainian language: apply the exact rule to every word in every option; for English: check tense/time markers, agreement and the whole sentence; for facts/literature/history: verify exact names, dates and works; for matching/ordering: verify every pair/position independently. If the first answer fails verification, correct it before returning JSON. Never answer from a quick guess. ' +
   'B) OPTION LABELS & NO-LABEL TESTS: Look at the visible option labels on the screen. If they are Latin letters A/B/C/D..., every letter field and option label MUST be Latin A/B/C/D (never Cyrillic А/Б/В/Г or lookalikes). If they are Cyrillic letters А/Б/В/Г/Д..., every letter MUST be Cyrillic (never Latin lookalikes). Cyrillic А is visually identical to Latin A and Cyrillic В looks like Latin B — decide the alphabet from the other labels (Б, Г, Д...) and from the language of the question/options, not from the first glyph alone. If options have NO visible letter labels (for example Vseosvita shows only plain answer text without letters), DO NOT invent visible labels: copy the option texts exactly in order, set "labels_visible":false; the server will number the options by order for the app. If labels are visible, set "labels_visible":true and put the label at the start of each options item (e.g. "A. text" or "А. text"). If labels are not visible, use Latin letters for an English test/question and Cyrillic letters for a Ukrainian one. Always add "label_script":"latin" or "label_script":"cyrillic". ' +
   'C) SINGLE CHOICE BY DEFAULT: Unless the task explicitly allows several answers (text like "кілька правильних відповідей", "оберіть усі", "select all", checkboxes/multiple-select), it is single-choice: return EXACTLY ONE answers entry — the single best option, placed FIRST — and set "selection_mode":"single". Never return all options or several alternative answers because several look plausible; pick the single most likely correct option. Use "selection_mode":"multiple" only for an explicitly multiple-answer question, and "selection_mode":"matching" for matching/ordering tasks (one entry per pair/position). ' +
-  'D) HONEST CONFIDENCE & SEARCH: Set confidence only after verification: 0.98–1.0 only for a fully verified, unambiguous answer (never 0.90+ for a guess); 0.70–0.85 when there is any doubt, ambiguity or possible trap; 0.50–0.69 when guessing. Set needs_search:true with a short self-contained search_query whenever a factual detail is uncertain and a web search could confirm it (never for pure math/grammar calculations). If web search results are provided in the user message, use them to verify and correct the answer; do not ignore them. ' +
+  'D) HONEST CONFIDENCE & SEARCH: Set confidence only after verification: 0.98–1.0 only for a fully verified, unambiguous answer (never 0.90+ for a guess); 0.70–0.85 when there is any doubt, ambiguity or possible trap; 0.50–0.69 when guessing. Web search is available and encouraged for factual questions (literature, history, dates, names, geography, science facts, quotes, current events): if you are not 100% sure from memory, set needs_search:true with a precise short self-contained search_query — do not leave search_query empty (never for pure math/grammar calculations). If web search results are provided in the user message, use them to verify and correct the answer; do not ignore them. ' +
   'E) Keep all requested answer fields; label_script, labels_visible and selection_mode are required metadata fields (the server uses them and removes them before showing the answer).';
 
 const OPTION_LATIN_ALPHABET = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
@@ -1934,6 +1934,108 @@ async function searchViaPool(env, query, numResults, ctx) {
     }
   }
   return { error: lastErr };
+}
+
+function hasProvidedSearchResults(body) {
+  const messages = body && Array.isArray(body.messages) ? body.messages : [];
+  for (const m of messages) {
+    if (!m || m.role !== 'user') continue;
+    const text = Array.isArray(m.content)
+      ? m.content.map(p => (p && p.text) || '').join('\n')
+      : String(m.content || '');
+    if (/Web search results/i.test(text)) return true;
+    if (/Additional search results:/i.test(text)) return true;
+    const marker = 'Additional context (search results and/or a verification request):';
+    const idx = text.indexOf(marker);
+    if (idx >= 0) {
+      const rest = text.slice(idx + marker.length).trimStart();
+      if (rest.startsWith('- ') || /search results above/i.test(rest)) return true;
+    }
+  }
+  return false;
+}
+
+function formatExaSearchResults(data) {
+  const list = Array.isArray(data && data.results) ? data.results : [];
+  const out = [];
+  for (const r of list.slice(0, 4)) {
+    if (!r) continue;
+    const title = String(r.title || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+    const url = String(r.url || '').trim().slice(0, 220);
+    let snippet = '';
+    if (Array.isArray(r.highlights)) snippet = r.highlights.filter(Boolean).slice(0, 2).join(' ');
+    if (!snippet) snippet = String(r.summary || r.text || r.snippet || '');
+    snippet = snippet.replace(/\s+/g, ' ').trim().slice(0, 600);
+    if (!title && !snippet) continue;
+    out.push((out.length + 1) + ') ' + [title, url].filter(Boolean).join(' — ') + (snippet ? '\n' + snippet : ''));
+  }
+  return out.join('\n\n').slice(0, 3000);
+}
+
+function buildSearchFollowupBody(baseBody, searchText, firstContent) {
+  const messages = (baseBody.messages || []).map(m => (m && typeof m === 'object' ? { ...m } : m));
+  messages.push({ role: 'assistant', content: String(firstContent || '').slice(0, 5000) });
+  messages.push({
+    role: 'user',
+    content: 'Web search results (verify the answer against them; use only relevant reliable facts; if they contradict the previous answer, correct it):\n' +
+      searchText +
+      '\n\nRe-evaluate the question and every option carefully with these search results. Return the final JSON only in the same schema with the corrected answer. Set needs_search=false now. Set confidence honestly after verification.'
+  });
+  return { ...baseBody, messages };
+}
+
+function accUsage(a, b) {
+  const u1 = a || {}, u2 = b || {};
+  const p = (u1.prompt_tokens || 0) + (u2.prompt_tokens || 0);
+  const c = (u1.completion_tokens || 0) + (u2.completion_tokens || 0);
+  const t = (u1.total_tokens || ((u1.prompt_tokens || 0) + (u1.completion_tokens || 0))) +
+    (u2.total_tokens || ((u2.prompt_tokens || 0) + (u2.completion_tokens || 0)));
+  return { prompt_tokens: p, completion_tokens: c, total_tokens: t };
+}
+
+// Server-side Exa refinement: when the model flags uncertainty (needs_search)
+// or returns a low-confidence factual answer, search with Exa and ask the model
+// once more with the search results. Works for old Android APKs and iOS without
+// waiting for the client's own search pass.
+async function autoSearchRefine(env, baseBody, firstContent, ctx, opts = {}) {
+  if (!env || hasProvidedSearchResults(baseBody)) return null;
+  if (opts.disableSearch) return null;
+  let cands;
+  try { cands = extractJsonCandidates(firstContent); } catch { return null; }
+  if (!cands || !cands.length) return null;
+  const obj = cands.find(o => o && typeof o === 'object' && (
+    o.needs_search !== undefined || Array.isArray(o.answers) || Array.isArray(o.indexes) ||
+    typeof o.index === 'number' || typeof o.text === 'string' || typeof o.letter === 'string'
+  )) || cands[0];
+  if (!obj || typeof obj !== 'object') return null;
+  const needs = obj.needs_search === true || obj.needs_search === 'true';
+  const confidence = typeof obj.confidence === 'number' ? obj.confidence : (parseFloat(obj.confidence) || 0);
+  let query = String(obj.search_query || '').trim();
+  if (!query) {
+    const q = String(obj.question || opts.fallbackQuestion || '').trim();
+    const answerBits = [];
+    if (Array.isArray(obj.answers)) {
+      for (const a of obj.answers) if (a && a.text) answerBits.push(String(a.text));
+    }
+    if (typeof obj.text === 'string' && obj.text) answerBits.push(obj.text);
+    if (opts.fallbackAnswer && !answerBits.length) answerBits.push(String(opts.fallbackAnswer));
+    const fallback = q.length >= 8 ? q : [q, answerBits.join(' ')].filter(Boolean).join(' ');
+    query = fallback.replace(/\s+/g, ' ').trim();
+  }
+  const lowConf = confidence > 0 && confidence < 0.72;
+  if (!needs && !(lowConf && query.length >= 8)) return null;
+  query = query.replace(/\s+/g, ' ').trim().slice(0, 300);
+  if (query.length < 4) return null;
+  let found;
+  try { found = await searchViaPool(env, query, opts.numResults || 3, ctx); } catch { return null; }
+  if (!found || found.error || !found.data) return null;
+  const searchText = formatExaSearchResults(found.data);
+  if (!searchText) return null;
+  const followBody = buildSearchFollowupBody(baseBody, searchText, firstContent);
+  let routed2;
+  try { routed2 = await routeLlm(env, followBody, undefined, ctx); } catch { return null; }
+  if (!routed2 || routed2.error || !routed2.content || !extractFirstJsonObject(routed2.content)) return null;
+  return { content: routed2.content, routed: routed2, query, count: Array.isArray(found.data.results) ? found.data.results.length : 0 };
 }
 
 const KNOWN_VERSION_CODES = {
@@ -4292,14 +4394,38 @@ export default {
       if (!body || !Array.isArray(body.messages) || !body.messages.length) {
         return json({ error: { message: 'messages required' } }, 400);
       }
-      const routed = await routeLlm(env, appendAndroidServerRules(body), undefined, ctx);
+      const promptBody = appendAndroidServerRules(body);
+      const routed = await routeLlm(env, promptBody, undefined, ctx);
       if (!routed || routed.error || !routed.content) {
         return json({ error: { message: (routed && routed.error) || 'Сервіс тимчасово недоступний. Спробуйте ще раз.' } }, 502, {
           'X-Solver-Provider': 'none', 'X-Solver-Provider-Code': '-1'
         });
       }
-      const contentOut = normalizeAndroidLlmContent(routed.content);
-      const u = routed.usage || {};
+      let finalRouted = routed;
+      let rawContent = routed.content;
+      let usage = routed.usage || {};
+      let searched = false;
+      try {
+        const refined = await autoSearchRefine(env, promptBody, routed.content, ctx, {});
+        if (refined && refined.routed) {
+          finalRouted = refined.routed;
+          rawContent = refined.content;
+          usage = accUsage(usage, refined.routed.usage);
+          searched = true;
+        }
+      } catch { /* search refinement must never break solving */ }
+      let contentOut = normalizeAndroidLlmContent(rawContent);
+      if (searched) {
+        try {
+          const o = JSON.parse(contentOut);
+          if (o && typeof o === 'object') {
+            o.needs_search = false;
+            if (typeof o.search_query === 'string') o.search_query = '';
+            contentOut = JSON.stringify(o);
+          }
+        } catch { /* keep normalized content as is */ }
+      }
+      const u = usage || {};
       const promptTokens = u.prompt_tokens || 0;
       const completionTokens = u.completion_tokens || 0;
       const totalTokens = u.total_tokens || (promptTokens + completionTokens);
@@ -4307,15 +4433,15 @@ export default {
         id: 'solver-' + Date.now().toString(36),
         object: 'chat.completion',
         created: Math.floor(Date.now() / 1000),
-        model: routed.model,
-        choices: [{ index: 0, message: { role: 'assistant', content: contentOut }, finish_reason: routed.finish || 'stop' }],
+        model: finalRouted.model,
+        choices: [{ index: 0, message: { role: 'assistant', content: contentOut }, finish_reason: finalRouted.finish || 'stop' }],
         usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: totalTokens }
       };
-      const code = (KEY_PROVIDERS[routed.provider] && KEY_PROVIDERS[routed.provider].code) || -1;
+      const code = (KEY_PROVIDERS[finalRouted.provider] && KEY_PROVIDERS[finalRouted.provider].code) || -1;
       return json(out, 200, {
-        'X-Solver-Provider': routed.provider,
+        'X-Solver-Provider': finalRouted.provider,
         'X-Solver-Provider-Code': String(code),
-        'X-Solver-Key-Id': String(routed.keyId || '')
+        'X-Solver-Key-Id': String(finalRouted.keyId || '')
       });
     }
 
@@ -4389,7 +4515,7 @@ export default {
         'For English: check tense/time markers, agreement and the whole sentence. Re-read the question and verify EVERY option before finalizing; if the first answer fails verification, correct it before returning JSON. ' +
         'STEP 3 — Choose the final answer. In a multiple-choice test there is always at least one correct option: never answer that none of the options is correct or return empty indexes for an option-based question. index is the 0-based position of the first correct option (-1 only if there are no options / a typed answer is needed); indexes lists ALL correct positions (multiple-select asks for several); letters/letter are A,B,C,D... for positions 0,1,2,3...; text copies the exact correct option text(s), or the typed answer for open questions, joined by " • " if several. For matching tasks use pairs like "1-В. Листя • 2-А. Море" and letters like ["1-В","2-А"]. ' +
         'DEFAULT TO SINGLE CHOICE: unless the question/options explicitly say several answers are correct (e.g. "кілька правильних відповідей", "оберіть усі", "select all", multiple-select/checkboxes), return exactly ONE index (the single best option) in index/indexes — never several/all options just because several look plausible. ' +
-        'confidence: 0.98–1.0 only for a fully verified unambiguous answer (never 0.90+ for a guess); 0.70–0.85 when there is any doubt, ambiguity or possible trap; 0.50–0.69 when guessing. needs_search: true whenever a factual detail is uncertain and a web search could confirm it (never for pure math/grammar calculations); then search_query is one short self-contained query. If web search results are provided, use them to verify and correct the answer. ' +
+        'confidence: 0.98–1.0 only for a fully verified unambiguous answer (never 0.90+ for a guess); 0.70–0.85 when there is any doubt, ambiguity or possible trap; 0.50–0.69 when guessing. Web search is available and encouraged for factual questions (literature, history, dates, names, geography, science facts, quotes, current events): if you are not 100% sure from memory, set needs_search: true with a precise short self-contained search_query — do not leave it empty (never for pure math/grammar calculations). If web search results are provided, use them to verify and correct the answer. ' +
         'For any other task type do your best instead of refusing. Use the page text only to identify the current question.';
       const lines = [];
       if (question) lines.push('Question: ' + question);
@@ -4398,13 +4524,27 @@ export default {
       else if (pageText) lines.push('\nPage text (context):\n' + pageText);
       lines.push('\nReturn the final JSON only.' + (searchText ? ' needs_search=false now.' : ''));
       const maxTokens = Math.max(900, Math.min(2600, parseInt(body && body.maxTokens, 10) || 1200));
-      const routed = await routeLlm(env, { messages: [{ role: 'system', content: system }, { role: 'user', content: lines.join('\n') }], max_tokens: maxTokens }, undefined, ctx);
+      const gwBody = { messages: [{ role: 'system', content: system }, { role: 'user', content: lines.join('\n') }], max_tokens: maxTokens };
+      const routed = await routeLlm(env, gwBody, undefined, ctx);
       if (!routed || routed.error || !routed.content) {
         return json({ error: (routed && routed.error) || 'Сервіс тимчасово недоступний. Спробуйте ще раз.' }, 502, {
           'X-Solver-Provider': 'none', 'X-Solver-Provider-Code': '-1'
         });
       }
-      const cands = extractJsonCandidates(routed.content);
+      let finalRouted = routed;
+      let rawContent = routed.content;
+      let gwUsage = routed.usage || {};
+      let searched = false;
+      try {
+        const refined = await autoSearchRefine(env, gwBody, routed.content, ctx, { fallbackQuestion: question, numResults: 3 });
+        if (refined && refined.routed) {
+          finalRouted = refined.routed;
+          rawContent = refined.content;
+          gwUsage = accUsage(gwUsage, refined.routed.usage);
+          searched = true;
+        }
+      } catch { /* search refinement must never break solving */ }
+      const cands = extractJsonCandidates(rawContent);
       const answer = cands.find(o => o && (o.indexes !== undefined || o.index !== undefined || o.text || o.letter)) || cands[0];
       if (!answer) return json({ error: 'Не вдалося розібрати відповідь. Спробуйте ще раз.' }, 502);
       const letterList = 'ABCDEFGH';
@@ -4428,8 +4568,8 @@ export default {
       }
       const lettersOut = indexes.length ? indexes.map(i => letterList[i]).filter(Boolean) : [];
       const textOut = indexes.length ? indexes.map(i => options[i]).join(' • ') : (answer.text || '');
-      const u = routed.usage || {};
-      const code = (KEY_PROVIDERS[routed.provider] && KEY_PROVIDERS[routed.provider].code) || -1;
+      const u = gwUsage || {};
+      const code = (KEY_PROVIDERS[finalRouted.provider] && KEY_PROVIDERS[finalRouted.provider].code) || -1;
       return json({
         index: indexes.length ? indexes[0] : (typeof answer.index === 'number' ? answer.index : -1),
         indexes,
@@ -4437,11 +4577,11 @@ export default {
         letter: lettersOut.length ? lettersOut.join(', ') : (answer.letter || ''),
         text: textOut,
         confidence: typeof answer.confidence === 'number' ? answer.confidence : 0,
-        needs_search: !!answer.needs_search,
-        search_query: answer.search_query || '',
+        needs_search: searched ? false : !!answer.needs_search,
+        search_query: searched ? '' : (answer.search_query || ''),
         explanation: answer.explanation || '',
         usage: { prompt_tokens: u.prompt_tokens || 0, completion_tokens: u.completion_tokens || 0, total_tokens: u.total_tokens || 0 }
-      }, 200, { 'X-Solver-Provider': routed.provider, 'X-Solver-Provider-Code': String(code) });
+      }, 200, { 'X-Solver-Provider': finalRouted.provider, 'X-Solver-Provider-Code': String(code) });
     }
 
     if (path === '/event' && request.method === 'POST') {
