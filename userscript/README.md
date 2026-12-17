@@ -19,7 +19,7 @@
 
 **Важливо:** посилання на скрипт треба відкривати саме в Safari — у вбудованому браузері Telegram/Instagram/Viber розширення Safari не працюють, і замість сторінки встановлення буде просто текст коду. Якщо кнопки немає: перевірте, що Userscripts дозволений для `naurok.com.ua` (краще «На всіх сайтах»), не використовуйте приватну вкладку й оновіть сторінку тесту. Повний чекліст — у `IOS-INSTRUCTION.md`.
 
-**Якщо Userscripts не працює:** спробуйте **Gear Browser** — окремий браузер із вбудованим рушієм userscript, який не залежить від Safari-розширень. Встановлення: App Store → Gear → відкрити `.user.js` → встановити; далі тест відкривається в Gear. Детальна інструкція — **[GEAR-INSTRUCTION.md](GEAR-INSTRUCTION.md)**.
+**Якщо Userscripts не працює:** спробуйте **Gear Browser** — окремий браузер із вбудованим рушієм userscript, який не залежить від Safari-розширень. Встановлення: App Store → Gear → відкрити **jsDelivr-посилання** `https://cdn.jsdelivr.net/gh/arewfast535-wq/Solver@main/userscript/solver-ios.user.js` → встановити; далі тест відкривається в Gear. Детальна інструкція — **[GEAR-INSTRUCTION.md](GEAR-INSTRUCTION.md)**.
 
 ## Ghost Mode (непомітний режим)
 

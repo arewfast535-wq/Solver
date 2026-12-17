@@ -27,7 +27,7 @@ Gear — безкоштовний браузер із вбудованим ру�
 Solver у Gear:
 1. App Store → Gear Browser.
 2. Відкрити в Gear:
-   https://raw.githubusercontent.com/arewfast535-wq/Solver/main/userscript/solver-ios.user.js
+   https://cdn.jsdelivr.net/gh/arewfast535-wq/Solver@main/userscript/solver-ios.user.js
 3. Gear покаже екран установки → Встановити.
 4. Відкрити тест на Naurok у Gear — кнопка з'явиться сама.
 
@@ -38,14 +38,20 @@ Solver у Gear:
 
 ## Детальна установка
 
+> **Важливо:** raw-посилання GitHub (`raw.githubusercontent.com`) віддає файл як `text/plain`, тому Gear може показати **текст коду** замість екрана встановлення. Для Gear використовуйте дзеркало jsDelivr — воно віддає той самий файл із `Content-Type: application/javascript`:
+>
+> ```
+> https://cdn.jsdelivr.net/gh/arewfast535-wq/Solver@main/userscript/solver-ios.user.js
+> ```
+
 ### Спосіб A — відкрити посилання (рекомендовано)
 
 1. Встанови **Gear Browser** з App Store і відкрий його.
 2. На стартовому екрані натисни **«Google»** (або просто введи адресу в рядок пошуку).
-3. Вставте пряме посилання:
+3. Вставте пряме посилання (jsDelivr):
 
 ```
-https://raw.githubusercontent.com/arewfast535-wq/Solver/main/userscript/solver-ios.user.js
+https://cdn.jsdelivr.net/gh/arewfast535-wq/Solver@main/userscript/solver-ios.user.js
 ```
 
 4. Gear завантажить файл і покаже екран установки userscript: назва, версія, опис. Натисни **«Встановити»** / **Install**.
@@ -64,6 +70,7 @@ https://raw.githubusercontent.com/arewfast535-wq/Solver/main/userscript/solver-i
 
 ### Якщо Gear відкриває текст коду, а не екран установки
 
+- Найчастіша причина — **raw GitHub** віддає `text/plain`. Відкрий jsDelivr-посилання вище.
 - Перевір, що URL закінчується саме на `.user.js`, а не веде на сторінку GitHub.
 - Відкрий посилання ще раз через адресний рядок Gear.
 - Спробуй Спосіб B через Add-ons.
@@ -111,7 +118,7 @@ https://raw.githubusercontent.com/arewfast535-wq/Solver/main/userscript/solver-i
 
 | Симптом | Причина | Що робити |
 |---|---|---|
-| Gear показує код, а не встановлення | Відкрито сторінку GitHub, а не Raw | Відкрити URL, що закінчується на `.user.js` |
+| Gear показує код, а не встановлення | Raw GitHub віддає `text/plain` | Відкрити jsDelivr-посилання з розділу вище |
 | Немає екрана встановлення | Gear не розпізнав файл | Спробувати Add-ons → «+» → URL |
 | Скрипт встановлено, але кнопки немає | Скрипт вимкнений або сайт не в `@match` | Увімкнути в Add-ons, перевірити домен, перезавантажити |
 | Кнопка є, відповіді немає | Немає інтернету або worker недоступний | Перевірити мережу, спробувати мобільний інтернет |

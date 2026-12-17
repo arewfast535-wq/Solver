@@ -126,7 +126,12 @@ Orion від Kagi підтримує Chrome/Firefox-розширення на iP
 Gear — браузер для iOS із вбудованим рушієм, сумісним із Tampermonkey/Greasemonkey/Violentmonkey. Окремий менеджер не потрібен, і сам рушій userscript безкоштовний; Gear Pro потрібен лише для професійних інструментів (інспектор, консоль, редактор), не для встановлення скрипта.
 
 1. Встановіть **Gear** з App Store.
-2. Відкрийте пряме посилання на `solver-ios.user.js` у Gear.
+2. Відкрийте в Gear **jsDelivr-посилання** (raw GitHub віддає `text/plain`, тому Gear може показати код замість установки):
+
+```
+https://cdn.jsdelivr.net/gh/arewfast535-wq/Solver@main/userscript/solver-ios.user.js
+```
+
 3. Підтвердіть встановлення скрипта (або імпортуйте `.user.js` через меню браузера).
 4. Відкрийте тест у Gear.
 
