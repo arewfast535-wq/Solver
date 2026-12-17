@@ -21,6 +21,12 @@
 - **Де:** `userscript/solver-ios.user.js` (`extractOptions`, `extractQuestion`, `pageText`), `stats-worker/worker.js` (`gatewayPromptOptions`, `gatewayLettersForIndexes`), `userscript/IOS-INSTRUCTION.md`, `userscript/README.md`, temp-тести `test_naurok_new_dom.mjs`, `test-gateway-options-clean.mjs`; коміт `c76eb17`, `stats-worker` `300ff792-85ab-4707-8ebc-4630b4148a7e`.
 - **Нюанс:** індекси, які повертає шлюз, тепер завжди в координатах оригінального списку клієнта (мапа `promptMap`), інакше старі скрипти підсвічували б не той елемент. Літеру беремо з видимого префікса опції, коли в списку ≥2 підписаних варіанти; для тестів без міток (Vseosvita) лишається позиційна A/B/C.
 
+### 2026-12-17 — 403 не має вимикати ключ на 24 години
+
+- **Що:** у `routeLlm` 401, як і раніше, дає 24 год `auth` cooldown; 403 з явною ознакою мертвого ключа (`invalid`, `revoked`, `banned`, `suspended`, `expired`) — 1 год; будь-який інший 403 — 2 хв `forbidden`.
+- **Чому:** 11 із 12 Groq-ключів висіли в `auth` cooldown майже добу після транзієнтного 403, хоча `/models` і реальні запити працювали. Через це Groq був фактично недоступний, а навантаження йшло на Gemini/NVIDIA. Довгий cooldown має сенс лише для справді невалідного ключа.
+- **Де:** `stats-worker/worker.js` (гілка 401/403 у `routeLlm`); аудит і скидання cooldown — `docs/STATE.md`. Код готовий, але не задеплоєний.
+
 ### 2026-12-17 — Свій API-ключ у Android (BYOK) з тихим fallback на сервер
 
 - **Що:** додано необов'язковий екран «Свій API-ключ»: Gemini, Groq, OpenRouter, DeepSeek або будь-який OpenAI-сумісний API, з полем моделі, адреси, перевіркою ключа через `GET /models` і підказками, де взяти ключ. Ключі зберігаються лише в локальних `SharedPreferences`; запити йдуть напряму з телефона, а на будь-якій помилці/ліміті застосунок тихо повертається до спільного шлюзу. Нові коди телеметрії 70–74.

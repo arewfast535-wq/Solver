@@ -1861,9 +1861,16 @@ async function routeLlm(env, incoming, excludeIds, ctx) {
             let cooldown = 5 * 60 * 1000;
             let reason = 'error';
             if (resp.status === 401 || resp.status === 403) {
+              // A 401 is a real key problem. A 403 can be a transient regional
+              // block or a provider-side permission hiccup; do not park a
+              // perfectly valid key for 24h because of it (Groq did exactly
+              // that once). Only clearly permanent 403s get an hour.
               const hardAuth = resp.status === 401 ||
-                /invalid|revoked|api.?key|unauthor|permission|suspend|deactivat/i.test(detail);
-              if (hardAuth) { cooldown = 24 * 3600 * 1000; reason = 'auth'; }
+                /invalid|revoked|api.?key|unauthor|suspend|deactivat|banned|expired/i.test(detail);
+              if (hardAuth) {
+                cooldown = resp.status === 401 ? 24 * 3600 * 1000 : 60 * 60 * 1000;
+                reason = 'auth';
+              }
               else { cooldown = 2 * 60 * 1000; reason = 'forbidden'; }
             }
             else if (resp.status === 404) { cooldown = 0; reason = 'model'; }
