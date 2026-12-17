@@ -23,6 +23,19 @@
 - **Нюанс:** старі встановлені скрипти (73 користувачі `ios-script` + 0.6.0) одразу отримують серверне виправлення літер/індексів без оновлення; клієнтське виправлення приходить після авто-оновлення до 0.6.1 або перевстановлення.
 - **Наступні кроки:** перевірити на реальному iPhone (поява 0.6.1 у панелі, правильні букви A–D на новому Naurok); за потреби — опублікувати пост у каналі; спостерігати за `answer_letter`/помилками iOS у статистиці.
 
+## 2026-12-17 — iOS userscript: прибрано пресет Gemini + перевірка Gear-сумісності
+
+- **Що:** з `userscript/solver-ios.user.js` повністю прибрано пресет Gemini: немає `PRESETS.gemini`, кнопки `data-provider="gemini"`, іконки `ICON.gem` і гілки в `providerDisplayName`. У налаштуваннях лишилися «Сервер», «DeepSeek» і «Свій варіант» (Gemini можна підключити вручну через custom URL/model, але це не пресет).
+- **Міграція:** якщо в старого користувача в `localStorage` стоїть `solver_provider='gemini'`, `selectedProvider()` перемикає його на `server`; ключ Gemini лишається в localStorage, але не використовується. Це перевірено тестом: старий вибір → `server`, `geminiCalls=0`, worker отримує запит.
+- **Перевірено (WebKit, iPhone 14 Pro/SE/12 mini):**
+  - `ios_test_v05.mjs` — `IOS_V05_TEST_OK (42)`, включно з новим тестом міграції Gemini→server і DeepSeek/custom direct;
+  - `ios_test_settings_v053.mjs` — `IOS SETTINGS/DESIGN TESTS OK` (3 провайдери замість 4);
+  - `ios_block_test_v052.mjs` — `IOS BLOCK UI TESTS OK`;
+  - `test_naurok_new_dom.mjs` — `NAUROK NEW DOM TEST OK`;
+  - `node --check` — OK.
+- **Gear:** застосунок Gear не можна запустити з Windows, тому реальний App Store UI не перевірено. Сумісність підтверджена документацією Gear: вбудований рушій підтримує `@match`, `@grant none`, `@run-at`, `@updateURL`/`@downloadURL`; скрипт не використовує `GM_*`, lookbehind/lookahead чи інші несумісні API, а WebKit-тести (той самий рушій, що в Gear) проходять. Потрібен реальний тест на iPhone: Gear → відкрити `.user.js` → встановити → відкрити тест.
+- **Не опубліковано:** версія лишилася `0.6.1`, `main` не пушився, raw-посилання досі віддає старий скрипт із пресетом Gemini. Щоб зміна дійшла до користувачів, потрібне явне рішення власника: підняти `@version`/`SCRIPT_VERSION` до `0.6.2`, push у `main`, після чого перевірити Gear на живій версії.
+
 ## 2026-12-17 — Перевірка iOS-інструкції та userscript (WebKit + worker)
 
 - **Що:** `userscript/IOS-INSTRUCTION.md` розширено до повного письмового гайда: коротка версія для Telegram, вимоги, Userscripts (посилання + файл), перевірка після встановлення, Gear як друга лінія, Stay/Tampermonkey/Orion, Shortcuts/bookmarklet, Android/ПК, чекліст, безпека, оновлення, видалення, FAQ. `userscript/README.md` посилається на гайд і нагадує про Gear.
@@ -31,7 +44,7 @@
   - `node --check userscript/solver-ios.user.js` — OK.
   - Playwright WebKit (iPhone 14 Pro / SE / 12 mini): `ios_test_v05.mjs` — `IOS_V05_TEST_OK (42)`; `ios_test_settings_v053.mjs` — усі PASS; `ios_block_test_v052.mjs` — усі PASS.
   - `POST /solve` на `solver-ios.arewfast535.workers.dev` з UA `sdk_gphone64_x86_64` (внутрішній пристрій, статистика не пише) → 200 за 1.3 с, `{"index":1,"indexes":[1],"letter":"B","text":"56","confidence":1}`.
-- **Нюанс:** реальний UI App Store (встановлення Userscripts/Stay/Gear) автоматизувати з цієї машини не можна; кроки звірені з офіційною документацією Userscripts (URL/файл), Gear (безкоштовний userscript-рушій), Stay (Add from URL, `stay://install`). У userscript пресет Gemini — `gemini-2.5-flash`, не 3.5 Flash Lite; для 3.5 можна використати «Свій варіант» або оновити пресет окремим релізом.
+- **Нюанс:** реальний UI App Store (встановлення Userscripts/Stay/Gear) автоматизувати з цієї машини не можна; кроки звірені з офіційною документацією Userscripts (URL/файл), Gear (безкоштовний userscript-рушій), Stay (Add from URL, `stay://install`). На момент цієї перевірки пресет Gemini був `gemini-2.5-flash`; пізніше його прибрано (див. запис вище).
 
 ## 2026-12-17 — Аудит серверних ключів (пул D1)
 

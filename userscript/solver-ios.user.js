@@ -557,9 +557,10 @@
     });
   }
 
-  // ---- Optional own OpenRouter key (direct calls, bypasses our worker) ----
+  // ---- Optional own provider key (direct calls, bypasses our worker) ----
+  // Gemini preset was removed on purpose. Gemini can still be used through
+  // "Свій варіант" (custom URL/model), but it is not offered as a preset.
   var PRESETS = {
-    gemini: { url: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash', label: 'Ключ Google Gemini' },
     deepseek: { url: 'https://api.deepseek.com/v1', model: 'deepseek-chat', label: 'Ключ DeepSeek' },
   };
 
@@ -569,6 +570,13 @@
   function selectedProvider() {
     var prov = 'server';
     try { prov = localStorage.getItem('solver_provider') || 'server'; } catch (e) {}
+    // Gemini preset was removed. Old installs that selected it fall back to
+    // the server instead of trying a preset that no longer exists. The key is
+    // left in localStorage; the user can still use Gemini via "Свій варіант".
+    if (prov === 'gemini') {
+      prov = 'server';
+      try { localStorage.setItem('solver_provider', 'server'); } catch (e0) {}
+    }
     if (prov === 'openai' || prov === 'anthropic' || prov === 'openrouter') {
       try {
         var legacy = {
@@ -851,7 +859,6 @@
   function providerDisplayName(prov) {
     if (prov === 'server') return 'Сервер Solver';
     if (prov === 'custom') return 'Свій варіант';
-    if (prov === 'gemini') return 'Google Gemini';
     if (prov === 'deepseek') return 'DeepSeek';
     return prov ? prov.charAt(0).toUpperCase() + prov.slice(1) : 'Провайдер';
   }
@@ -1095,7 +1102,6 @@
     chev: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5.5l6.5 6.5L9 18.5"/></svg>',
     back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5.5L8.5 12 15 18.5"/></svg>',
     cloud: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.2 18.5h9.3a4 4 0 0 0 .7-7.94A5.6 5.6 0 0 0 6.3 9.6 4.5 4.5 0 0 0 7.2 18.5z"/></svg>',
-    gem: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M12 4l5.5 8L12 20l-5.5-8L12 4z"/><path d="M6.5 12h11"/></svg>',
     wave: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 14.5c2.5 0 2.5-3 5-3s2.5 3 5 3 2.5-3 5-3"/><path d="M4 9c2.5 0 2.5-3 5-3s2.5 3 5 3 2.5-3 5-3"/></svg>',
     code: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 9L5 12l3.5 3M15.5 9L19 12l-3.5 3M13.2 7l-2.4 10"/></svg>',
     ghost: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 20V11a6.5 6.5 0 0 1 13 0v9l-2.2-1.8L14.2 20l-2.2-1.8L9.8 20 7.7 18.2 5.5 20z"/><circle cx="9.6" cy="10.6" r="1.05" fill="currentColor" stroke="none"/><circle cx="14.4" cy="10.6" r="1.05" fill="currentColor" stroke="none"/></svg>',
@@ -1393,7 +1399,6 @@
         '<div class="solver-sec">Провайдер</div>' +
         '<div class="solver-providers">' +
           '<button type="button" data-provider="server" class="solver-prov"><span class="solver-prov-ico" style="color:#FF9A6B">' + ICON.cloud + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Сервер</span><span class="solver-prov-sub">Без ключа</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
-          '<button type="button" data-provider="gemini" class="solver-prov"><span class="solver-prov-ico" style="color:#5CC8FF">' + ICON.gem + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Gemini</span><span class="solver-prov-sub">Свій ключ</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
           '<button type="button" data-provider="deepseek" class="solver-prov"><span class="solver-prov-ico" style="color:#7AA2FF">' + ICON.wave + '</span><span class="solver-prov-txt"><span class="solver-prov-name">DeepSeek</span><span class="solver-prov-sub">Свій ключ</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
           '<button type="button" data-provider="custom" class="solver-prov"><span class="solver-prov-ico" style="color:#FCD34D">' + ICON.code + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Свій варіант</span><span class="solver-prov-sub">URL + модель</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
         '</div>' +
@@ -1401,7 +1406,7 @@
           '<div class="solver-sec">Підключення</div>' +
           '<div class="solver-card">' +
             '<div class="solver-field"><label>Base URL провайдера</label><input id="solver-custom-url" type="text" placeholder="https://api.example.com/v1" autocapitalize="off" autocorrect="off" spellcheck="false"></div>' +
-            '<div class="solver-field"><label>ID моделі</label><input id="solver-custom-model" type="text" placeholder="напр. gemini-2.5-flash" autocapitalize="off" autocorrect="off" spellcheck="false"></div>' +
+            '<div class="solver-field"><label>ID моделі</label><input id="solver-custom-model" type="text" placeholder="напр. deepseek-chat" autocapitalize="off" autocorrect="off" spellcheck="false"></div>' +
             '<div class="solver-field"><label id="solver-key-label">Ключ провайдера</label><div class="solver-key-row"><input id="solver-or-key-input" type="password" placeholder="API key…" autocapitalize="off" autocorrect="off" spellcheck="false"><button type="button" id="solver-key-eye" class="solver-key-eye" aria-label="Показати ключ">' + ICON.eye + '</button></div></div>' +
           '</div>' +
           '<div class="solver-key-state" id="solver-key-state"><span class="solver-key-state-dot"></span><span id="solver-key-state-text">Ключ не вказано — запити йтимуть на сервер Solver</span></div>' +
