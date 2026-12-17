@@ -43,6 +43,10 @@ Solver у Gear:
 > ```
 > https://cdn.jsdelivr.net/gh/arewfast535-wq/Solver@main/userscript/solver-ios.user.js
 > ```
+>
+> Якщо jsDelivr недоступний, є резервні дзеркала з тим самим JS-MIME:
+> `https://raw.githack.com/arewfast535-wq/Solver/main/userscript/solver-ios.user.js`
+> `https://cdn.statically.io/gh/arewfast535-wq/Solver/main/userscript/solver-ios.user.js`
 
 ### Спосіб A — відкрити посилання (рекомендовано)
 
