@@ -1165,6 +1165,264 @@ function extractFirstJsonObject(raw) {
   }
 }
 
+// ---------- Android /api/llm answer-safety rules ----------
+// The Android app owns its local prompt and post-processes letters by option
+// position (AiClient.parseResult). Old installed APKs cannot be edited, so the
+// server injects label-alphabet + single-choice rules into the prompt and
+// normalizes the model JSON before returning it. This fixes:
+//  - Latin option labels (A/B/C) being turned into Cyrillic (А/Б/В);
+//  - several/all answers returned for a single-choice test.
+const ANDROID_SERVER_RULES = '\n\nCRITICAL SERVER CHECKS (highest priority; apply before answering): ' +
+  '1) OPTION LABEL ALPHABET: Look at the visible option labels on the screen. If they are Latin letters A/B/C/D..., every letter field and option label MUST be Latin A/B/C/D (never Cyrillic А/Б/В/Г or lookalikes). If they are Cyrillic letters А/Б/В/Г/Д..., every letter MUST be Cyrillic (never Latin lookalikes). Cyrillic А is visually identical to Latin A and Cyrillic В looks like Latin B — decide the alphabet from the other labels (Б, Г, Д...) and from the language of the question/options, not from the first glyph alone. If labels are not visible, use Latin for an English test/question and Cyrillic for a Ukrainian one. Put the label at the start of every options item (e.g. "A. text" or "А. text") when the test has labeled options. Add "label_script":"latin" or "label_script":"cyrillic" and "labels_visible":true|false to the JSON. ' +
+  '2) SINGLE CHOICE BY DEFAULT: Unless the question explicitly allows several answers (text like "кілька правильних відповідей", "оберіть усі", "select all", checkboxes/multiple-select), the task is single-choice: return EXACTLY ONE answers entry — the single best option, placed FIRST — and set "selection_mode":"single". Never return all options or several alternative answers because several look plausible; pick the single most likely correct option. Use "selection_mode":"multiple" only for an explicitly multiple-answer question, and "selection_mode":"matching" for matching/ordering tasks. ' +
+  '3) Keep all requested answer fields; label_script, labels_visible and selection_mode are required metadata fields (the server uses them and removes them before showing the answer).';
+
+const OPTION_LATIN_ALPHABET = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+// Must mirror AiClient.kt letterForIndex(cyrillic = true) in existing APKs.
+const OPTION_CYRILLIC_ALPHABET = ['А', 'Б', 'В', 'Г', 'Д', 'Е', 'Ж', 'З', 'Є', 'И', 'І'];
+
+function hasMultipleChoiceCue(text) {
+  return /(кілька\s+правильн|декілька\s+правильн|оберіть\s+(усі|всі|кілька)|виберіть\s+(усі|всі|кілька)|усі\s+правильн|всі\s+правильн|select\s+all|choose\s+all|all\s+that\s+apply|multiple\s+(answers?|choice|correct)|more\s+than\s+one|several\s+(correct|answers)|checkbox)/i.test(String(text || ''));
+}
+
+function normalizeScriptName(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (/^(lat|latin|english|en\b)/.test(s)) return 'latin';
+  if (/^(cyr|cyrillic|ukr|ukrainian|uk\b|ua\b)/.test(s)) return 'cyrillic';
+  return '';
+}
+
+function splitOptionLabel(raw) {
+  const t = String(raw == null ? '' : raw).trim();
+  if (!t) return { label: '', script: '', text: '' };
+  const c = t[0];
+  let script = '';
+  if (/[A-Ha-h]/.test(c)) script = 'latin';
+  else if (/[АБВГДЕЄЖЗИІ]/.test(c)) script = 'cyrillic';
+  if (!script) return { label: '', script: '', text: t };
+  if (t.length > 1 && !/[\s\.\)\:\—\-–]/.test(t[1])) return { label: '', script: '', text: t };
+  let rest = t.slice(1);
+  if (rest) rest = rest.replace(/^[\s\.\)\:\—\-–]+/, '');
+  return { label: c.toUpperCase(), script, text: rest.trim() };
+}
+
+function detectSequentialLabelScript(options) {
+  if (!Array.isArray(options) || options.length < 2) return '';
+  for (const script of ['latin', 'cyrillic']) {
+    const alphabet = script === 'latin' ? OPTION_LATIN_ALPHABET : OPTION_CYRILLIC_ALPHABET;
+    let matched = 0;
+    let labeled = 0;
+    let anyWrong = false;
+    for (let i = 0; i < options.length; i++) {
+      const sp = splitOptionLabel(options[i]);
+      if (!sp.label) continue;
+      labeled++;
+      if (sp.script === script && sp.label === alphabet[i]) matched++;
+      else anyWrong = true;
+    }
+    if (labeled >= 2 && matched >= 2 && !anyWrong) return script;
+  }
+  return '';
+}
+
+function countLettersInValue(value, out) {
+  if (Array.isArray(value)) { value.forEach(v => countLettersInValue(v, out)); return; }
+  if (typeof value !== 'string') return;
+  for (const ch of value) {
+    if (ch >= '\u0400' && ch <= '\u04FF') out.cyr++;
+    else if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) out.lat++;
+  }
+}
+
+function optionLabelStats(options) {
+  const stats = { lat: 0, cyr: 0, latStrong: 0, cyrStrong: 0 };
+  for (const o of (options || [])) {
+    const sp = splitOptionLabel(o);
+    if (!sp.label) continue;
+    if (sp.script === 'latin') {
+      stats.lat++;
+      // A/B look like Cyrillic А/В; C-H (except E lookalike) are unambiguously Latin.
+      if (/[CDFGH]/.test(sp.label)) stats.latStrong++;
+    } else if (sp.script === 'cyrillic') {
+      stats.cyr++;
+      // А/В/Е look like Latin A/B/E; these letters are unambiguously Cyrillic.
+      if (/[БГДЄЖЗИІ]/.test(sp.label)) stats.cyrStrong++;
+    }
+  }
+  return stats;
+}
+
+function inferLabelScript(obj, options) {
+  const meta = normalizeScriptName(obj && obj.label_script);
+  const seq = detectSequentialLabelScript(options);
+  if (seq) return seq;
+  const stats = optionLabelStats(options);
+  // Clear glyph evidence from the visible labels beats a wrong model guess
+  // (models often transcribe Cyrillic "А" as Latin "A" because they look identical).
+  if (stats.cyrStrong > 0 && stats.latStrong === 0) return 'cyrillic';
+  if (stats.latStrong > 0 && stats.cyrStrong === 0) return 'latin';
+  if (meta) return meta;
+  const textCounts = { cyr: 0, lat: 0 };
+  countLettersInValue(obj && obj.question, textCounts);
+  countLettersInValue(options || [], textCounts);
+  if (textCounts.cyr !== textCounts.lat && (textCounts.cyr > 0 || textCounts.lat > 0)) {
+    return textCounts.cyr > textCounts.lat ? 'cyrillic' : 'latin';
+  }
+  const letterCounts = { cyr: 0, lat: 0 };
+  countLettersInValue(obj && obj.letter, letterCounts);
+  countLettersInValue(obj && obj.letters, letterCounts);
+  if (Array.isArray(obj && obj.answers)) {
+    for (const a of obj.answers) if (a) countLettersInValue(a.letter, letterCounts);
+  }
+  if (letterCounts.cyr > letterCounts.lat && letterCounts.cyr > 0) return 'cyrillic';
+  if (letterCounts.lat > letterCounts.cyr && letterCounts.lat > 0) return 'latin';
+  if (stats.cyr > stats.lat) return 'cyrillic';
+  if (stats.lat > stats.cyr) return 'latin';
+  return '';
+}
+
+function convertLabelToken(ch, target) {
+  if (!target) return ch;
+  if (target === 'latin') {
+    const idx = OPTION_CYRILLIC_ALPHABET.indexOf(ch.toUpperCase());
+    if (idx >= 0 && idx < OPTION_LATIN_ALPHABET.length) return OPTION_LATIN_ALPHABET[idx];
+    if (/[A-Ha-h]/.test(ch)) return ch.toUpperCase();
+    return ch;
+  }
+  if (target === 'cyrillic') {
+    const idx = OPTION_LATIN_ALPHABET.indexOf(ch.toUpperCase());
+    if (idx >= 0 && idx < OPTION_CYRILLIC_ALPHABET.length) return OPTION_CYRILLIC_ALPHABET[idx];
+    if (/[АБВГДЕЄЖЗИІ]/.test(ch.toUpperCase())) return ch.toUpperCase();
+    return ch;
+  }
+  return ch;
+}
+
+function convertLetterField(value, target) {
+  if (Array.isArray(value)) return value.map(v => convertLetterField(v, target));
+  if (typeof value !== 'string' || !target) return value;
+  return value.replace(/[A-Ha-hАБВГДЕЄЖЗИІ]/g, ch => convertLabelToken(ch, target));
+}
+
+function normAnswerText(s) {
+  return String(s == null ? '' : s).trim().toLowerCase()
+    .replace(/[“”„‟ʼ’`]/g, "'")
+    .replace(/\s+/g, ' ');
+}
+
+function findOptionIndexForText(text, cleanOptions) {
+  if (!Array.isArray(cleanOptions) || !cleanOptions.length) return -1;
+  const n = normAnswerText(text);
+  if (!n) return -1;
+  let idx = cleanOptions.findIndex(t => normAnswerText(t) === n);
+  if (idx >= 0) return idx;
+  const sp = splitOptionLabel(String(text == null ? '' : text));
+  if (sp.text) {
+    const n2 = normAnswerText(sp.text);
+    idx = cleanOptions.findIndex(t => normAnswerText(t) === n2);
+    if (idx >= 0) return idx;
+  }
+  return cleanOptions.findIndex(t => {
+    const nt = normAnswerText(t);
+    if (!nt) return false;
+    return (n.length >= 4 && n.includes(nt)) || (nt.length >= 4 && nt.includes(n));
+  });
+}
+
+function appendAndroidServerRules(body) {
+  if (!body || !Array.isArray(body.messages) || !body.messages.length) return body;
+  const messages = body.messages.map(m => (m && typeof m === 'object' ? { ...m } : m));
+  const idx = messages.findIndex(m => m && m.role === 'system' && typeof m.content === 'string');
+  if (idx >= 0) {
+    if (!messages[idx].content.includes('CRITICAL SERVER CHECKS')) messages[idx].content += ANDROID_SERVER_RULES;
+  } else {
+    messages.unshift({ role: 'system', content: ANDROID_SERVER_RULES.trim() });
+  }
+  return { ...body, messages };
+}
+
+function normalizeAndroidLlmContent(rawContent) {
+  if (typeof rawContent !== 'string' || rawContent.indexOf('{') < 0) return rawContent;
+  let candidates;
+  try { candidates = extractJsonCandidates(rawContent); } catch { return rawContent; }
+  if (!candidates || !candidates.length) return rawContent;
+  const obj = candidates.find(o => o && typeof o === 'object' && (
+    Array.isArray(o.answers) || Array.isArray(o.options) || typeof o.letter === 'string' ||
+    Array.isArray(o.letters) || typeof o.index === 'number' || typeof o.indexes !== 'undefined'
+  )) || candidates[0];
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return rawContent;
+
+  const modeRaw = String(obj.selection_mode || '').trim().toLowerCase();
+  let mode = '';
+  if (/^(single|one|radio)/.test(modeRaw)) mode = 'single';
+  else if (/^(multi|multiple|several|checkbox)/.test(modeRaw)) mode = 'multiple';
+  else if (/^(match|matching|order|ordering|pairs)/.test(modeRaw)) mode = 'matching';
+  else if (/^(input|text|short|open)/.test(modeRaw)) mode = 'input';
+
+  const rawOptions = Array.isArray(obj.options)
+    ? obj.options.map(o => String(o == null ? '' : o).trim()).filter(Boolean)
+    : [];
+  const seqScript = detectSequentialLabelScript(rawOptions);
+  const labelsVisible = obj.labels_visible === true || obj.labels_visible === 'true' || !!seqScript;
+  const script = inferLabelScript(obj, rawOptions);
+  const answersIn = Array.isArray(obj.answers)
+    ? obj.answers.filter(a => a && typeof a === 'object')
+    : [];
+  const answersMatching = answersIn.some(a => /(^|\s)\d+\s*[-–—]\s*[A-Za-zА-Яа-яІіЄє]/.test(String(a.letter || ''))) ||
+    (typeof obj.letter === 'string' && /\d+\s*[-–—]/.test(obj.letter));
+  const isMatching = mode === 'matching' || answersMatching;
+
+  const alphabet = script === 'latin' ? OPTION_LATIN_ALPHABET : (script === 'cyrillic' ? OPTION_CYRILLIC_ALPHABET : []);
+  const cleanOptions = rawOptions.map((o, i) => {
+    const sp = splitOptionLabel(o);
+    const expected = alphabet[i] || '';
+    if (sp.label && (labelsVisible || (expected && sp.label === expected && sp.script === script))) return sp.text;
+    return o;
+  });
+  if (rawOptions.length && script && !isMatching && mode !== 'input') {
+    obj.options = rawOptions.map((o, i) => {
+      const label = alphabet[i];
+      if (!label) return cleanOptions[i];
+      return label + '. ' + cleanOptions[i];
+    });
+  }
+
+  if (answersIn.length) {
+    const multiCue = hasMultipleChoiceCue(obj.question) || hasMultipleChoiceCue(obj.explanation);
+    const allInput = answersIn.every(a => a.input === true);
+    let kept = answersIn;
+    if (kept.length > 1 && rawOptions.length >= 2 && !allInput && !multiCue && !answersMatching &&
+        mode !== 'matching' && mode !== 'multiple' && mode !== 'input') {
+      const allSelected = kept.length >= rawOptions.length;
+      if (mode === 'single' || allSelected) kept = [kept[0]];
+    }
+    obj.answers = kept.map(ans => {
+      const a = { ...ans };
+      if (script && typeof a.letter === 'string' && a.letter.trim()) {
+        const idx = rawOptions.length ? findOptionIndexForText(a.text, cleanOptions) : -1;
+        const pairMatch = a.letter.match(/^(\d+)\s*[-–—]\s*([A-Za-zА-Яа-яІіЄє])$/);
+        if (pairMatch) {
+          a.letter = pairMatch[1] + '-' + convertLabelToken(pairMatch[2], script);
+        } else if (idx >= 0 && alphabet[idx]) {
+          a.letter = alphabet[idx];
+        } else {
+          a.letter = convertLetterField(a.letter, script);
+        }
+      }
+      return a;
+    });
+  }
+
+  if (script) {
+    if (typeof obj.letter === 'string') obj.letter = convertLetterField(obj.letter, script);
+    if (Array.isArray(obj.letters)) obj.letters = obj.letters.map(v => convertLetterField(v, script));
+  }
+  delete obj.label_script;
+  delete obj.labels_visible;
+  delete obj.selection_mode;
+  try { return JSON.stringify(obj); } catch { return rawContent; }
+}
+
 function upstreamBody(provider, model, incoming, hasImage) {
   const body = {
     model,
@@ -3986,12 +4244,13 @@ export default {
       if (!body || !Array.isArray(body.messages) || !body.messages.length) {
         return json({ error: { message: 'messages required' } }, 400);
       }
-      const routed = await routeLlm(env, body, undefined, ctx);
+      const routed = await routeLlm(env, appendAndroidServerRules(body), undefined, ctx);
       if (!routed || routed.error || !routed.content) {
         return json({ error: { message: (routed && routed.error) || 'Сервіс тимчасово недоступний. Спробуйте ще раз.' } }, 502, {
           'X-Solver-Provider': 'none', 'X-Solver-Provider-Code': '-1'
         });
       }
+      const contentOut = normalizeAndroidLlmContent(routed.content);
       const u = routed.usage || {};
       const promptTokens = u.prompt_tokens || 0;
       const completionTokens = u.completion_tokens || 0;
@@ -4001,7 +4260,7 @@ export default {
         object: 'chat.completion',
         created: Math.floor(Date.now() / 1000),
         model: routed.model,
-        choices: [{ index: 0, message: { role: 'assistant', content: routed.content }, finish_reason: routed.finish || 'stop' }],
+        choices: [{ index: 0, message: { role: 'assistant', content: contentOut }, finish_reason: routed.finish || 'stop' }],
         usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: totalTokens }
       };
       const code = (KEY_PROVIDERS[routed.provider] && KEY_PROVIDERS[routed.provider].code) || -1;
@@ -4080,6 +4339,7 @@ export default {
         'For Ukrainian language: apply the exact rule and check EVERY word in EVERY option. Apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об\'єм, подвір\'я, в\'ялий, бур\'як, комп\'ютер, черв\'як, з\'їсти, під\'їхати, роз\'яснення; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути). Soft sign ь (більярд, сільський, близько, льон, сьогодні; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик). Doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя, ніччю; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). Watch straight-quote traps: осв"ячений, рив"єра, прем"єра are wrong; check each word separately. ' +
         'For literature/history/facts: identify the exact work/event and verify that similar options are not traps. ' +
         'STEP 3 — Choose the final answer. In a multiple-choice test there is always at least one correct option: never answer that none of the options is correct or return empty indexes for an option-based question. index is the 0-based position of the first correct option (-1 only if there are no options / a typed answer is needed); indexes lists ALL correct positions (multiple-select asks for several); letters/letter are A,B,C,D... for positions 0,1,2,3...; text copies the exact correct option text(s), or the typed answer for open questions, joined by " • " if several. For matching tasks use pairs like "1-В. Листя • 2-А. Море" and letters like ["1-В","2-А"]. ' +
+        'DEFAULT TO SINGLE CHOICE: unless the question/options explicitly say several answers are correct (e.g. "кілька правильних відповідей", "оберіть усі", "select all", multiple-select/checkboxes), return exactly ONE index (the single best option) in index/indexes — never several/all options just because several look plausible. ' +
         'confidence: honest 0..1 after verification. needs_search: true only for a genuinely uncertain factual detail where a web search would decide it (never for math calculations); then search_query is one short self-contained query. ' +
         'For any other task type do your best instead of refusing. Use the page text only to identify the current question.';
       const lines = [];
@@ -4113,6 +4373,10 @@ export default {
         if (matched.length && matched.every(i => i >= 0) && new Set(matched).size === matched.length) indexes = matched;
       }
       indexes = [...new Set(indexes)].sort((a, b) => a - b);
+      const multiCue = hasMultipleChoiceCue(question) || hasMultipleChoiceCue(pageText);
+      if (indexes.length > 1 && options.length >= 2 && !multiCue && indexes.length >= options.length) {
+        indexes = [indexes[0]];
+      }
       const lettersOut = indexes.length ? indexes.map(i => letterList[i]).filter(Boolean) : [];
       const textOut = indexes.length ? indexes.map(i => options[i]).join(' • ') : (answer.text || '');
       const u = routed.usage || {};
