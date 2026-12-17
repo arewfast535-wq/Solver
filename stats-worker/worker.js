@@ -476,11 +476,15 @@ const KEY_PROVIDERS = {
     label: 'Google Gemini', code: 96, hint: 'AQ....',
     endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
     dailyLimits: {
+      'gemini-3.8-flash': 500,
+      'gemini-3.6-flash': 500,
       'gemini-3.5-flash-lite': 500,
       'gemini-3.1-flash-lite': 500,
       'gemini-3-flash-preview': 20
     },
     rpmByModel: {
+      'gemini-3.8-flash': 14,
+      'gemini-3.6-flash': 14,
       'gemini-3.5-flash-lite': 14,
       'gemini-3.1-flash-lite': 14,
       'gemini-3-flash-preview': 5
@@ -565,6 +569,8 @@ const KEY_PROVIDERS = {
 // before the chain moves to the next entry.
 const VISION_CHAIN = [
   ['openrouter', STRONG_MODEL],
+  ['gemini', 'gemini-3.8-flash'],
+  ['gemini', 'gemini-3.6-flash'],
   ['gemini', 'gemini-3.1-flash-lite'],
   ['gemini', 'gemini-3.5-flash-lite'],
   ['openrouter', 'qwen/qwen4-35b-a3b'],
@@ -580,6 +586,8 @@ const VISION_CHAIN = [
 ];
 const TEXT_CHAIN = [
   ['openrouter', STRONG_MODEL],
+  ['gemini', 'gemini-3.8-flash'],
+  ['gemini', 'gemini-3.6-flash'],
   ['gemini', 'gemini-3.1-flash-lite'],
   ['gemini', 'gemini-3.5-flash-lite'],
   ['openrouter', 'qwen/qwen4-35b-a3b'],
@@ -1678,10 +1686,10 @@ function upstreamBody(provider, model, incoming, hasImage) {
   } else if (provider === 'gemini') {
     delete body.thinking;
     body.response_format = { type: 'json_object' };
-    // Gemini 3.5 Flash-Lite rejects the legacy reasoning_effort='none'
-    // argument (400 INVALID_ARGUMENT); the solution-first prompt already
-    // makes it reason in the visible JSON, so only older models need it.
-    if (model !== 'gemini-3.5-flash-lite') body.reasoning_effort = 'none';
+    // Gemini 3.5+ rejects the legacy reasoning_effort='none' argument
+    // (400 INVALID_ARGUMENT); the solution-first prompt already makes it
+    // reason in the visible JSON, so only older models need it.
+    if (!/^gemini-3\.[5-9]/.test(model)) body.reasoning_effort = 'none';
     maxTokens = Math.max(maxTokens, hasImage ? 2000 : 1400);
   } else if (provider === 'groq') {
     delete body.thinking;
