@@ -1325,10 +1325,21 @@ function convertLetterField(value, target) {
   return value.replace(/[A-Za-zА-Яа-яІіЇїЄєҐґ]/g, ch => convertLabelToken(ch, target));
 }
 
+function normalizeCompareText(s) {
+  const SUP = '⁰¹²³⁴⁵⁶⁷⁸⁹';
+  const SUB = '₀₁₂₃₄₅₆₇₈₉';
+  let t = String(s == null ? '' : s);
+  t = t.replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]/g, c => String(SUP.indexOf(c)));
+  t = t.replace(/[₀₁₂₃₄₅₆₇₈₉]/g, c => String(SUB.indexOf(c)));
+  return t.replace(/[−–—]/g, '-').replace(/ /g, ' ').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function compactCompareText(s) {
+  return normalizeCompareText(s).replace(/\s+/g, '');
+}
+
 function normAnswerText(s) {
-  return String(s == null ? '' : s).trim().toLowerCase()
-    .replace(/[“”„‟ʼ’`]/g, "'")
-    .replace(/\s+/g, ' ');
+  return normalizeCompareText(s).replace(/[“”„‟ʼ’`]/g, "'");
 }
 
 function findOptionIndexForText(text, cleanOptions) {
@@ -1337,6 +1348,11 @@ function findOptionIndexForText(text, cleanOptions) {
   if (!n) return -1;
   let idx = cleanOptions.findIndex(t => normAnswerText(t) === n);
   if (idx >= 0) return idx;
+  const nc = compactCompareText(text);
+  if (nc) {
+    idx = cleanOptions.findIndex(t => compactCompareText(t) === nc);
+    if (idx >= 0) return idx;
+  }
   const sp = splitOptionLabel(String(text == null ? '' : text));
   if (sp.text) {
     const n2 = normAnswerText(sp.text);
@@ -1347,6 +1363,56 @@ function findOptionIndexForText(text, cleanOptions) {
     const nt = normAnswerText(t);
     if (!nt) return false;
     return (n.length >= 4 && n.includes(nt)) || (nt.length >= 4 && nt.includes(n));
+  });
+}
+
+function stripLeadingOptionLabelText(s) {
+  const sp = splitOptionLabel(String(s == null ? '' : s).trim());
+  return sp.label && sp.text ? sp.text : '';
+}
+
+function matchOptionIndexesByText(text, options) {
+  const parts = String(text == null ? '' : text).split(/\s*•\s*/).map(x => x.trim()).filter(Boolean);
+  if (!parts.length || !Array.isArray(options) || !options.length) return [];
+  const out = [];
+  for (const part of parts) {
+    const variants = [part];
+    const stripped = stripLeadingOptionLabelText(part);
+    if (stripped) variants.push(stripped);
+    let found = -1;
+    for (const v of variants) {
+      const n = normalizeCompareText(v);
+      const c = compactCompareText(v);
+      if (!n) continue;
+      found = options.findIndex(o => normalizeCompareText(o) === n);
+      if (found < 0) found = options.findIndex(o => compactCompareText(o) === c);
+      if (found >= 0) break;
+    }
+    if (found < 0) return [];
+    out.push(found);
+  }
+  return [...new Set(out)].sort((a, b) => a - b);
+}
+
+function optionLabelMatchesSequence(sp, idx) {
+  if (!sp || !sp.label) return false;
+  const lat = OPTION_LATIN_ALPHABET[idx] || '';
+  const cyr = OPTION_CYRILLIC_ALPHABET[idx] || '';
+  return sp.label === lat || sp.label === cyr;
+}
+
+function cleanGatewayOptions(options) {
+  const list = Array.isArray(options) ? options.map(o => String(o == null ? '' : o).trim()) : [];
+  const parsed = list.map(o => splitOptionLabel(o));
+  let matching = 0;
+  for (let i = 0; i < list.length; i++) {
+    if (optionLabelMatchesSequence(parsed[i], i)) matching++;
+  }
+  const shouldStrip = matching >= 2 || (list.length === 1 && matching === 1);
+  return list.map((o, i) => {
+    const sp = parsed[i];
+    if (shouldStrip && sp.label && sp.text && optionLabelMatchesSequence(sp, i)) return sp.text;
+    return o;
   });
 }
 
@@ -4523,7 +4589,8 @@ export default {
         if (found.error) return json({ error: found.error, results: [] }, 200);
         return json(found.data || { results: [] });
       }
-      const options = Array.isArray(body && body.options) ? body.options.map(o => String(o).slice(0, 300)).slice(0, 26) : [];
+      const rawOptions = Array.isArray(body && body.options) ? body.options.map(o => String(o).slice(0, 300)).slice(0, 26) : [];
+      const options = cleanGatewayOptions(rawOptions);
       const question = str(body && body.question, 4000);
       const pageText = str(body && body.text, 4000);
       const searchText = str(body && body.searchText, 2500);
@@ -4579,18 +4646,37 @@ export default {
       const answer = cands.find(o => o && (o.indexes !== undefined || o.index !== undefined || o.text || o.letter)) || cands[0];
       if (!answer) return json({ error: 'Не вдалося розібрати відповідь. Спробуйте ще раз.' }, 502);
       const letterList = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-      const normOpt = s => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
-      let indexes = [];
+      const parseIndex = v => (typeof v === 'string' && /^\d+$/.test(v.trim())) ? Number(v.trim()) : v;
+      let modelIndexes = [];
       if (Array.isArray(answer.indexes)) {
-        indexes = answer.indexes.filter(i => Number.isInteger(i) && i >= 0 && i < options.length);
+        modelIndexes = answer.indexes.map(parseIndex).filter(i => Number.isInteger(i) && i >= 0 && i < options.length);
       }
-      if (!indexes.length && typeof answer.index === 'number' && answer.index >= 0 && answer.index < options.length) {
-        indexes = [answer.index];
+      if (!modelIndexes.length && answer.index !== undefined) {
+        const one = parseIndex(answer.index);
+        if (Number.isInteger(one) && one >= 0 && one < options.length) modelIndexes = [one];
       }
-      if (!indexes.length && options.length && answer.text) {
-        const parts = String(answer.text).split(' • ').map(normOpt).filter(Boolean);
-        const matched = parts.map(p => options.findIndex(o => normOpt(o) === p));
-        if (matched.length && matched.every(i => i >= 0) && new Set(matched).size === matched.length) indexes = matched;
+      // Prefer the exact option text if the model copied it (fixes the
+      // "letter D but text says B formula" mismatch when model confuses the
+      // leading "D =" in a formula with the option label).
+      let indexes = [];
+      if (options.length && answer.text) {
+        const byText = matchOptionIndexesByText(answer.text, options);
+        if (byText.length) indexes = byText;
+      }
+      if (!indexes.length && modelIndexes.length) indexes = modelIndexes;
+      if (!indexes.length && options.length) {
+        const rawLetters = [];
+        if (Array.isArray(answer.letters)) rawLetters.push(...answer.letters);
+        if (typeof answer.letter === 'string') rawLetters.push(...answer.letter.split(/[\s,;]+/));
+        const fromLetters = [];
+        for (const l of rawLetters) {
+          const t = String(l || '').trim().toUpperCase();
+          if (t.length === 1 && letterList.includes(t)) {
+            const li = letterList.indexOf(t);
+            if (li >= 0 && li < options.length) fromLetters.push(li);
+          }
+        }
+        if (fromLetters.length) indexes = [...new Set(fromLetters)].sort((a, b) => a - b);
       }
       indexes = [...new Set(indexes)].sort((a, b) => a - b);
       const multiCue = hasMultipleChoiceCue(question) || hasMultipleChoiceCue(pageText);
@@ -4602,10 +4688,10 @@ export default {
       const u = gwUsage || {};
       const code = (KEY_PROVIDERS[finalRouted.provider] && KEY_PROVIDERS[finalRouted.provider].code) || -1;
       return json({
-        index: indexes.length ? indexes[0] : (typeof answer.index === 'number' ? answer.index : -1),
+        index: indexes.length ? indexes[0] : -1,
         indexes,
-        letters: lettersOut.length ? lettersOut : (Array.isArray(answer.letters) ? answer.letters : []),
-        letter: lettersOut.length ? lettersOut.join(', ') : (answer.letter || ''),
+        letters: lettersOut.length ? lettersOut : ((!options.length && Array.isArray(answer.letters)) ? answer.letters : []),
+        letter: lettersOut.length ? lettersOut.join(', ') : ((!options.length && answer.letter) ? answer.letter : ''),
         text: textOut,
         confidence: typeof answer.confidence === 'number' ? answer.confidence : 0,
         needs_search: searched ? false : !!answer.needs_search,
