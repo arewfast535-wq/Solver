@@ -703,7 +703,9 @@ export default {
         question: String(payload.question || '').slice(0, 180),
         key_index: answerMeta.code
       }, ctx);
-      return json({ error: 'Server error: ' + (e && e.message ? e.message : 'unknown') }, 502);
+      // Provider/limit/model details stay in telemetry/logs; the user gets a
+      // calm generic message and the script may retry later.
+      return json({ error: 'Сервіс тимчасово недоступний. Спробуйте ще раз.' }, 502);
     }
   }
 };

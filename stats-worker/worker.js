@@ -508,6 +508,23 @@ const KEY_PROVIDERS = {
       'openai/gpt-oss-120b:free': 15
     }
   },
+  nvidia: {
+    label: 'NVIDIA NIM', code: 98, hint: 'nvapi-...',
+    endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
+    dailyLimits: {},
+    rpmByModel: {
+      'qwen/qwen4-35b-a3b': 25
+    }
+  },
+  openrouter: {
+    label: 'OpenRouter', code: 99, hint: 'sk-or-v1-...',
+    endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+    dailyLimits: {},
+    rpmByModel: {
+      'qwen/qwen4-35b-a3b': 25,
+      'deepseek/deepseek-v4.1-flash-1214': 25
+    }
+  },
   exa: { label: 'Exa (веб-пошук)', code: 0, searchOnly: true, hint: 'exa key' }
 };
 
@@ -516,6 +533,9 @@ const KEY_PROVIDERS = {
 const VISION_CHAIN = [
   ['gemini', 'gemini-3.1-flash-lite'],
   ['gemini', 'gemini-3.5-flash-lite'],
+  ['openrouter', 'qwen/qwen4-35b-a3b'],
+  ['nvidia', 'qwen/qwen4-35b-a3b'],
+  ['openrouter', 'deepseek/deepseek-v4.1-flash-1214'],
   ['groq', 'qwen/qwen3.8-27b'],
   ['gemini', 'gemini-3-flash-preview'],
   ['dlnew', 'deepseek/deepseek-v4.1-flash-1017'],
@@ -524,6 +544,9 @@ const VISION_CHAIN = [
 const TEXT_CHAIN = [
   ['gemini', 'gemini-3.1-flash-lite'],
   ['gemini', 'gemini-3.5-flash-lite'],
+  ['openrouter', 'qwen/qwen4-35b-a3b'],
+  ['nvidia', 'qwen/qwen4-35b-a3b'],
+  ['openrouter', 'deepseek/deepseek-v4.1-flash-1214'],
   ['groq', 'openai/gpt-oss-120b'],
   ['groq', 'qwen/qwen3.8-27b'],
   ['groq', 'openai/gpt-oss-20b'],
@@ -1174,6 +1197,19 @@ function upstreamBody(provider, model, incoming, hasImage) {
     maxTokens = Math.max(maxTokens, hasImage ? 2000 : 1300);
   } else if (provider === 'vaaya') {
     maxTokens = Math.max(maxTokens, hasImage ? 1500 : 1000);
+  } else if (provider === 'nvidia') {
+    delete body.thinking;
+    // Qwen4 disables hidden thinking cleanly on NIM and returns JSON ~4x faster.
+    if (model === 'qwen/qwen4-35b-a3b') body.chat_template_kwargs = { enable_thinking: false };
+    // Reasoning models on NIM spend part of max_tokens on hidden reasoning
+    // before emitting the final JSON, so keep a generous budget.
+    maxTokens = Math.max(maxTokens, hasImage ? 3000 : 2400);
+  } else if (provider === 'openrouter') {
+    delete body.thinking;
+    // Qwen4 on OpenRouter returns clean JSON ~4x faster with hidden thinking
+    // disabled (tested on all 3 keys); DeepSeek Flash also accepts this.
+    body.reasoning = { effort: 'none' };
+    maxTokens = Math.max(maxTokens, hasImage ? 3600 : 3000);
   }
   body.max_tokens = maxTokens;
   return body;
@@ -1182,6 +1218,7 @@ function upstreamBody(provider, model, incoming, hasImage) {
 function attemptTimeoutMs(provider, model) {
   if (provider === 'gemini') return 15000;
   if (provider === 'dlnew') return 20000;
+  if (provider === 'nvidia' || provider === 'openrouter') return 22000;
   if (provider === 'groq' && model === 'qwen/qwen3.8-27b') return 12000;
   return 10000;
 }
@@ -1351,9 +1388,14 @@ async function routeLlm(env, incoming, excludeIds, ctx) {
         const timer = setTimeout(() => controller.abort(), attemptTimeoutMs(provider, model));
         const t0 = Date.now();
         try {
+          const reqHeaders = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + row.api_key };
+          if (provider === 'openrouter') {
+            reqHeaders['HTTP-Referer'] = 'https://solver.arewfast535.workers.dev';
+            reqHeaders['X-Title'] = 'Solver';
+          }
           const resp = await fetch(cfg.endpoint, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + row.api_key },
+            headers: reqHeaders,
             body: JSON.stringify(upstreamBody(provider, model, incoming, hasImage)),
             signal: controller.signal
           });
@@ -1519,6 +1561,32 @@ async function testKeyRow(env, row) {
           const msg = j && j.error && (j.error.message || j.error);
           if (msg) detail = String(msg).slice(0, 160);
         } catch { /* raw detail */ }
+      }
+      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail };
+    }
+    if (row.provider === 'nvidia') {
+      const r = await fetch('https://integrate.api.nvidia.com/v1/models', {
+        headers: { Authorization: 'Bearer ' + row.api_key }, signal: AbortSignal.timeout(12000)
+      });
+      const text = await r.text();
+      const count = r.ok ? ((JSON.parse(text).data || []).length) : 0;
+      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail: r.ok ? `NVIDIA NIM: доступно моделей ${count}` : text.replace(/\s+/g, ' ').slice(0, 160) };
+    }
+    if (row.provider === 'openrouter') {
+      const r = await fetch('https://openrouter.ai/api/v1/key', {
+        headers: { Authorization: 'Bearer ' + row.api_key }, signal: AbortSignal.timeout(12000)
+      });
+      const text = await r.text();
+      let detail = r.ok ? 'OpenRouter: ключ активний' : text.replace(/\s+/g, ' ').slice(0, 160);
+      if (r.ok) {
+        try {
+          const d = JSON.parse(text).data || {};
+          const bits = [];
+          if (d.limit_remaining != null) bits.push('залишок ключа $' + Number(d.limit_remaining).toFixed(2));
+          else bits.push('без ліміту ключа');
+          if (d.is_free_tier) bits.push('free tier');
+          detail = 'OpenRouter: ключ активний (' + bits.join(', ') + ')';
+        } catch { /* keep default detail */ }
       }
       return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail };
     }
@@ -2112,11 +2180,13 @@ function providerGroup(k) {
   if (k === 90) return { id: 'packet', label: 'Packet (free)' };
   if (k === 91) return { id: 'vaaya', label: 'Vaaya (free)' };
   if (k === 92) return { id: 'kado', label: 'Kado (free)' };
-  if (k === 93) return { id: 'openrouter', label: 'OpenRouter Muse (free)' };
+  if (k === 93) return { id: 'openrouter_muse', label: 'OpenRouter Muse (free)' };
   if (k === 94) return { id: 'gptoss', label: 'Vaaya GPT-OSS (free)' };
   if (k === 95) return { id: 'dlnew', label: 'DL.new DeepSeek (free)' };
   if (k === 96) return { id: 'gemini', label: 'Google Gemini (free)' };
   if (k === 97) return { id: 'groq', label: 'Groq (free)' };
+  if (k === 98) return { id: 'nvidia', label: 'NVIDIA NIM' };
+  if (k === 99) return { id: 'openrouter', label: 'OpenRouter' };
   if (typeof k === 'number' && k >= 0 && k <= 15) return { id: 'legacy', label: 'Старий основний шлюз' };
   return { id: 'service', label: 'Службові та старі записи' };
 }
@@ -2315,7 +2385,7 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
     if (u.country) countryCounts[u.country] = (countryCounts[u.country] || 0) + 1;
   }
 
-  const providerOrder = ['gemini', 'groq', 'dlnew', 'vaaya', 'gptoss', 'openrouter', 'kado', 'packet', 'legacy', 'service'];
+  const providerOrder = ['gemini', 'groq', 'nvidia', 'openrouter', 'dlnew', 'vaaya', 'gptoss', 'openrouter_muse', 'kado', 'packet', 'legacy', 'service'];
   const keysHealth = Array.from(keyStats.values()).map(ks => {
     let status = 'unknown';
     if (ks.key === 'legacy') status = 'closed';
@@ -2876,6 +2946,8 @@ function renderDashboard(s, token, queryParams) {
   const providerInfo = {
     'Groq (free)': 'Текст і картинки (Qwen 3.8 27B) + текст (GPT-OSS). Пул ключів на сервері, ротація автоматична; у кожної організації свій денний ліміт токенів.',
     'Google Gemini (free)': 'Текст і картинки. Gemini 3.5 Flash-Lite і 3.1 Flash-Lite (по 500 запитів/день на ключ) + Gemini 3 Flash Preview (20/день).',
+    'NVIDIA NIM': 'Текст і картинки. Qwen4 35B A3B у швидкому non-thinking режимі — вибрана за живими тестами серед моделей NIM; ротація ключів і fallback автоматичні.',
+    'OpenRouter': 'Текст і картинки. Qwen4 35B A3B (основна) і DeepSeek V4.1 Flash 1214 (резервна) — дешеві vision-моделі; пул із 3 ключів, ротація автоматична.',
     'OpenRouter Muse (free)': 'Текст і картинки. Колишній основний сервіс (акція завершилась).',
     'Kado (free)': 'Текст і картинки. Колишній запасний сервіс, денний ліміт на кожний ключ.',
     'Packet (free)': 'Тільки текст, колишній безкоштовний період завершився.',
@@ -2888,17 +2960,17 @@ function renderDashboard(s, token, queryParams) {
   const providerDesc = label => providerInfo[label] || 'Інші або службові записи.';
 
   const nowMs = Date.now();
-  const OR_END_MS = Date.parse('2026-12-16T07:59:00Z');
   const PACKET_END_MS = Date.parse('2026-12-17T00:00:00Z');
   const visibleProviders = (s.keys || []).filter(k =>
-    k.key !== 'legacy' && k.key !== 'service' &&
-    !(k.key === 'openrouter' && nowMs > OR_END_MS) &&
+    k.key !== 'legacy' && k.key !== 'service' && k.key !== 'openrouter_muse' &&
     !(k.key === 'packet' && nowMs > PACKET_END_MS));
   const limitText = k => {
     if (k.key === 'vaaya' || k.key === 'gptoss') return 'Ліміт 200k токенів/день на акаунт';
     if (k.key === 'gemini') return 'Пул ключів на сервері, ротація автоматична (500 + 500 + 20 запитів/день на ключ за моделями)';
     if (k.key === 'groq') return 'Пул ключів на сервері, ротація автоматична (100 запитів/день на ключ, спільний ліміт токенів організації)';
     if (k.key === 'dlnew') return 'Пул ключів на сервері, тижнева квота на ключ';
+    if (k.key === 'nvidia') return 'Пул ключів NVIDIA NIM, ротація автоматична; ліміти акаунта NIM';
+    if (k.key === 'openrouter') return 'Пул ключів OpenRouter, ротація автоматична; :free моделі мають денний ліміт';
     return '—';
   };
 
