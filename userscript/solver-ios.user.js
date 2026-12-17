@@ -1118,6 +1118,7 @@
       'For facts/literature/history: identify the exact work/event and verify that similar options are not traps. ' +
       'STEP 3 — Answer fields. In a multiple-choice test there is always at least one correct option: never return empty indexes or say none is correct. ' +
       'DEFAULT TO SINGLE CHOICE: unless the question explicitly says several answers are correct ("кілька правильних відповідей", "оберіть усі", "select all"), return exactly ONE index/indexes. ' +
+      'In a math equation "усі корені"/"all roots" means solve fully and pick the ONE option that lists all roots (e.g. "7; −7"); do NOT return separate options "7" and "−7" as multi-select. ' +
       'If SEVERAL options are correct, return ALL correct 0-based positions in indexes, ALL their visible labels in letters, and ALL exact option texts in text joined by " • ". ' +
       'text is the exact correct option text as shown (including its visible label if shown), or the typed answer for open questions. ' +
       'For matching tasks return indexes if possible, or put every pair in text like "1-В. Листя • 2-А. Море" with letters like ["1-В","2-А"]; index may be -1. ' +
@@ -1272,7 +1273,7 @@
   }
 
   function repairJsonSyntax(raw) {
-    var s = String(raw || '');
+    var s = repairDuplicateBoxKeys(raw);
     s = s.replace(/(\\n|\n)\s*([A-Za-z_][A-Za-z0-9_]*)"\s*:/g, function (m, a, b) {
       return a + '","' + b + '":';
     });
@@ -1308,9 +1309,17 @@
     return out.replace(/([,{]\s*)"[^"]*"\s*:\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*:/g, '$1"$2":');
   }
 
+  function repairDuplicateBoxKeys(s) {
+    return String(s || '').replace(
+      /"x"\s*:\s*(-?\d+(?:\.\d+)?)\s*,\s*"y"\s*:\s*(-?\d+(?:\.\d+)?)\s*,\s*"x"\s*:\s*-?\d+(?:\.\d+)?\s*,\s*"y"\s*:\s*-?\d+(?:\.\d+)?/g,
+      '"x":$1,"y":$2'
+    );
+  }
+
   function tryParseJsonCandidate(cand, list) {
-    try { list.push(JSON.parse(cand)); return; } catch (e) {}
-    var repaired = repairJsonEscapes(cand);
+    var deduped = repairDuplicateBoxKeys(cand);
+    try { list.push(JSON.parse(deduped)); return; } catch (e) {}
+    var repaired = repairJsonEscapes(deduped);
     try { list.push(JSON.parse(repaired)); return; } catch (e2) {}
     var noStray = stripTrailingCommas(repairStrayBraces(repaired));
     try { list.push(JSON.parse(noStray)); return; } catch (e3) {}
@@ -1566,6 +1575,39 @@
     return String(v);
   }
 
+  function collapseAllRootsChoiceJS(selectedIndexes, options, questionText) {
+    if (!Array.isArray(selectedIndexes) || selectedIndexes.length <= 1 || !options || options.length < 2) {
+      return selectedIndexes;
+    }
+    var q = String(questionText == null ? '' : questionText).toLowerCase();
+    var multiCue = /кілька правильних|декілька правильних|оберіть усі|виберіть усі|усі правильні|оберіть кілька|select all|choose all|multiple answers|more than one/;
+    if (multiCue.test(q)) return selectedIndexes;
+    var parts = selectedIndexes.map(function (i) {
+      return normalizeMatchText(stripLeadingLabel(options[i] || ''));
+    });
+    if (parts.some(function (x) { return !x; })) return selectedIndexes;
+    var partSet = {};
+    parts.forEach(function (x) { partSet[x] = 1; });
+    var partKeys = Object.keys(partSet);
+    for (var j = 0; j < options.length; j++) {
+      if (selectedIndexes.indexOf(j) >= 0) continue;
+      var raw = stripLeadingLabel(options[j] || '');
+      var rawTokens = raw.split(/\s*[;,•/]\s*|\s+(?:і|та|and|or)\s+/i)
+        .map(function (s) { return s.trim(); }).filter(Boolean);
+      if (rawTokens.length < 2) continue;
+      var tokenSet = {};
+      rawTokens.forEach(function (t) {
+        var n = normalizeMatchText(t);
+        if (n) tokenSet[n] = 1;
+      });
+      var tokenKeys = Object.keys(tokenSet);
+      if (tokenKeys.length === partKeys.length && tokenKeys.every(function (k) { return partSet[k]; })) {
+        return [j];
+      }
+    }
+    return selectedIndexes;
+  }
+
   function normalizeAnswer(answer, optionTexts, questionText) {
     if (!answer) return null;
     if (typeof answer === 'string' || typeof answer === 'number') answer = { text: String(answer) };
@@ -1748,14 +1790,32 @@
       if (mappedIdx.length) indexes = mappedIdx;
     }
 
+    if (indexes.length > 1) {
+      indexes = collapseAllRootsChoiceJS(indexes, options, questionText);
+    }
+
     var letterOut = '';
     var textOut = '';
     var isPairLetter = rawLetters.length <= 1 && /^\d+\s*[-–—]\s*.+$/.test(rawLetterCombined.trim());
     var isPairText = /^\s*\d+\s*[-–—]\s*/.test(rawText.trim());
+    var pairTextParts = rawText.split(/\s*(?:•|;|\n)\s*/).map(function (s) { return s.trim(); }).filter(Boolean);
+    var multiPairText = pairTextParts.length > 1 && pairTextParts.every(function (p) {
+      return /^\d+\s*[-–—]\s*.+/.test(p);
+    });
+    var pairLettersMatch = multiPairText && rawLetters.length === pairTextParts.length &&
+      rawLetters.every(function (l) { return /^\d+\s*[-–—]\s*.+$/.test(l); });
     if (indexes.length) {
-      if (isPairLetter && isPairText && indexes.length <= 1) {
+      if (multiPairText && pairLettersMatch) {
+        letterOut = rawLetters.map(function (l) {
+          return resolveLetterToLabelJS(l, options, info, cyrillicContext);
+        }).join(', ');
+        textOut = pairTextParts.join(' • ');
+      } else if (isPairLetter && isPairText && indexes.length <= 1) {
         letterOut = resolveLetterToLabelJS(rawLetterCombined, options, info, cyrillicContext);
         textOut = rawText.trim() || options[indexes[0]];
+      } else if (multiPairText) {
+        letterOut = indexes.map(function (i) { return labelForIndexJS(i, info, cyrillicContext); }).join(', ');
+        textOut = pairTextParts.join(' • ');
       } else if (info.style === 'none' && indexes.length === 1 && rawLetters.length === 1 &&
                  /^\d+$/.test(rawLetters[0]) && parseInt(rawLetters[0], 10) === indexes[0] + 1) {
         letterOut = rawLetters[0];
@@ -1764,6 +1824,11 @@
         letterOut = indexes.map(function (i) { return labelForIndexJS(i, info, cyrillicContext); }).join(', ');
         textOut = indexes.map(function (i) { return options[i]; }).join(' • ');
       }
+    } else if (multiPairText && pairLettersMatch) {
+      letterOut = rawLetters.map(function (l) {
+        return resolveLetterToLabelJS(l, options, info, cyrillicContext);
+      }).join(', ');
+      textOut = pairTextParts.join(' • ');
     } else {
       if (rawLetters.length) {
         letterOut = rawLetters.map(function (x) {
@@ -1951,7 +2016,8 @@
           for (var pv = 0; pv < rawVariants.length; pv++) {
             var plainVariant = rawVariants[pv];
             if (!plainVariant || !plainVariant.trim()) continue;
-            var plain = plainVariant.trim().replace(/^```[a-z]*\s*/i, '').replace(/```$/i, '').trim();
+            var plain = plainVariant.trim().replace(/^```[a-z]*\s*/i, '').replace(/```$/i, '').trim()
+              .replace(/^["'`«»]+|["'`«»]+$/g, '').trim();
             if (!plain || plain.length > 300 || /^[{[]/.test(plain) || /^null$/i.test(plain)) continue;
             var plainNormalized = null;
             if (/^[A-Za-zА-Яа-яІЇЄҐіїєґ0-9]$/.test(plain)) {

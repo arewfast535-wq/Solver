@@ -307,6 +307,42 @@ object OptionResolver {
     }
 
     /**
+     * Models sometimes return the separate root/component options (e.g. "7"
+     * and "−7") even though one option already lists both ("7; −7"). Collapse
+     * that when the question is not a genuine multi-select and one existing
+     * option contains exactly the selected components.
+     */
+    fun collapseAllRootsChoice(
+        selectedIndexes: List<Int>,
+        options: List<String>,
+        question: String
+    ): List<Int> {
+        if (selectedIndexes.size <= 1 || options.size < 2) return selectedIndexes
+        val q = question.lowercase()
+        val multiCue = Regex(
+            "кілька правильних|декілька правильних|оберіть усі|виберіть усі|усі правильні|" +
+                "оберіть кілька|select all|choose all|multiple answers|more than one"
+        ).containsMatchIn(q)
+        if (multiCue) return selectedIndexes
+        val parts = selectedIndexes.map {
+            normalizeForMatch(stripLeadingLabel(options.getOrNull(it).orEmpty()))
+        }
+        if (parts.any { it.isBlank() }) return selectedIndexes
+        val partSet = parts.toSet()
+        for (j in options.indices) {
+            if (j in selectedIndexes) continue
+            val raw = stripLeadingLabel(options[j])
+            val rawTokens = raw.split(
+                Regex("\\s*[;,•/]\\s*|\\s+(?:і|та|and|or)\\s+", RegexOption.IGNORE_CASE)
+            ).map { it.trim() }.filter { it.isNotBlank() }
+            if (rawTokens.size < 2) continue
+            val tokenSet = rawTokens.map { normalizeForMatch(it) }.filter { it.isNotBlank() }.toSet()
+            if (tokenSet == partSet) return listOf(j)
+        }
+        return selectedIndexes
+    }
+
+    /**
      * Full resolution for one answer: returns the option index if [text] or
      * [letter] points to a valid option, plus the visible label.
      */

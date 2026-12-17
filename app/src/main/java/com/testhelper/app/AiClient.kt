@@ -136,7 +136,7 @@ object AiClient {
             append("STEP 2 — Solve in \"solution\" (2–6 short numbered steps, in Ukrainian if the test is Ukrainian; never guess). For math: show the actual calculation — common denominators, exponent rules (aᵐ·aⁿ=aᵐ⁺ⁿ, (aᵐ)ⁿ=aᵐⁿ, a⁻ⁿ=1/aⁿ, (a/b)⁻ⁿ=(b/a)ⁿ), simplification, solving the equation, checking the domain (denominator ≠ 0; reject extraneous roots), then substitute back and verify. Compare every option with your computed result. Checks: 5⁰=1; (−a) even power is positive; (x²−4)/(x−2)=0 has only ONE root x=−2; 0,00072=7,2·10⁻⁴; 45 600=4,56·10⁴. ")
             append("For Ukrainian language: apply the exact rule and check EVERY word in EVERY option. Apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об'єм, подвір'я, в'ялий, бур'як, комп'ютер, черв'як, з'їсти, під'їхати, роз'яснення; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути). Soft sign ь (більярд, сільський, близько, льон, сьогодні; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик). Doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя, ніччю; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). Watch straight-quote traps: осв\"ячений, рив\"єра, прем\"єра are wrong; check each word separately. ")
             append("For literature/history/other facts: identify the exact work/event and verify that similar options are not traps. ")
-            append("STEP 3 — Final answer fields. In a multiple-choice test there is always at least one correct option: never return empty answers or \"none of the options is correct\" — choose the best supported option(s) according to the rules. If ONE option is correct: exactly one answers entry. If SEVERAL options are correct (multiple-select / \"кілька правильних відповідей\"): a separate answers entry for EACH correct option, in option order; never pack several answers into one entry. ")
+            append("STEP 3 — Final answer fields. In a multiple-choice test there is always at least one correct option: never return empty answers or \"none of the options is correct\" — choose the best supported option(s) according to the rules. If ONE option is correct: exactly one answers entry. If SEVERAL options are correct (multiple-select / \"кілька правильних відповідей\" / \"оберіть усі\"): a separate answers entry for EACH correct option, in option order; never pack several answers into one entry. In a math equation \"усі корені\"/\"all roots\" means solve fully and pick the ONE option that lists all roots (e.g. \"7; −7\"); do NOT return separate options \"7\" and \"−7\" as multi-select. ")
             append("text copies the correct option text EXACTLY as shown, including its visible label if the option shows one (e.g. \"2) 4\" or \"Б. Київ\"; for typed answers — the typed value). letter is the option label EXACTLY as shown: digits if options are numbered (\"1\", \"2\", \"3\"...), Cyrillic А, Б, В, Г, Д for Ukrainian letter labels (third option is \"В\", not Latin \"B\"), Latin A, B, C, D only for Latin labels; if there are no visible labels, use order letters. NEVER put the option value instead of its label in letter (if option \"2) 5\" is correct, letter is \"2\", text is \"2) 5\"; if options are unlabeled numbers \"5\", \"7\", \"9\" and 7 is correct, text is \"7\" and letter is the order letter). For typed answers letter is empty and input=true, with the box around the input field; several blanks = several entries. ")
             append("For matching/connection tasks (connect left items 1, 2, 3... with right options А, Б, В... or A, B, C...) return ONE answers entry PER PAIR: text like \"1 — В. Листя\" (left label — right label + right text), letter like \"1-В\", box around the RIGHT-side element of that pair. For ordering return one entry per position. ")
             append("Coordinates x,y,w,h (both question_box and answers) are normalized 0..1000 relative to the WHOLE screenshot including status/browser bars; x,y is the top-left corner. Make each box hug its element tightly: include the radio circle/checkbox and the full text; for option cards enclose the whole card, for plain text lines only that line. Boxes must not overlap neighbouring options. question_box tightly around the question text/prompt only (not the options); omit it or use zeros if no visible question. Verify every box against the image position before answering. ")
@@ -839,7 +839,7 @@ object AiClient {
             "For facts/literature identify the exact work and watch for trap options. " +
             "In a multiple-choice test there is always at least one correct option: never answer that none is correct (still choose the best supported option(s)). " +
             "letter is the correct option label as shown: Ukrainian labels А/Б/В/Г/Д are Cyrillic; Latin A/B/C/D only for Latin labels; if options are numbered (1) 2) 3)...), letter is that visible number; if options have no visible labels, use order letters (A/B/C... or А/Б/В...). NEVER confuse an option VALUE with its label: if option 2 says 4 (e.g. \"2) 4\" or \"2. 4\"), letter is \"2\" and text is the exact option text; if options are bare numbers (\"5\", \"7\", \"9\") with no labels, text is the exact value and letter is the order letter. This also applies when options are plain lines without prefixes, e.g. options \"9\\n11\\n15\\n21\": if 11 is correct, letter is \"Б\" (second option), NEVER \"11\"; text is \"11\". " +
-            "If SEVERAL options are correct, list ALL their labels in letter separated by commas (\"А, В\") and ALL texts in text separated by \" • \". " +
+            "If SEVERAL options are correct (only when the task says choose several answers, \"кілька правильних відповідей\", \"оберіть усі\", \"select all\"), list ALL their labels in letter separated by commas (\"А, В\") and ALL texts in text separated by \" • \". For a math equation \"усі корені\"/\"all roots\", pick the ONE option listing all roots (e.g. \"7; −7\"), not separate options. " +
             "If the task is MATCHING (connect left items 1, 2, 3... with right options), letter lists every pair like \"1-В, 2-А, 3-Б\" and text lists the pairs like \"1-В. Листя • 2-А. Море\". " +
             "For typed/fill-in answers letter is empty and text is what to type (several blanks joined by \" • \"). " +
             "For any other task type, do your best and give the most plausible answer instead of refusing. " +
@@ -1008,6 +1008,18 @@ object AiClient {
      * the question (Latin/Ukrainian/numeric), and a model-hallucinated choice
      * letter for a typed open question is dropped.
      */
+    private fun extractLineOptionTexts(question: String, info: OptionLabelInfo): List<String>? {
+        val byLabel = mutableMapOf<String, String>()
+        val lineRe = Regex("(?m)^\\s*\\(?([A-Za-zА-Яа-яІЇЄҐ0-9]{1,2})[\\)\\.:]\\s+(.+)$")
+        for (m in lineRe.findAll(question)) {
+            val label = m.groupValues[1].uppercase()
+            val text = m.groupValues[2].trim()
+            if (text.isNotBlank() && !byLabel.containsKey(label)) byLabel[label] = text
+        }
+        val aligned = info.labels.map { byLabel[it.uppercase()] ?: return null }
+        return aligned
+    }
+
     internal fun parseTextQuestionResult(rawText: String, question: String): VideoResult? {
         val labelInfo = extractQuestionOptionInfo(question)
         val hasChoiceLabels = labelInfo != null
@@ -1026,6 +1038,22 @@ object AiClient {
         var letter = lettersField.ifBlank { lettersArray }
         if (labelInfo != null) {
             if (letter.isNotBlank()) letter = normalizePrepLetter(letter, labelInfo)
+            val selectedLabels = letter.split(Regex("[,;\\s]+")).map { it.trim() }.filter { it.isNotBlank() }
+            if (selectedLabels.size > 1) {
+                val optionTexts = extractLineOptionTexts(question, labelInfo)
+                if (optionTexts != null) {
+                    val selectedIdx = selectedLabels.mapNotNull { lbl ->
+                        labelInfo.labels.indexOfFirst { it.equals(lbl, ignoreCase = true) }.takeIf { it >= 0 }
+                    }
+                    if (selectedIdx.size == selectedLabels.size) {
+                        val collapsed = OptionResolver.collapseAllRootsChoice(selectedIdx, optionTexts, question)
+                        if (collapsed.size == 1 && collapsed[0] != selectedIdx[0]) {
+                            letter = labelInfo.labels[collapsed[0]]
+                            tt = optionTexts[collapsed[0]]
+                        }
+                    }
+                }
+            }
         } else if (letter.isNotBlank()) {
             // Bare unlabeled options written as plain lines/tokens in the
             // question (e.g. "9\n11\n15\n21"): keep a single order letter when
@@ -1421,8 +1449,30 @@ object AiClient {
                         OptionResolver.matchOptionIndexes(part, allOptions).firstOrNull() ?: -1
                     }
                     if (matched.all { it >= 0 } && matched.distinct().size == matched.size) {
-                        expanded = matched.map { idx ->
-                            RawAnswer("", "", only.box, false, listOf(idx))
+                        val pairRe = Regex("^(\\d+)\\s*[-–—]\\s*.+$")
+                        val allPairParts = parts.all { pairRe.matches(it) }
+                        if (allPairParts) {
+                            // Matching task packed into one answer: keep each
+                            // "1-В. Одеса" pair text and its left-right label
+                            // while still resolving/highlighting the right option.
+                            val letterTokens = only.letter
+                                .split(Regex("[,;]+|\\s+(?=\\d)"))
+                                .map { it.trim() }.filter { it.isNotBlank() }
+                            expanded = parts.mapIndexed { i, part ->
+                                val idx = matched[i]
+                                val left = Regex("^(\\d+)").find(part)?.groupValues?.get(1)
+                                    ?: (i + 1).toString()
+                                val visible = OptionResolver.labelForIndex(idx, labelInfo, cyrillicContext)
+                                val modelPair = letterTokens.getOrNull(i)
+                                val pairLabel = if (letterTokens.size == parts.size && modelPair != null &&
+                                    Regex("^\\d+\\s*[-–—]\\s*").containsMatchIn(modelPair)
+                                ) modelPair else "$left-$visible"
+                                RawAnswer(part, pairLabel, only.box, false, emptyList())
+                            }
+                        } else {
+                            expanded = matched.map { idx ->
+                                RawAnswer("", "", only.box, false, listOf(idx))
+                            }
                         }
                     }
                 }
@@ -1536,7 +1586,34 @@ object AiClient {
             }
         }
 
-        val dedupedAnswers = finalAnswers.distinctBy {
+        var adjustedAnswers: List<CorrectAnswer> = finalAnswers
+        if (finalAnswers.size > 1 && allOptions.size >= 2) {
+            val selectedIdx = finalAnswers.mapNotNull { ans ->
+                if (ans.isInput) return@mapNotNull null
+                OptionResolver.matchOptionIndexes(ans.text, allOptions).firstOrNull()
+                    ?: OptionResolver.resolveLetterToLabel(ans.letter, allOptions, labelInfo, cyrillicContext)
+                        .let { lbl ->
+                            labelInfo.labels.indexOfFirst { it.equals(lbl, ignoreCase = true) }
+                                .takeIf { it >= 0 }
+                        }
+            }.distinct()
+            if (selectedIdx.size == finalAnswers.size) {
+                val collapsed = OptionResolver.collapseAllRootsChoice(selectedIdx, allOptions, questionText)
+                if (collapsed.size == 1 && collapsed[0] != selectedIdx[0]) {
+                    val idx = collapsed[0]
+                    adjustedAnswers = listOf(
+                        CorrectAnswer(
+                            text = allOptions[idx],
+                            box = finalAnswers.firstNotNullOfOrNull { it.box },
+                            isInput = false,
+                            letter = OptionResolver.labelForIndex(idx, labelInfo, cyrillicContext).take(16)
+                        )
+                    )
+                }
+            }
+        }
+
+        val dedupedAnswers = adjustedAnswers.distinctBy {
             listOf(it.text, it.letter, it.isInput.toString())
         }
 
@@ -1801,6 +1878,14 @@ object AiClient {
         // write: ...B.\nletter":"Б" -> ...B.\n","letter":"Б"
         var s = Regex("(\\\\n|\\n)\\s*([A-Za-z_][A-Za-z0-9_]*)\"\\s*:")
             .replace(raw) { m -> m.groupValues[1] + "\",\"" + m.groupValues[2] + "\":" }
+        // Gemini sometimes duplicates x/y keys when mixing corner+size boxes:
+        // {"x":46,"y":275,"x":907,"y":344,"w":861,"h":69}. Keep the first
+        // top-left pair (org.json rejects duplicate keys; JS keeps the last).
+        val dupPair = Regex(
+            "\"x\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)\\s*,\\s*\"y\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)\\s*,\\s*" +
+                "\"x\"\\s*:\\s*-?\\d+(?:\\.\\d+)?\\s*,\\s*\"y\"\\s*:\\s*-?\\d+(?:\\.\\d+)?"
+        )
+        s = dupPair.replace(s, "\"x\":$1,\"y\":$2")
         val out = StringBuilder(s.length + 16)
         var inString = false
         var escaped = false

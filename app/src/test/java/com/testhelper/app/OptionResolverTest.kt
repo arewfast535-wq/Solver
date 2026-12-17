@@ -304,6 +304,47 @@ class OptionResolverTest {
     }
 
     @Test
+    fun parseResultCollapsesSeparateRootsIntoCombinedOption() {
+        val opts = listOf("A. 7", "B. −7", "C. 7; −7", "D. 14")
+        val raw = """{"question":"Розв'яжіть рівняння x² = 49 (усі корені)","options":["A. 7","B. −7","C. 7; −7","D. 14"],"answers":[{"text":"A. 7","letter":"A"},{"text":"B. −7","letter":"B"}],"confidence":0.9}"""
+        val r = AiClient.parseResult(raw)
+        assertEquals(1, r.answers.size)
+        assertEquals("C", r.answers[0].letter)
+        assertEquals("C. 7; −7", r.answers[0].text)
+
+        // Genuine multi-select must not be collapsed even if wording has "усі".
+        val multi = OptionResolver.collapseAllRootsChoice(
+            listOf(0, 1), listOf("A. 7", "B. −7", "C. 7; −7"), "Оберіть усі корені"
+        )
+        assertEquals(listOf(0, 1), multi)
+    }
+
+    @Test
+    fun parseResultRepairsDuplicateBoxKeysKeepingTopLeftPair() {
+        val raw = """{"solution": "2x+3=7 => x=2", "question": "Чому дорівнює x?", "question_box": {"x": 48, "y": 104, "x": 908, "y": 161, "w": 863, "h": 70}, "options": ["1. 1", "2. 2", "3. 3", "4. 4"], "answers": [{"text": "2. 2", "letter": "2", "input": false, "x": 46, "y": 275, "x": 907, "y": 344, "w": 861, "h": 69}], "confidence": 1.0}"""
+        val r = AiClient.parseResult(raw)
+        val b = r.answers[0].box!!
+        assertEquals(46, b.x)
+        assertEquals(275, b.y)
+        assertEquals(861, b.w)
+        assertEquals(69, b.h)
+        val qb = r.questionBox!!
+        assertEquals(48, qb.x)
+        assertEquals(104, qb.y)
+        assertEquals(863, qb.w)
+        assertEquals(70, qb.h)
+    }
+
+    @Test
+    fun parseResultPreservesPackedMultiMatchingPairs() {
+        val raw = """{"question":"Встановіть відповідність","options":["А. Київ","Б. Львів","В. Одеса"],"answers":[{"text":"1-В. Одеса • 2-Б. Львів","letter":"1-В, 2-Б"}],"confidence":0.9}"""
+        val r = AiClient.parseResult(raw)
+        assertEquals(2, r.answers.size)
+        assertEquals(listOf("1-В", "2-Б"), r.answers.map { it.letter })
+        assertEquals(listOf("1-В. Одеса", "2-Б. Львів"), r.answers.map { it.text })
+    }
+
+    @Test
     fun parseResultRepairsGeminiBareIdDoubleKey() {
         val raw = """{
   "solution": "2+2=4",
@@ -414,6 +455,13 @@ class OptionResolverTest {
             "Яке число є простим?\n9\n11\n15\n21"
         )!!
         assertEquals("Б", r5.letter)
+
+        val rootEq = AiClient.parseTextQuestionResult(
+            """{"letter":"A, B","text":"7 • −7"}""",
+            "Розв'яжіть рівняння x² = 49 (усі корені)\nA. 7\nB. −7\nC. 7; −7\nD. 14"
+        )!!
+        assertEquals("C", rootEq.letter)
+        assertEquals("7; −7", rootEq.text)
     }
 
     @Test
