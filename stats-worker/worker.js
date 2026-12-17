@@ -527,6 +527,34 @@ const KEY_PROVIDERS = {
       'deepseek/deepseek-v4.1-flash-1214': 25
     }
   },
+  zai: {
+    label: 'Z.ai (GLM Flash)', code: 100, hint: 'z.ai key',
+    endpoint: 'https://api.z.ai/api/paas/v4/chat/completions',
+    dailyLimits: {},
+    rpmByModel: { 'glm-4.7-flash': 30, 'glm-4.5-flash': 30, 'glm-4.6v-flash': 30 },
+    testModel: 'glm-4.5-flash'
+  },
+  cloudflare: {
+    label: 'Cloudflare Workers AI', code: 101, hint: 'API token (Workers AI)',
+    endpoint: 'https://api.cloudflare.com/client/v4/accounts/9fed7e7fc453e18ee0320979d7f801aa/ai/v1/chat/completions',
+    dailyLimits: {},
+    rpmByModel: { '@cf/meta/llama-3.3-70b-instruct-fp8-fast': 30 },
+    testModel: '@cf/meta/llama-3.1-8b-instruct'
+  },
+  requesty: {
+    label: 'Requesty (free router)', code: 102, hint: 'Requesty key',
+    endpoint: 'https://router.requesty.ai/v1/chat/completions',
+    modelsEndpoint: 'https://router.requesty.ai/v1/models',
+    dailyLimits: {},
+    rpmByModel: {}
+  },
+  github: {
+    label: 'GitHub Models', code: 103, hint: 'fine-grained PAT models:read',
+    endpoint: 'https://models.github.ai/inference/chat/completions',
+    dailyLimits: {},
+    rpmByModel: { 'openai/gpt-4o': 10, 'openai/gpt-4.1': 10 },
+    testModel: 'openai/gpt-4o'
+  },
   exa: { label: 'Exa (веб-пошук)', code: 0, searchOnly: true, hint: 'exa key' }
 };
 
@@ -539,6 +567,8 @@ const VISION_CHAIN = [
   ['openrouter', 'qwen/qwen4-35b-a3b'],
   ['nvidia', 'qwen/qwen4-35b-a3b'],
   ['openrouter', 'deepseek/deepseek-v4.1-flash-1214'],
+  ['zai', 'glm-4.6v-flash'],
+  ['github', 'openai/gpt-4o'],
   ['groq', 'qwen/qwen3.8-27b'],
   ['gemini', 'gemini-3-flash-preview'],
   ['dlnew', 'deepseek/deepseek-v4.1-flash-1017'],
@@ -551,6 +581,9 @@ const TEXT_CHAIN = [
   ['openrouter', 'qwen/qwen4-35b-a3b'],
   ['nvidia', 'qwen/qwen4-35b-a3b'],
   ['openrouter', 'deepseek/deepseek-v4.1-flash-1214'],
+  ['zai', 'glm-4.7-flash'],
+  ['github', 'openai/gpt-4o'],
+  ['cloudflare', '@cf/meta/llama-3.3-70b-instruct-fp8-fast'],
   ['groq', 'openai/gpt-oss-120b'],
   ['groq', 'qwen/qwen3.8-27b'],
   ['groq', 'openai/gpt-oss-20b'],
@@ -2052,6 +2085,35 @@ async function testKeyRow(env, row) {
       }
       return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail };
     }
+    if (cfg && cfg.modelsEndpoint) {
+      const r = await fetch(cfg.modelsEndpoint, {
+        headers: { Authorization: 'Bearer ' + row.api_key }, signal: AbortSignal.timeout(12000)
+      });
+      const text = await r.text();
+      let count = 0;
+      try { count = (JSON.parse(text).data || []).length; } catch { /* raw detail */ }
+      return {
+        ok: r.ok, status: r.status, ms: Date.now() - t0,
+        detail: r.ok ? (cfg.label + ': ключ працює, моделей ' + count) : text.replace(/\s+/g, ' ').slice(0, 160)
+      };
+    }
+    if (cfg && cfg.testModel) {
+      const r = await fetch(cfg.endpoint, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + row.api_key, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: cfg.testModel,
+          messages: [{ role: 'user', content: 'Reply OK' }],
+          max_tokens: 8, stream: false
+        }),
+        signal: AbortSignal.timeout(15000)
+      });
+      const text = await r.text();
+      return {
+        ok: r.ok, status: r.status, ms: Date.now() - t0,
+        detail: r.ok ? (cfg.label + ': ключ працює') : text.replace(/\s+/g, ' ').slice(0, 160)
+      };
+    }
     return { ok: false, status: 0, ms: 0, detail: 'Невідомий провайдер' };
   } catch (e) {
     return { ok: false, status: 0, ms: Date.now() - t0, detail: String((e && e.message) || e).slice(0, 160) };
@@ -2761,6 +2823,10 @@ function providerGroup(k) {
   if (k === 97) return { id: 'groq', label: 'Groq (free)' };
   if (k === 98) return { id: 'nvidia', label: 'NVIDIA NIM' };
   if (k === 99) return { id: 'openrouter', label: 'OpenRouter' };
+  if (k === 100) return { id: 'zai', label: 'Z.ai (GLM Flash)' };
+  if (k === 101) return { id: 'cloudflare', label: 'Cloudflare Workers AI' };
+  if (k === 102) return { id: 'requesty', label: 'Requesty (free router)' };
+  if (k === 103) return { id: 'github', label: 'GitHub Models' };
   if (typeof k === 'number' && k >= 0 && k <= 15) return { id: 'legacy', label: 'Старий основний шлюз' };
   return { id: 'service', label: 'Службові та старі записи' };
 }
