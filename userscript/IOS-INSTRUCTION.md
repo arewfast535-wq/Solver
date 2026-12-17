@@ -14,10 +14,12 @@ https://raw.githubusercontent.com/arewfast535-wq/Solver/main/userscript/solver-i
 
 | Пристрій | Найпростіше | Альтернатива | Без розширення |
 |---|---|---|---|
-| iPhone / iPad | **Userscripts** (безкоштовно) + пряме посилання | Stay, Tampermonkey (платний), Orion + Violentmonkey, Gear | Shortcuts (експериментально) |
+| iPhone / iPad | **Userscripts** (безкоштовно) + пряме посилання | **Gear** (інший рушій, не залежить від Safari-розширень), Stay, Tampermonkey (платний), Orion + Violentmonkey | Shortcuts (експериментально) |
 | Android | **Solver APK** (зірка поверх тесту) | Quetta + `.user.js`, Yandex/Edge Canary/Firefox + Tampermonkey | — |
 | Android-браузер | Quetta (підтримує `.user.js` напряму) | Yandex, Edge Canary, Firefox, Lemur, Mises | Via (вбудовані user scripts) |
 | Windows / Mac | Tampermonkey або Violentmonkey | Userscripts для Safari (macOS) | Bookmarklet (ненадійно) |
+
+**Друга лінія, якщо Userscripts не працює:** **Gear Browser**. Це окремий браузер із вбудованим рушієм userscript, тому він не залежить від Safari-розширень і налаштувань Safari. Ставиться за 3 кроки: App Store → Gear → відкрити `.user.js` → встановити. Далі тест відкривається в Gear. Це найпередбачуваніший запасний варіант для iPhone.
 
 ---
 
@@ -89,7 +91,7 @@ Orion від Kagi підтримує Chrome/Firefox-розширення на iP
 
 ## 5. Gear Browser (вбудований рушій userscript)
 
-Gear — браузер для iOS із вбудованим рушієм, сумісним із Tampermonkey/Greasemonkey/Violentmonkey. Окремий менеджер не потрібен, але частина функцій браузера може бути платною.
+Gear — браузер для iOS із вбудованим рушієм, сумісним із Tampermonkey/Greasemonkey/Violentmonkey. Окремий менеджер не потрібен, і сам рушій userscript безкоштовний; Gear Pro потрібен лише для професійних інструментів (інспектор, консоль, редактор), не для встановлення скрипта.
 
 1. Встановіть **Gear** з App Store.
 2. Відкрийте пряме посилання на `solver-ios.user.js` у Gear.
