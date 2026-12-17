@@ -29,8 +29,25 @@ function captureUsage(data) {
   lastUsage.completion = u.completion_tokens || 0;
   lastUsage.total = u.total_tokens || (lastUsage.prompt + lastUsage.completion);
 }
-// Crude per-IP rate limit (per-isolate; good enough as abuse brake).
+// Per-IP + per-install rate limit (per-isolate; good enough as abuse brake).
+// The IP ceiling is high enough for a whole school Wi-Fi class behind one NAT,
+// while the install ceiling still stops one script from looping requests.
 const hits = new Map();
+const installHits = new Map();
+const IP_RATE_LIMIT = 120;
+const INSTALL_RATE_LIMIT = 20;
+function hitLimit(map, key, limit, now) {
+  if (map.size > 4096) {
+    for (const [k, arr] of map.entries()) {
+      if (!(arr || []).some(t => now - t < 60000)) map.delete(k);
+    }
+  }
+  const arr = (map.get(key) || []).filter(t => now - t < 60000);
+  if (arr.length >= limit) return false;
+  arr.push(now);
+  map.set(key, arr);
+  return true;
+}
 
 function json(obj, status) {
   return new Response(JSON.stringify(obj), {
@@ -543,15 +560,7 @@ export default {
 
     const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
     const now = Date.now();
-    if (hits.size > 4096) {
-      for (const [k, arr] of hits.entries()) {
-        if (!(arr || []).some(t => now - t < 60000)) hits.delete(k);
-      }
-    }
-    const windowHits = (hits.get(ip) || []).filter(t => now - t < 60000);
-    if (windowHits.length >= 30) return json({ error: 'Too many requests, wait a minute' }, 429);
-    windowHits.push(now);
-    hits.set(ip, windowHits);
+    if (!hitLimit(hits, ip, IP_RATE_LIMIT, now)) return json({ error: 'Too many requests, wait a minute' }, 429);
 
     let payload;
     try {
@@ -564,6 +573,9 @@ export default {
     }
 
     const installId = validInstallId(payload.installId) ? payload.installId : 'ios-unknown';
+    if (installId !== 'ios-unknown' && !hitLimit(installHits, installId, INSTALL_RATE_LIMIT, now)) {
+      return json({ error: 'Too many requests, wait a minute' }, 429);
+    }
     const scriptVersion = scriptVersionTag(payload.version || payload.appVersion);
     const dev = deviceFromUA(request.headers.get('User-Agent'));
     const country = request.headers.get('CF-IPCountry') || (request.cf && request.cf.country) || '';

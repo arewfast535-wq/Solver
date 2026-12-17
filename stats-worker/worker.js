@@ -229,7 +229,7 @@ function parseBlockedVersions(raw) {
     return arr.map(x => ({
       version: str(x && (x.version || x.v), 30),
       platform: normalizeBlockPlatform(x && (x.platform || x.os)),
-      reason: str(x && x.reason, 300),
+      reason: str(x && (x.reason || x.message), 500),
       blockedAt: num(x && x.blockedAt) || 0
     })).filter(x => x.version);
   } catch { return []; }
@@ -1988,22 +1988,24 @@ function accessDecision(access, installId, versionCode, versionName, platform) {
     return vc > 0 && bc > 0 && bc === vc;
   });
   if (hit) {
-    const reason = String(hit.reason || '').trim();
+    // The admin-entered text is the full user-facing message. If it is empty,
+    // fall back to the default text. The old separate "Причина: ..." line is
+    // gone so both Android and iOS windows show exactly the owner's wording.
+    const custom = String(hit.reason || '').trim();
     const iosBlock = plat === 'ios' || normalizeBlockPlatform(hit.platform) === 'ios' || isIosVersionValue(hit.version);
     if (iosBlock) {
       const ver = iosVersionDisplay(hit.version);
+      const fallback = ver
+        ? 'Скрипт Solver ' + ver + ' заблоковано. Перевстановіть актуальну версію скрипта в Userscripts.'
+        : 'Стара версія скрипта Solver заблокована. Перевстановіть актуальну версію скрипта в Userscripts.';
       return {
-        blocked: true, code: 'version_blocked', version: hit.version, reason, tgChannelUrl: tg,
-        message: ver
-          ? 'Скрипт Solver ' + ver + ' заблоковано. Перевстановіть актуальну версію скрипта в Userscripts.'
-          : 'Стара версія скрипта Solver заблокована. Перевстановіть актуальну версію скрипта в Userscripts.'
+        blocked: true, code: 'version_blocked', version: hit.version, reason: '', tgChannelUrl: tg,
+        message: custom || fallback
       };
     }
     return {
-      blocked: true, code: 'version_blocked', version: hit.version, reason, tgChannelUrl: tg,
-      // Reason is sent separately in `reason`; the Android dialog adds one
-      // "Причина: ..." line itself, so embedding it here doubled it.
-      message: 'Версію Solver ' + hit.version + ' заблоковано адміністратором. Оновіть застосунок, щоб продовжити користуватися.'
+      blocked: true, code: 'version_blocked', version: hit.version, reason: '', tgChannelUrl: tg,
+      message: custom || ('Версію Solver ' + hit.version + ' заблоковано адміністратором. Оновіть застосунок, щоб продовжити користуватися.')
     };
   }
   if (row && row.banned) {
@@ -3014,7 +3016,7 @@ function renderDashboard(s, token, queryParams) {
     <td class="num">${v.installs}</td><td class="num">${v.answers}</td><td class="num">${v.errors}</td>
     <td class="muted">${esc(v.lastSeen)}</td>
     <td>${v.blocked ? esc(fmtTime(v.blockedAt)) : '—'}</td>
-    <td><input id="vreason_${i}" type="text" placeholder="причина блокування" value="${esc(v.reason || '')}" style="min-width:210px"></td>
+    <td><textarea id="vreason_${i}" rows="2" placeholder="свій текст для вікна блокування (необов'язково)" style="min-width:240px;width:100%;resize:vertical">${esc(v.reason || '')}</textarea></td>
     <td class="acts"><button class="mini ${v.blocked ? 'ok' : 'danger'}" onclick="toggleVersion(${i}, ${v.blocked ? 'true' : 'false'})">${v.blocked ? 'Розблокувати' : 'Заблокувати'}</button></td>
   </tr>`;
   }).join('');
@@ -3374,9 +3376,9 @@ details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;lett
 
   <h2 id="versions">Версії застосунку</h2>
   <div class="panel">
-    <div class="muted" style="line-height:1.55;margin-bottom:8px">Виберіть із наявних версій, яку саме заблокувати (не вводячи назву вручну). Заблокована версія отримує повідомлення з причиною; інші версії працюють далі. <b>Android:</b> версії 1.2.2+ блокуються через <span class="mono">/api/config</span> і сервер; дуже старі (1.2.1 і нижче) не звертаються до нашого API — сервер лише прибирає їхні події зі статистики, тож їх треба оновлювати або відкликати старі ключі. <b>iOS Safari:</b> рядок «iOS-скрипт (старі версії)» — це всі старі скрипти (0.5.1 і раніше), які не передають свою версію; заблокуйте його, щоб змусити користувачів перевстановити актуальний скрипт. Нові скрипти 0.5.2+ передають версію й з'являються окремим рядком — його можна заблокувати так само. Заблокований скрипт показує повідомлення: «Перевстановіть актуальну версію скрипта в Userscripts».</div>
+    <div class="muted" style="line-height:1.55;margin-bottom:8px">Виберіть із наявних версій, яку саме заблокувати (не вводячи назву вручну). Заблокована версія отримує повідомлення; інші версії працюють далі. У полі <b>«Текст блокування»</b> можна написати власний текст (необов'язково) — тоді користувач побачить у вікні блокування саме його, без стандартного шаблону й без «Причина:». Порожнє поле — стандартне повідомлення. <b>Android:</b> версії 1.2.2+ блокуються через <span class="mono">/api/config</span> і сервер; дуже старі (1.2.1 і нижче) не звертаються до нашого API — сервер лише прибирає їхні події зі статистики, тож їх треба оновлювати або відкликати старі ключі. <b>iOS Safari:</b> рядок «iOS-скрипт (старі версії)» — це всі старі скрипти (0.5.1 і раніше), які не передають свою версію; заблокуйте його (за бажанням зі своїм текстом), щоб змусити користувачів перевстановити актуальний скрипт. Нові скрипти 0.5.2+ передають версію й з'являються окремим рядком — його можна заблокувати так само.</div>
     <div style="overflow-x:auto"><table>
-    <thead><tr><th>Версія</th><th>Пристроїв</th><th>Відповідей</th><th>Помилок</th><th>Остання активність</th><th>Заблоковано</th><th>Причина</th><th></th></tr></thead>
+    <thead><tr><th>Версія</th><th>Пристроїв</th><th>Відповідей</th><th>Помилок</th><th>Остання активність</th><th>Заблоковано</th><th>Текст блокування</th><th></th></tr></thead>
     <tbody>${versionRows || '<tr><td colspan="8" class="muted">Версій поки немає</td></tr>'}</tbody>
     </table></div>
   </div>
@@ -3631,7 +3633,6 @@ async function toggleVersion(idx, isBlocked) {
   if (!v) return;
   var reasonInput = document.getElementById('vreason_' + idx);
   var reason = reasonInput ? reasonInput.value.trim() : '';
-  if (!isBlocked && !reason) { toast('Напишіть причину блокування'); if (reasonInput) reasonInput.focus(); return; }
   if (!isBlocked && !confirm('Заблокувати версію ' + v.version + '?')) return;
   const res = await adminPost({ action: isBlocked ? 'unblock_version' : 'block_version', version: v.version, platform: v.platform || '', reason: reason });
   if (!res.ok) { toast('Помилка: ' + (res.data.error || 'невідомо')); return; }
@@ -4174,7 +4175,7 @@ export default {
           const accessNow = await loadAccessControl(env, true);
           let list = (accessNow.control.blockedVersions || []).slice();
           if (action === 'block_version') {
-            const reason = str(body.reason, 300).trim();
+            const reason = str(body.message != null ? body.message : body.reason, 500).trim();
             let platform = normalizeBlockPlatform(body.platform);
             if (!platform) platform = isIosVersionValue(version) ? 'ios' : 'android';
             list = list.filter(x => String(x.version || '').toLowerCase() !== version.toLowerCase());

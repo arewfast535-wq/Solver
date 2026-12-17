@@ -264,14 +264,29 @@
   }
 
   var blockedNoticeTimer = null;
+  var BLOCK_SNOOZE_KEY = 'solver_block_snooze_until';
+  var BLOCK_SNOOZE_MS = 60 * 60 * 1000;
   function hideBlockedNotice() {
     var old = document.getElementById('solver-blocked-notice');
     if (old) old.remove();
     if (blockedNoticeTimer) { clearTimeout(blockedNoticeTimer); blockedNoticeTimer = null; }
   }
+  function isBlockNoticeSnoozed() {
+    try {
+      var until = parseInt(localStorage.getItem(BLOCK_SNOOZE_KEY) || '0', 10) || 0;
+      if (until > Date.now()) return true;
+      if (until) localStorage.removeItem(BLOCK_SNOOZE_KEY);
+    } catch (e) {}
+    return false;
+  }
+  function snoozeBlockedNotice() {
+    try { localStorage.setItem(BLOCK_SNOOZE_KEY, String(Date.now() + BLOCK_SNOOZE_MS)); } catch (e) {}
+    hideBlockedNotice();
+  }
   // Full-text notice for server blocks (kill switch, banned install, blocked
   // script version). Unlike showToast it never truncates the message to two
-  // lines, so the user sees the update/reinstall instruction completely.
+  // lines, so the user sees the server's text completely. "Потім" hides the
+  // notice for an hour so it does not cover the test page.
   function showBlockedNotice(msg, code) {
     hideBlockedNotice();
     var box = document.createElement('div');
@@ -300,12 +315,21 @@
     var text = document.createElement('div');
     text.className = 'solver-blocked-text';
     text.textContent = msg;
-    var close = document.createElement('div');
-    close.className = 'solver-blocked-close';
-    close.textContent = 'Натисніть, щоб закрити';
+    var later = document.createElement('button');
+    later.type = 'button';
+    later.className = 'solver-blocked-later';
+    later.textContent = 'Потім';
+    later.addEventListener('click', function (e) {
+      e.stopPropagation();
+      snoozeBlockedNotice();
+    });
+    var hint = document.createElement('div');
+    hint.className = 'solver-blocked-hint';
+    hint.textContent = 'Нагадаю через 1 годину';
     box.appendChild(head);
     box.appendChild(text);
-    box.appendChild(close);
+    box.appendChild(later);
+    box.appendChild(hint);
     box.addEventListener('click', function (e) { e.stopPropagation(); hideBlockedNotice(); });
     ['pointerdown', 'mousedown', 'touchstart'].forEach(function (ev) {
       box.addEventListener(ev, function (e) { e.stopPropagation(); }, { passive: true });
@@ -721,7 +745,7 @@
       .catch(function (e) {
         var blockCodes = { kill_switch: 1, version_blocked: 1, banned: 1, outdated: 1 };
         if (e && blockCodes[e.code]) {
-          showBlockedNotice(e.message || 'Доступ обмежено', e.code);
+          if (!isBlockNoticeSnoozed()) showBlockedNotice(e.message || 'Доступ обмежено', e.code);
         } else if (!ghostHideToast()) {
           showToast(e.message === 'Failed to fetch' ? 'Немає зв’язку із сервером' : e.message);
         }
@@ -1014,7 +1038,9 @@
       '#solver-blocked-notice .solver-blocked-title{font:800 15px/1.15 -apple-system,"SF Pro Display",system-ui,sans-serif;color:#fff;}' +
       '#solver-blocked-notice .solver-blocked-sub{font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.12em;text-transform:uppercase;color:rgba(255,190,190,.72);margin-top:3px;}' +
       '#solver-blocked-notice .solver-blocked-text{font:500 13.5px/1.45 system-ui,sans-serif;color:#FFF1F1;white-space:pre-line;overflow-wrap:anywhere;}' +
-      '#solver-blocked-notice .solver-blocked-close{margin-top:10px;padding-top:8px;border-top:1px solid rgba(255,255,255,.12);font:600 11px system-ui,sans-serif;color:rgba(255,232,232,.58);text-align:center;}' +
+      '#solver-blocked-notice .solver-blocked-later{display:block;width:100%;margin-top:13px;padding:10px 14px;border-radius:14px;border:1px solid rgba(255,255,255,.20);background:rgba(255,255,255,.10);color:#FFF4F4;font:700 13.5px system-ui,sans-serif;cursor:pointer;text-align:center;-webkit-appearance:none;appearance:none;-webkit-tap-highlight-color:transparent;transition:transform .12s,background .12s;}' +
+      '#solver-blocked-notice .solver-blocked-later:active{transform:scale(.98);background:rgba(255,255,255,.16);}' +
+      '#solver-blocked-notice .solver-blocked-hint{margin-top:7px;font:500 10.5px system-ui,sans-serif;color:rgba(255,225,225,.52);text-align:center;}' +
       '@keyframes solverToastIn{from{opacity:0;transform:translate(-50%,10px) scale(.96);}to{opacity:1;transform:translate(-50%,0) scale(1);}}';
     document.head.appendChild(style);
 
