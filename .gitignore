@@ -1,5 +1,6 @@
 .env
 API.txt
+API Key.txt
 For models.txt
 local.properties
 *.mp4
@@ -11,3 +12,13 @@ app/build/
 *.iml
 .idea/
 .wrangler/
+
+# Screenshots / design previews / marketing assets (not part of the code)
+/android-design/
+/stats-dashboard/
+/userscript/images-ios/
+/docs/*.png
+/ios-*.png
+/avatar-solver.png
+/tiktok/
+/Result TikTok/

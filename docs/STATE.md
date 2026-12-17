@@ -2,6 +2,21 @@
 
 > Оновлюй цей файл у кінці кожної сесії. На початку сесії читай його разом із `AGENTS.md` та `docs/DECISIONS.md`, а також перевіряй `git status` і `git log --oneline -5`.
 
+## 2026-12-17 — Підготовка релізу Android 2.0.0 (v2) + iOS 0.6.0 і чистка репозиторію
+
+- **Що:**
+  - **Android 2.0.0:** `app/build.gradle.kts` — `versionCode = 9`, `versionName = "2.0.0"`; зібрано public APK (R8, 2 331 653 байти, sha256 `F030679ED760D23B3E5532A99D8C00C9A0D1FEB089C1A7DFDE13575E076E1144`, підпис той самий debug); у корені створено `Solver-v2.apk` (як просив власник) і `Solver.apk` (потрібне ім'я asset для автооновлення). `assembleDebug` також успішний.
+  - **iOS 0.6.0:** `userscript/solver-ios.user.js` — `@version 0.6.0`, `SCRIPT_VERSION = '0.6.0'`; `userscript/README.md` оновлено. `stats-worker/worker.js`: `KNOWN_VERSION_CODES['2.0.0'] = 9`; підписи у дашборді — `0.5.x і старіші` / `0.6.0+`.
+  - **Чистка GitHub-репозиторію:** видалено з git (`git rm -r`) `android-design/`, `stats-dashboard/`, `userscript/images-ios/` (усі скріншоти/дизайн-прев'ю) і `docs/home.png`, `docs/prep.png`, `docs/settings.png`; з `README.md` прибрано посилання на ці скріншоти; `AGENTS.md` оновлено (у `docs/` лише `.md`); `.gitignore` додає ці теки, локальні `ios-*.png`, `avatar-solver.png`, `tiktok/`, `Result TikTok/` (untracked-файли поза git не зачіпалися; ресурси `app/src/main/res/...` залишені як потрібні для коду).
+  - **Підготовлено, але НЕ задеплоєно/не запушено/не випущено:** зміни версій, чистка й фінальний `stats-worker` закомічені локально; деплой, push у `main`, GitHub release `v2.0.0` з `Solver.apk` і публікація в Telegram очікують явного підтвердження власника після перегляду точних текстів (release notes + Telegram-пост) у чаті.
+- **Перевірено:**
+  - `.\gradlew.bat assemblePublic` — `BUILD SUCCESSFUL` (1m16s); `aapt dump badging Solver-v2.apk` → `versionCode='9' versionName='2.0.0'`; `apksigner verify` — OK, сертифікат `bd2bc377…` не змінився; `.\gradlew.bat assembleDebug` — `BUILD SUCCESSFUL`.
+  - `node --check` для `userscript/solver-ios.user.js`, `stats-worker/worker.js`, `worker/worker.js` — OK; версія в userscript: `@version 0.6.0` = `SCRIPT_VERSION`.
+  - Playwright WebKit (iPhone): `ios_test_settings_v053.mjs` — PASS (v0.6.0), `ios_block_test_v052.mjs` після оновлення очікувань на 0.6.0 — PASS, старий `ios_test_v05.mjs` — `IOS_V05_TEST_OK (42)`.
+  - `test-ios-060-and-android-200.mjs` (temp): iOS 0.6.0 дозволений поки 0.5.1 заблокований; Android 2.0.0 (vc=9) блокується по vn/vc і не блокує 1.3.2 — PASS.
+  - `capacity-load.mjs 1000`: 1000 одночасних `/api/llm` — 1000/1000 `200` за 7.1 с, 1 SELECT пулу ключів; `load-test2.mjs` (500 mixed + 100 iOS) — PASS; `test-new-providers.mjs` і живі тести NVIDIA/OpenRouter — PASS.
+- **Наступні кроки (після «підтверджую деплой»):** задеплоїти `stats-worker` (оновлений код з `2.0.0`/підписами) у `solver-stats`, перевірити/задеплоїти актуальний `worker/worker.js` у `solver-ios`, `git push origin main` (userscript 0.6.0 + чистка), створити GitHub release `v2.0.0` з текстом після схвалення і прикріпити `Solver.apk`, перевірити прод (iOS endpoint з 0.6.0, відсутність проблем у користувачів), опублікувати схвалений Telegram-пост (якщо бот має права; інакше передати текст власнику).
+
 ## 2026-12-17 — NVIDIA NIM + OpenRouter у пулі, приховані помилки провайдерів, перевірка фото
 
 - **Що:**

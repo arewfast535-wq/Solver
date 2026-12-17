@@ -16,7 +16,7 @@ Main components:
 | `worker/worker.js` | Cloudflare Worker backend for the iOS userscript (`POST /solve`, `/event`) |
 | `userscript/solver-ios.user.js` | Userscript for Safari (Userscripts app), matches `naurok.com.ua`, `naurok.ua`, `vseosvita.ua` |
 | `stats-worker/` | Cloudflare Worker + D1 analytics backend, admin dashboard (`/admin`), gate config (`/api/config`), telemetry endpoint (`POST /event`) |
-| `stats-dashboard/`, `docs/`, `android-design/`, `tiktok/`, `Result TikTok/` | Screenshots, design references, marketing assets; change only when the task is about them |
+| `docs/` | Project state (`STATE.md`) and decision log (`DECISIONS.md`); no screenshots are tracked |
 
 ## Build and verify
 

@@ -14,6 +14,13 @@
 
 ---
 
+### 2026-12-17 — Реліз v2.0.0 Android + iOS 0.6.0, чистка GitHub і очікування підтвердження
+
+- **Що:** Android `versionCode 9` / `versionName 2.0.0`, public APK перезібрано (`Solver-v2.apk` і `Solver.apk` у корені, sha256 `F030679E…`, підпис той самий); iOS `@version`/`SCRIPT_VERSION` = `0.6.0`; `KNOWN_VERSION_CODES['2.0.0']=9`; підписи iOS-версій у дашборді оновлені. З git прибрано всі скріншоти/дизайн-прев'ю (`android-design/`, `stats-dashboard/`, `userscript/images-ios/`, `docs/*.png`), README очищено від вбудованих зображень, `AGENTS.md` і `.gitignore` оновлені.
+- **Чому:** власник попросив Android v2 + APK з назвою v2, iOS v0.6, прибрати з GitHub зайві фото/макети, залишивши лише потрібне для коду. Публікацію/деплой власник дозволив лише після показу точних текстів і окремого підтвердження (правило approval у `AGENTS.md`) — тому ці зміни закомічені локально й чекають «підтверджую деплой».
+- **Де:** `app/build.gradle.kts`, `userscript/solver-ios.user.js`, `stats-worker/worker.js`, `userscript/README.md`, `README.md`, `AGENTS.md`, `.gitignore`, `docs/STATE.md`.
+- **Нюанс:** у GitHub release asset має бути саме `Solver.apk` (його шукає `UpdateChecker`); `Solver-v2.apk` — локальна назва на прохання власника. Старі версії Android (1.3.2 і нижче) в проді вже заблоковані власником; нова 2.0.0 не в списку блокувань. Після підтвердження: деплой `solver-stats`/`solver-ios`, push `main`, release `v2.0.0`, перевірка iOS 0.6.0 на проді, Telegram-пост за схваленим текстом.
+
 ### 2026-12-17 — NVIDIA NIM + OpenRouter: Qwen4 35B як основна, приховування помилок провайдерів
 
 - **Що:** додано провайдери `nvidia` (код 98) і `openrouter` (код 99) у пул, ланцюжки, `test_key`, дашборд. Обрано `qwen/qwen4-35b-a3b` як основну модель NVIDIA (non-thinking) і OpenRouter (primary), `deepseek/deepseek-v4.1-flash-1214` як резерв OpenRouter. Для NVIDIA/OpenRouter прибрано `thinking`, піднято `max_tokens` (з запасом на reasoning), OpenRouter `reasoning:{effort:'none'}` (швидко й без довгих роздумів) + referer/title, тайм-аут 22 с. `worker/worker.js` /solve тепер віддає generic 502 замість `Server error: …`. У прод D1 додано 1 NVIDIA + 3 OpenRouter ключі, задеплоєно `solver-stats` (фінальна версія `b391e458-3683-4416-ac40-d6235c3fdedf`) і `solver-ios`.
