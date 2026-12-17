@@ -236,6 +236,11 @@ object Telemetry {
             if (total != 1 && total % 10 != 0) return
             val keyLabel = when (keyIndex) {
                 in 0..7 -> "ключ ${keyIndex + 1}"
+                70 -> "Gemini (свій ключ)"
+                71 -> "Groq (свій ключ)"
+                72 -> "OpenRouter (свій ключ)"
+                73 -> "DeepSeek (свій ключ)"
+                74 -> "свій API"
                 90 -> "Packet"
                 91 -> "Vaaya"
                 92 -> "Kado"

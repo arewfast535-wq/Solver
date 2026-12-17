@@ -2683,6 +2683,11 @@ function percentile(nums, p) {
 }
 
 function providerGroup(k) {
+  if (k === 70) return { id: 'own_gemini', label: 'Gemini (свій ключ)' };
+  if (k === 71) return { id: 'own_groq', label: 'Groq (свій ключ)' };
+  if (k === 72) return { id: 'own_openrouter', label: 'OpenRouter (свій ключ)' };
+  if (k === 73) return { id: 'own_deepseek', label: 'DeepSeek (свій ключ)' };
+  if (k === 74) return { id: 'own_custom', label: 'Свій API (інший)' };
   if (k === 90) return { id: 'packet', label: 'Packet (free)' };
   if (k === 91) return { id: 'vaaya', label: 'Vaaya (free)' };
   if (k === 92) return { id: 'kado', label: 'Kado (free)' };

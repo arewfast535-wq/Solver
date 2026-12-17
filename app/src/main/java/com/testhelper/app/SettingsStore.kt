@@ -201,6 +201,66 @@ object SettingsStore {
         get() = prefsCache.getInt("key_index", 0)
         set(value) = prefsCache.edit().putInt("key_index", value).apply()
 
+    // --- Own API key (BYOK), stored only on this device ---
+
+    /** "server" (default) or one of OwnProviders.presets ids. */
+    var ownProvider: String
+        get() = prefsCache.getString("own_provider", OwnProviders.SERVER) ?: OwnProviders.SERVER
+        set(value) {
+            val id = OwnProviders.byId(value).id
+            prefsCache.edit().putString("own_provider", id).apply()
+            recordSettingChange("own_provider", id)
+        }
+
+    private fun providerPrefKey(prefix: String, provider: String): String =
+        prefix + "_" + OwnProviders.byId(provider).id
+
+    fun ownKey(provider: String): String =
+        prefsCache.getString(providerPrefKey("own_key", provider), "") ?: ""
+
+    fun setOwnKey(provider: String, value: String) {
+        prefsCache.edit().putString(providerPrefKey("own_key", provider), value.trim()).apply()
+    }
+
+    fun ownModel(provider: String): String {
+        val preset = OwnProviders.byId(provider)
+        return prefsCache.getString(providerPrefKey("own_model", provider), null)
+            ?.takeIf { it.isNotBlank() } ?: preset.model
+    }
+
+    fun setOwnModel(provider: String, value: String) {
+        prefsCache.edit().putString(providerPrefKey("own_model", provider), value.trim()).apply()
+    }
+
+    fun ownBaseUrl(provider: String): String {
+        val preset = OwnProviders.byId(provider)
+        return prefsCache.getString(providerPrefKey("own_base", provider), null)
+            ?.takeIf { it.isNotBlank() } ?: preset.baseUrl
+    }
+
+    fun setOwnBaseUrl(provider: String, value: String) {
+        prefsCache.edit().putString(providerPrefKey("own_base", provider), value.trim()).apply()
+    }
+
+    /** Returns null when the shared server should be used. */
+    fun ownProviderConfig(): OwnProviderConfig? {
+        val preset = OwnProviders.byId(ownProvider)
+        if (OwnProviders.isServer(preset.id)) return null
+        val key = ownKey(preset.id).trim()
+        val model = ownModel(preset.id).trim()
+        val base = ownBaseUrl(preset.id).trim().trimEnd('/')
+        if (key.isBlank() || model.isBlank()) return null
+        if (!base.startsWith("https://")) return null
+        return OwnProviderConfig(
+            id = preset.id,
+            label = preset.label,
+            baseUrl = base,
+            model = model,
+            key = key,
+            providerCode = preset.providerCode
+        )
+    }
+
     var themeDark: Boolean
         get() = prefsCache.getBoolean("theme_dark", false)
         set(value) = prefsCache.edit().putBoolean("theme_dark", value).apply()
