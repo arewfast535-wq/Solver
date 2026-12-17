@@ -2010,7 +2010,8 @@ async function autoSearchRefine(env, baseBody, firstContent, ctx, opts = {}) {
   if (!obj || typeof obj !== 'object') return null;
   const needs = obj.needs_search === true || obj.needs_search === 'true';
   const confidence = typeof obj.confidence === 'number' ? obj.confidence : (parseFloat(obj.confidence) || 0);
-  let query = String(obj.search_query || '').trim();
+  const explicitQuery = String(obj.search_query || '').trim();
+  let query = explicitQuery;
   if (!query) {
     const q = String(obj.question || opts.fallbackQuestion || '').trim();
     const answerBits = [];
@@ -2023,7 +2024,10 @@ async function autoSearchRefine(env, baseBody, firstContent, ctx, opts = {}) {
     query = fallback.replace(/\s+/g, ' ').trim();
   }
   const lowConf = confidence > 0 && confidence < 0.72;
-  if (!needs && !(lowConf && query.length >= 8)) return null;
+  // A non-empty search_query means the model wanted a lookup even if it
+  // mistakenly left needs_search=false (seen with stale factual knowledge).
+  const wantsSearch = needs || explicitQuery.length >= 4;
+  if (!wantsSearch && !(lowConf && query.length >= 8)) return null;
   query = query.replace(/\s+/g, ' ').trim().slice(0, 300);
   if (query.length < 4) return null;
   let found;
