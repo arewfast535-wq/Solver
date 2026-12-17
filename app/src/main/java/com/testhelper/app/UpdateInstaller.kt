@@ -1,5 +1,6 @@
 package com.testhelper.app
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
@@ -28,10 +29,15 @@ object UpdateInstaller {
         data class Failed(val message: String) : Result()
     }
 
+    enum class RetryAction { Download, Install, Telegram }
+
     sealed class InstallResult {
         object Started : InstallResult()
         object NeedPermission : InstallResult()
-        data class Failed(val message: String) : InstallResult()
+        data class Failed(
+            val message: String,
+            val retry: RetryAction = RetryAction.Download
+        ) : InstallResult()
     }
 
     private const val UPDATE_DIR = "updates"
@@ -95,6 +101,7 @@ object UpdateInstaller {
                             if (read < 0) break
                             written += read
                             if (written > MAX_APK_BYTES) {
+                                runCatching { part.delete() }
                                 return Result.Failed("Файл оновлення завеликий. Відкрийте Telegram-канал.")
                             }
                             output.write(buffer, 0, read)
@@ -121,6 +128,7 @@ object UpdateInstaller {
             }
         } catch (e: Exception) {
             runCatching { part.delete() }
+            runCatching { target.delete() }
             if (call?.isCanceled() == true) {
                 Result.Failed("Завантаження скасовано.")
             } else {
@@ -162,16 +170,17 @@ object UpdateInstaller {
         val archive = archiveInfo(context, file)
             ?: return InstallResult.Failed("Не вдалося перевірити APK. Спробуйте ще раз.")
         if (archive.packageName != context.packageName) {
-            return InstallResult.Failed("Файл не є оновленням Solver.")
+            return InstallResult.Failed("Файл не є оновленням Solver.", RetryAction.Telegram)
         }
         val installed = installedInfo(context)
         if (installed != null) {
             if (versionCode(archive) <= versionCode(installed)) {
-                return InstallResult.Failed("Це не новіша версія застосунку.")
+                return InstallResult.Failed("Це не новіша версія застосунку.", RetryAction.Telegram)
             }
             if (!sameSigner(archive, installed)) {
                 return InstallResult.Failed(
-                    "Підпис оновлення не збігається. Завантажте APK із Telegram-каналу."
+                    "Підпис оновлення не збігається. Завантажте APK із Telegram-каналу.",
+                    RetryAction.Telegram
                 )
             }
         }
@@ -186,13 +195,15 @@ object UpdateInstaller {
             )
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, MIME_APK)
+                clipData = ClipData.newRawUri("apk", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
             InstallResult.Started
         } catch (_: Exception) {
             InstallResult.Failed(
-                "Не вдалося відкрити системний інсталятор. Відкрийте Telegram-канал."
+                "Не вдалося відкрити системний інсталятор. Відкрийте Telegram-канал.",
+                RetryAction.Install
             )
         }
     }

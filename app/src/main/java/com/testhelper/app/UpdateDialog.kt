@@ -29,17 +29,25 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 private sealed class InstallState {
     object Idle : InstallState()
     data class Downloading(val percent: Int) : InstallState()
     data class Ready(val file: File) : InstallState()
     data class NeedPermission(val file: File) : InstallState()
-    data class Error(val message: String) : InstallState()
+    data class Error(
+        val message: String,
+        val retry: UpdateInstaller.RetryAction = UpdateInstaller.RetryAction.Download,
+        val file: File? = null
+    ) : InstallState()
 }
 
 /**
@@ -58,6 +66,8 @@ fun UpdateDialog(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val disposed = remember { AtomicBoolean(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
     var state by remember(info.version) { mutableStateOf<InstallState>(InstallState.Idle) }
     val apkUrl = remember(info.apkUrl) { info.apkUrl.ifBlank { BuildConfig.UPDATE_APK_URL } }
 
@@ -68,7 +78,8 @@ fun UpdateDialog(
                 state = InstallState.NeedPermission(file)
                 UpdateInstaller.openInstallPermissionSettings(context)
             }
-            is UpdateInstaller.InstallResult.Failed -> state = InstallState.Error(result.message)
+            is UpdateInstaller.InstallResult.Failed ->
+                state = InstallState.Error(result.message, result.retry, file)
         }
     }
 
@@ -82,12 +93,15 @@ fun UpdateDialog(
             val result = withContext(Dispatchers.IO) {
                 UpdateInstaller.download(context, apkUrl) { percent ->
                     mainHandler.post {
-                        if (state is InstallState.Downloading) {
+                        if (!disposed.get() && state is InstallState.Downloading) {
                             state = InstallState.Downloading(percent)
                         }
                     }
                 }
             }
+            // The dialog may have been dismissed while the blocking request
+            // was finishing; never open the installer after "Пізніше".
+            if (disposed.get()) return@launch
             when (result) {
                 is UpdateInstaller.Result.Ready -> startInstall(result.file)
                 is UpdateInstaller.Result.Failed -> state = InstallState.Error(result.message)
@@ -95,17 +109,39 @@ fun UpdateDialog(
         }
     }
 
-    LaunchedEffect(autoStart, apkUrl) {
+    LaunchedEffect(autoStart, apkUrl, info.version) {
         if (autoStart && apkUrl.isNotBlank() && state is InstallState.Idle) {
             startDownload()
         }
     }
 
+    // After the user returns from the "install unknown apps" settings screen,
+    // move the dialog out of the "grant permission" hint when access is granted.
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val current = state
+                if (current is InstallState.NeedPermission &&
+                    UpdateInstaller.canInstallPackages(context)
+                ) {
+                    state = InstallState.Ready(current.file)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     DisposableEffect(Unit) {
-        onDispose { UpdateInstaller.cancel() }
+        onDispose {
+            disposed.set(true)
+            mainHandler.removeCallbacksAndMessages(null)
+            UpdateInstaller.cancel()
+        }
     }
 
     fun dismiss() {
+        disposed.set(true)
         UpdateInstaller.cancel()
         onDismiss()
     }
@@ -202,12 +238,22 @@ fun UpdateDialog(
                     TextButton(onClick = { startInstall(current.file) }) { Text("Встановити") }
                 }
                 is InstallState.Error -> {
+                    val canRetryInstall = current.retry == UpdateInstaller.RetryAction.Install &&
+                        current.file != null
+                    val openTelegram = current.retry == UpdateInstaller.RetryAction.Telegram ||
+                        (!canRetryInstall && apkUrl.isBlank())
                     TextButton(
                         onClick = {
-                            if (apkUrl.isBlank()) onOpenTelegram() else startDownload()
+                            when {
+                                current.retry == UpdateInstaller.RetryAction.Telegram ->
+                                    onOpenTelegram()
+                                canRetryInstall -> startInstall(current.file!!)
+                                apkUrl.isBlank() -> onOpenTelegram()
+                                else -> startDownload()
+                            }
                         }
                     ) {
-                        Text(if (apkUrl.isBlank()) "Відкрити Telegram" else "Спробувати ще")
+                        Text(if (openTelegram) "Відкрити Telegram" else "Спробувати ще")
                     }
                 }
                 InstallState.Idle -> {

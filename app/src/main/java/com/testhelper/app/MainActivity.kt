@@ -352,8 +352,14 @@ private fun HelperScreen() {
                 updateBanner = UpdateChecker.bannerInfo(context)
                 UpdateChecker.check(context) { info ->
                     if (info != null) {
-                        updateInfo = info
-                        updateBanner = UpdateChecker.bannerInfo(context)
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            updateBanner = UpdateChecker.bannerInfo(context)
+                            // The user may have tapped "Пізніше" while the
+                            // check was in flight: never reopen the dialog.
+                            if (!UpdateChecker.isSnoozed(context, info.version)) {
+                                updateInfo = info
+                            }
+                        }
                     }
                 }
                 // Re-check access on every return to the foreground: a ban or
