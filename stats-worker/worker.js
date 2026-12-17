@@ -1416,6 +1416,62 @@ function cleanGatewayOptions(options) {
   });
 }
 
+// iOS userscripts send the visible answer buttons verbatim, so an option may
+// start with its on-page label ("A 24"). When junk entries from the page HUD
+// shift the list (e.g. ["Дислексія", "Завершити", "A 24", "B 5"]), the letter
+// by index no longer matches what the student sees. Count labels once and
+// prefer the label printed in the chosen option; fall back to the position.
+function gatewayLabeledOptions(options) {
+  return (options || []).reduce((n, o) => n + (splitOptionLabel(o).label ? 1 : 0), 0);
+}
+
+function gatewayLettersForIndexes(options, indexes, labeledCount) {
+  return (indexes || []).map(i => {
+    if (labeledCount >= 2 && options && options[i]) {
+      const sp = splitOptionLabel(options[i]);
+      if (sp.label) return sp.label;
+    }
+    return OPTION_LATIN_ALPHABET[i] || '';
+  }).filter(Boolean);
+}
+
+// The iOS client's fallback extractor can send page chrome and letter badges
+// together with the real options: Naurok's runner has "Дислексія",
+// "Завершити" and "50 : 50" buttons, and older scripts also sent the whole
+// answers container. Clean the list the model sees while remembering original
+// positions, so the client can still highlight the right element.
+function gatewayPromptOptions(rawOptions) {
+  const raw = Array.isArray(rawOptions) ? rawOptions : [];
+  const identity = { map: raw.map((_, i) => i) };
+  if (raw.length < 3) return identity;
+  const normalized = raw.map(o => normalizeCompareText(o));
+  const keep = [];
+  for (let i = 0; i < raw.length; i++) {
+    const text = String(raw[i] || '').trim();
+    if (!text) continue;
+    const n = normalized[i];
+    if (!n || n.length > 300) continue;
+    if (/^(дислексія|завершити|перевірити|далі|назад|toggle navigation|проверить|завершить|далее)$/.test(n)) continue;
+    if (/^50\s*[:\-]\s*50(?:\s*\d+)?$/.test(n)) continue;
+    if (/^[a-zа-яєіїґ]$/i.test(text)) continue;
+    // Drop a container that holds several lettered options ("A 40… B 60…").
+    const prefixes = (text.match(/(?:^|[\s;,.])[A-Za-zА-Яа-яЄєІіЇїҐ]\s*[.)]?\s+/g) || []);
+    let contained = 0;
+    if (prefixes.length >= 2) {
+      for (let j = 0; j < raw.length; j++) {
+        if (j === i) continue;
+        const other = stripLeadingOptionLabelText(raw[j]) || String(raw[j] || '').trim();
+        const on = normalizeCompareText(other);
+        if (on.length >= 2 && n.includes(on)) contained++;
+      }
+    }
+    if (contained >= 2) continue;
+    keep.push(i);
+  }
+  if (keep.length < 2) return identity;
+  return { map: keep };
+}
+
 function appendAndroidServerRules(body) {
   if (!body || !Array.isArray(body.messages) || !body.messages.length) return body;
   const messages = body.messages.map(m => (m && typeof m === 'object' ? { ...m } : m));
@@ -4596,6 +4652,9 @@ export default {
       }
       const rawOptions = Array.isArray(body && body.options) ? body.options.map(o => String(o).slice(0, 300)).slice(0, 26) : [];
       const options = cleanGatewayOptions(rawOptions);
+      const labeledOptions = gatewayLabeledOptions(rawOptions);
+      const promptMap = gatewayPromptOptions(rawOptions).map;
+      const promptOptions = promptMap.map(i => options[i]);
       const question = str(body && body.question, 4000);
       const pageText = str(body && body.text, 4000);
       const searchText = str(body && body.searchText, 2500);
@@ -4622,7 +4681,7 @@ export default {
         'For any other task type do your best instead of refusing. Use the page text only to identify the current question.';
       const lines = [];
       if (question) lines.push('Question: ' + question);
-      if (options.length) { lines.push('Options in order:'); options.forEach((o, i) => lines.push((i + 1) + ') ' + o)); }
+      if (promptOptions.length) { lines.push('Options in order:'); promptOptions.forEach((o, i) => lines.push((i + 1) + ') ' + o)); }
       if (searchText) lines.push('\nWeb search results:\n' + searchText);
       else if (pageText) lines.push('\nPage text (context):\n' + pageText);
       lines.push('\nReturn the final JSON only.' + (searchText ? ' needs_search=false now.' : ''));
@@ -4654,22 +4713,22 @@ export default {
       const parseIndex = v => (typeof v === 'string' && /^\d+$/.test(v.trim())) ? Number(v.trim()) : v;
       let modelIndexes = [];
       if (Array.isArray(answer.indexes)) {
-        modelIndexes = answer.indexes.map(parseIndex).filter(i => Number.isInteger(i) && i >= 0 && i < options.length);
+        modelIndexes = answer.indexes.map(parseIndex).filter(i => Number.isInteger(i) && i >= 0 && i < promptOptions.length);
       }
       if (!modelIndexes.length && answer.index !== undefined) {
         const one = parseIndex(answer.index);
-        if (Number.isInteger(one) && one >= 0 && one < options.length) modelIndexes = [one];
+        if (Number.isInteger(one) && one >= 0 && one < promptOptions.length) modelIndexes = [one];
       }
       // Prefer the exact option text if the model copied it (fixes the
       // "letter D but text says B formula" mismatch when model confuses the
       // leading "D =" in a formula with the option label).
       let indexes = [];
-      if (options.length && answer.text) {
-        const byText = matchOptionIndexesByText(answer.text, options);
+      if (promptOptions.length && answer.text) {
+        const byText = matchOptionIndexesByText(answer.text, promptOptions);
         if (byText.length) indexes = byText;
       }
       if (!indexes.length && modelIndexes.length) indexes = modelIndexes;
-      if (!indexes.length && options.length) {
+      if (!indexes.length && promptOptions.length) {
         const rawLetters = [];
         if (Array.isArray(answer.letters)) rawLetters.push(...answer.letters);
         if (typeof answer.letter === 'string') rawLetters.push(...answer.letter.split(/[\s,;]+/));
@@ -4678,25 +4737,26 @@ export default {
           const t = String(l || '').trim().toUpperCase();
           if (t.length === 1 && letterList.includes(t)) {
             const li = letterList.indexOf(t);
-            if (li >= 0 && li < options.length) fromLetters.push(li);
+            if (li >= 0 && li < promptOptions.length) fromLetters.push(li);
           }
         }
         if (fromLetters.length) indexes = [...new Set(fromLetters)].sort((a, b) => a - b);
       }
       indexes = [...new Set(indexes)].sort((a, b) => a - b);
       const multiCue = hasMultipleChoiceCue(question) || hasMultipleChoiceCue(pageText);
-      if (indexes.length > 1 && options.length >= 2 && !multiCue && indexes.length >= options.length) {
+      if (indexes.length > 1 && promptOptions.length >= 2 && !multiCue && indexes.length >= promptOptions.length) {
         indexes = [indexes[0]];
       }
-      const lettersOut = indexes.length ? indexes.map(i => letterList[i]).filter(Boolean) : [];
-      const textOut = indexes.length ? indexes.map(i => options[i]).join(' • ') : (answer.text || '');
+      const rawIndexes = indexes.map(i => promptMap[i]).filter(i => Number.isInteger(i));
+      const lettersOut = rawIndexes.length ? gatewayLettersForIndexes(rawOptions, rawIndexes, labeledOptions) : [];
+      const textOut = rawIndexes.length ? rawIndexes.map(i => options[i]).join(' • ') : (answer.text || '');
       const u = gwUsage || {};
       const code = (KEY_PROVIDERS[finalRouted.provider] && KEY_PROVIDERS[finalRouted.provider].code) || -1;
       return json({
-        index: indexes.length ? indexes[0] : -1,
-        indexes,
-        letters: lettersOut.length ? lettersOut : ((!options.length && Array.isArray(answer.letters)) ? answer.letters : []),
-        letter: lettersOut.length ? lettersOut.join(', ') : ((!options.length && answer.letter) ? answer.letter : ''),
+        index: rawIndexes.length ? rawIndexes[0] : -1,
+        indexes: rawIndexes,
+        letters: lettersOut.length ? lettersOut : ((!rawOptions.length && Array.isArray(answer.letters)) ? answer.letters : []),
+        letter: lettersOut.length ? lettersOut.join(', ') : ((!rawOptions.length && answer.letter) ? answer.letter : ''),
         text: textOut,
         confidence: typeof answer.confidence === 'number' ? answer.confidence : 0,
         needs_search: searched ? false : !!answer.needs_search,

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.6.0
+// @version      0.6.1
 // @description  Плаваюча кнопка на сторінці тесту: читає питання і варіанти зі сторінки та показує літеру правильної відповіді.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -24,7 +24,7 @@
   var SOLVER_TOKEN = '';
   // Має збігатися з @version у шапці: сервер показує цю версію в адмінці й
   // може заблокувати старі скрипти, вимагаючи перевстановити актуальний.
-  var SCRIPT_VERSION = '0.6.0';
+  var SCRIPT_VERSION = '0.6.1';
 
   // Anonymous usage statistics (same dashboard as Android): a random install
   // id kept in localStorage, install/daily-open pings, and the server records
@@ -104,6 +104,25 @@
   }
 
   function extractOptions() {
+    // Naurok's new runner renders answers as buttons inside .tb-answers and
+    // also has toolbar buttons whose hidden labels ("Дислексія", "Завершити",
+    // "50 : 50") leaked into the option list. That shifted the letters A/B/C/D
+    // and could make the model pick the wrong option. Prefer the real answer
+    // group whenever it is present.
+    var group = document.querySelector('.tb-answers');
+    if (group) {
+      var grouped = [];
+      var seenGrouped = new Set();
+      Array.prototype.forEach.call(group.querySelectorAll('button'), function (b) {
+        if (insideSolverUi(b) || seenGrouped.has(b) || !isVisible(b)) return;
+        var gt = normalize(b.innerText || '');
+        if (!gt || gt.length > 300) return;
+        seenGrouped.add(b);
+        grouped.push({ el: b, text: gt });
+      });
+      if (grouped.length >= 2) return grouped;
+    }
+
     var inputs = Array.prototype.slice.call(
       document.querySelectorAll('input[type="radio"], input[type="checkbox"]')
     );
@@ -132,7 +151,10 @@
     Array.prototype.forEach.call(candidates, function (el) {
       if (!isVisible(el) || el === btn || insideSolverUi(el) || seenEls.has(el)) return;
       // Never treat our own controls (star, gear, settings panel, notices) as options.
-      var text = normalize(el.innerText || el.textContent || '');
+      // Use visible text only: toolbar icon buttons keep labels like
+      // "Дислексія"/"Завершити" in textContent while their innerText is empty,
+      // and they must not become answer options.
+      var text = normalize(el.innerText || '');
       if (!text || text.length > 300) return;
       var rect = el.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
@@ -174,6 +196,13 @@
   }
 
   function extractQuestion(options) {
+    // Naurok's new runner has a dedicated question node; the generic search
+    // below could pick the HUD/progress block ("2 / 24 LIVE 0") instead.
+    var naurokQuestion = document.querySelector('.tb-question-text');
+    if (naurokQuestion) {
+      var naurokText = normalize(naurokQuestion.innerText || '');
+      if (naurokText.length >= 5) return naurokText;
+    }
     var firstOptionEl = options.length ? options[0].el : null;
     var optionTexts = new Set(options.map(function (o) { return o.text; }));
     var candidates = document.querySelectorAll(
@@ -182,6 +211,8 @@
     var best = '', bestScore = -1;
     Array.prototype.forEach.call(candidates, function (el) {
       if (!isVisible(el) || insideSolverUi(el)) return;
+      // The runner HUD (progress, score, tool buttons) is never the question.
+      if (el.closest && el.closest('.tb-hud, .tb-question-num')) return;
       // Не беремо самі варіанти та їхніх батьків із тим самим текстом.
       if (options.some(function (o) { return o.el.contains(el) || el.contains(o.el) && normalize(el.innerText) === o.text; })) return;
       var t = normalize(el.innerText || el.textContent || '');
@@ -210,7 +241,7 @@
       // Strip our own controls/notices/scripts so the model never gets the
       // settings panel or answer pill text as part of the page context.
       var clone = main.cloneNode(true);
-      Array.prototype.forEach.call(clone.querySelectorAll('script,style,noscript,' + SOLVER_UI_SELECTOR), function (n) {
+      Array.prototype.forEach.call(clone.querySelectorAll('script,style,noscript,.tb-hud,' + SOLVER_UI_SELECTOR), function (n) {
         if (n && n.parentNode) n.parentNode.removeChild(n);
       });
       return normalize(clone.textContent || '').slice(0, 6000);
