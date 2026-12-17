@@ -2,6 +2,24 @@
 
 > Оновлюй цей файл у кінці кожної сесії. На початку сесії читай його разом із `AGENTS.md` та `docs/DECISIONS.md`, а також перевіряй `git status` і `git log --oneline -5`.
 
+## 2026-12-17 — Вбудоване оновлення APK у застосунку (GitHub release + системний інсталятор)
+
+- **Що:**
+  - **`UpdateInstaller.kt` (новий):** завантажує `Solver.apk` із release-ассета GitHub у `filesDir/updates/solver-update.apk` (OkHttp, прогрес 0–100, ліміт 80 МБ, скасування, очищення старих файлів); перевіряє, що APK — це `com.testhelper.app`, `versionCode` більший за встановлений, підпис збігається (якщо ОС віддає підписи архіву), і відкриває системний інсталятор через `FileProvider` (`com.testhelper.app.fileprovider`, `res/xml/file_paths.xml` → `files-path updates/`). Якщо немає дозволу «Невідомі джерела» — відкриває `ACTION_MANAGE_UNKNOWN_APP_SOURCES` для застосунку.
+  - **`UpdateDialog.kt` (новий):** Compose-діалог зі станами Idle/Downloading/Ready/NeedPermission/Error, прогрес-баром, нотатками релізу, кнопками «Оновити»/«Встановити»/«Пізніше» і другорядною кнопкою «Деталі в Telegram». Якщо APK-посилання немає — головна кнопка веде в Telegram. Якщо `AssistantService.isRunning`, попереджає, що помічник зупиниться під час встановлення.
+  - **`UpdateChecker.kt`:** інтервал перевірки зменшено з 12 год до 2 год; якщо в release немає ассета `Solver.apk`, використовується `BuildConfig.UPDATE_APK_URL`.
+  - **`MainActivity.kt`:** діалог оновлення тепер `UpdateDialog` замість `AlertDialog` із переходом у Telegram; банер «Оновити» одразу запускає завантаження (`updateAutoStart`), а натиск на банер відкриває діалог без автозавантаження; перевірка оновлень повторюється на `ON_RESUME` (2-год кеш у `UpdateChecker` не дає зайвих запитів до GitHub), снуз 48 год і прихований банер працюють як раніше.
+  - **Маніфест:** додано `REQUEST_INSTALL_PACKAGES` і `FileProvider`; створено `app/src/res/xml/file_paths.xml`; `app/src/debug/AndroidManifest.xml` вмикає `usesCleartextTraffic` лише для debug (щоб тестувати завантаження з локального HTTP); `public`/`release` лишаються з `usesCleartextTraffic=false`.
+  - **`release.ps1` (новий, для власника):** за параметром `-Version` підіймає `versionCode`/`versionName` у `app/build.gradle.kts`, збирає `assemblePublic`, копіює APK у `Solver.apk` і друкує SHA-256; `-Publish -NotesFile <файл>` створює GitHub release через `gh` лише з явно переданим текстом (скрипт нічого не пушить і не деплоїть).
+  - **Версії не змінювались:** Android `2.1.0` (10). Нічого не задеплоєно й не випущено.
+- **Чому:** щоб дрібні багфікси не вимагали від користувача щоразу йти в Telegram-канал; системний інсталятор усе одно показує одне підтвердження встановлення (тиха установка без root неможлива), а Telegram лишається запасним шляхом.
+- **Перевірено:**
+  - `.\gradlew.bat compileDebugKotlin`, `assembleDebug`, `assemblePublic` — BUILD SUCCESSFUL. У public APK: `usesCleartextTraffic=false`, `REQUEST_INSTALL_PACKAGES` і `FileProvider` на місці, розмір ~2,3 МБ.
+  - E2E на окремому тимчасовому headless-емуляторі `SolverUpdateTest` (той самий образ API 37 Play Store, порт 5556; основний `emulator-5554` і телефон власника не чіпались): встановлено debug v2.1.0 (10), у `update_checker` підставлено версію `99.0.0` з `http://10.0.2.2:8788/Solver.apk`, де локальний Node-сервер віддавав debug-збірку v2.1.1 (11) з тим самим debug-підписом, зібрану в тимчасовому worktree з HEAD. Діалог показав нотатки й кнопки «Оновити»/«Пізніше»/«Деталі в Telegram»; «Оновити» завантажило 11,4 МБ APK; «Встановити» відкрило системні «Невідомі джерела» → після дозволу і повернення «Встановити» відкрило системний інсталятор «Update this app?» → «App updated» → встановлено `versionCode=11`, `versionName=2.1.1`, застосунок запустився без FATAL. (На Play-образі Play Protect показує екран сканування; перша спроба впала з `INSTALL_FAILED_VERIFICATION_FAILURE` через таймаут верифікації, повторна пройшла.)
+  - Public APK встановлено на тому ж тимчасовому AVD: запускається, екран налаштувань відкривається, FATAL немає.
+  - Тимчасовий AVD, HTTP-сервер і worktree видалено після тесту.
+- **Наступні кроки:** коли власник явно схвалить реліз і текст нотаток — запустити `.\release.ps1 -Version <наступна> -NotesFile <файл> -Publish`, перевірити оновлення з опублікованого release на пристрої/емуляторі. Прототип використовує лише release-ассет `Solver.apk`; якщо GitHub API почне впиратися в rate limit, повернутися до ідеї власного endpoint.
+
 ## 2026-12-17 — Друга хвиля тестів пресетів: Gemini 3.1 Lite, Groq 24/24, видалення Gemini 2.5, custom URL і дедлайн запитів
 
 - **Що (продовження після `5833faa`):**

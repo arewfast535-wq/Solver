@@ -14,6 +14,12 @@
 
 ---
 
+### 2026-12-17 — Вбудоване оновлення APK через GitHub release + FileProvider
+
+- **Що:** діалог оновлення тепер завантажує release-ассет `Solver.apk` напряму в застосунок (`UpdateInstaller.kt`, `filesDir/updates`), перевіряє package/versionCode/підпис, за потреби відкриває екран дозволу «Невідомі джерела» і передає файл системному інсталятору через `FileProvider` (`${applicationId}.fileprovider`, `res/xml/file_paths.xml`). `UpdateDialog.kt` показує прогрес, нотатки й кнопки «Оновити»/«Встановити»/«Пізніше»; Telegram — другорядна кнопка «Деталі в Telegram». Перевірка оновлень — кожні 2 год (кеш `UpdateChecker`), повторюється на `ON_RESUME`; банер «Оновити» одразу стартує завантаження.
+- **Чому:** власник хотів прибрати необхідність ходити в Telegram-канал заради кожного дрібного багфіксу. Варіант із власним endpoint відкладено як зайвий сервер; GitHub release уже має потрібний ассет і версію. Тиха установка на Android без root неможлива, тому залишається одне системне підтвердження; перевірка підпису й versionCode не дає встановити чужий/старіший APK, а `usesCleartextTraffic=true` увімкнено лише в debug-маніфесті для локального тестування.
+- **Де:** `app/src/main/java/com/testhelper/app/{UpdateInstaller,UpdateDialog,UpdateChecker,MainActivity}.kt`, `app/src/main/AndroidManifest.xml`, `app/src/main/res/xml/file_paths.xml`, `app/src/debug/AndroidManifest.xml`, `release.ps1` (хелпер для власника: бамп версії + `assemblePublic` + опційний `gh release create` лише з явно переданими нотатками), `docs/STATE.md`. Версії не піднімали, реліз не публікували.
+
 ### 2026-12-17 — Прибрано мертву Gemini 2.5, нормалізація custom URL, дедлайн запитів
 
 - **Що:** з каталогів Android/iOS прибрано `gemini-2.5-flash-lite` (Google: `404 no longer available to new users`), збережений вибір мігрує на `gemini-3.5-flash-lite`. `OwnProviders.normalizeCustomBaseUrl` і `SettingsStore` зрізають `/chat/completions` та слеші для custom; iOS виправлено перевірку суфікса (був `slice(-16)` замість 17 символів → дублювання `/chat/completions`). Android `postOwn` обмежує OkHttp call timeout залишком 90-с дедлайну; iOS передає в `AbortController` `min(75 с, залишок)`. iOS кілька текстів через `•` перемагають один випадковий індекс; додано субскрипти/дроби/`÷` у нормалізацію; inline-опції з одним пробілом розпізнаються в «Перевір себе».

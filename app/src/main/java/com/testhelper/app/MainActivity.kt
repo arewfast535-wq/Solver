@@ -315,6 +315,7 @@ private fun HelperScreen() {
     var filmingCustom by remember { mutableStateOf(SettingsStore.filmingCustom) }
     var updateInfo by remember { mutableStateOf<UpdateChecker.Info?>(null) }
     var updateBanner by remember { mutableStateOf<UpdateChecker.Info?>(null) }
+    var updateAutoStart by remember { mutableStateOf(false) }
     var gateDecision by remember { mutableStateOf(GateChecker.cachedDecision(context)) }
     var autostartAllowed by remember { mutableStateOf(isAutostartAllowed(context)) }
 
@@ -349,6 +350,12 @@ private fun HelperScreen() {
                 // Keep the update banner honest: it may reappear after the
                 // quiet window or disappear once the user actually updates.
                 updateBanner = UpdateChecker.bannerInfo(context)
+                UpdateChecker.check(context) { info ->
+                    if (info != null) {
+                        updateInfo = info
+                        updateBanner = UpdateChecker.bannerInfo(context)
+                    }
+                }
                 // Re-check access on every return to the foreground: a ban or
                 // min-version rule applied while the app was in the background
                 // must take effect without a cold restart.
@@ -640,49 +647,22 @@ private fun HelperScreen() {
     LaunchedEffect(Unit) {
         applyAppIcon(SettingsStore.appIcon)
         updateBanner = UpdateChecker.bannerInfo(context)
-        UpdateChecker.check(context) { info ->
-            if (info != null) {
-                updateInfo = info
-                // A quiet reminder stays on Home after the dialog is closed.
-                updateBanner = UpdateChecker.bannerInfo(context)
-            }
-        }
         GateChecker.checkAsync(context) { decision ->
             gateDecision = decision
         }
     }
 
     updateInfo?.let { info ->
-        AlertDialog(
-            onDismissRequest = {
+        UpdateDialog(
+            info = info,
+            autoStart = updateAutoStart,
+            onDismiss = {
                 UpdateChecker.snooze(context, info.version)
                 updateInfo = null
+                updateAutoStart = false
                 updateBanner = UpdateChecker.bannerInfo(context)
             },
-            title = { Text("Є нова версія Solver ${info.version}") },
-            // The M3 dialog surface always comes from the dark scheme here while
-            // onSurface is the light-theme ink, so the title needs an explicit color.
-            titleContentColor = Color.White,
-            text = {
-                Box(Modifier.height(280.dp).verticalScroll(rememberScrollState())) {
-                    Text(info.notes.ifBlank { "Виправлення помилок і покращення стабільності. Подробиці — у Telegram-каналі." })
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    UpdateChecker.snooze(context, info.version)
-                    updateInfo = null
-                    updateBanner = UpdateChecker.bannerInfo(context)
-                    openUpdateChannel()
-                }) { Text("Завантажити в Telegram") }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    UpdateChecker.snooze(context, info.version)
-                    updateInfo = null
-                    updateBanner = UpdateChecker.bannerInfo(context)
-                }) { Text("Пізніше") }
-            }
+            onOpenTelegram = { openUpdateChannel() }
         )
     }
 
@@ -824,11 +804,16 @@ private fun HelperScreen() {
                         onBatteryClick = { showOemHint = true },
                         onOpenOwnKey = { screen = AppScreen.OWN_KEY },
                         updateBanner = updateBanner,
-                        onUpdateOpen = { updateBanner?.let { updateInfo = it } },
+                        onUpdateOpen = {
+                            updateBanner?.let {
+                                updateAutoStart = false
+                                updateInfo = it
+                            }
+                        },
                         onUpdateAction = {
-                            updateBanner?.let { info ->
-                                UpdateChecker.snooze(context, info.version)
-                                openUpdateChannel()
+                            updateBanner?.let {
+                                updateAutoStart = true
+                                updateInfo = it
                             }
                         },
                         onUpdateHide = {

@@ -7,11 +7,11 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
- * Checks the public GitHub repo's latest release on app entry and reports
- * whether it is newer than the installed build. Silent by design: the UI
- * (MainActivity) decides whether to show anything. Results are cached for
- * 12h so launches do not hammer the GitHub API, and a dismissed version is
- * snoozed for 48h.
+ * Checks the public GitHub repo's latest release on app entry/resume and
+ * reports whether it is newer than the installed build. Silent by design: the
+ * UI (MainActivity) decides whether to show anything. Results are cached for
+ * 2h so small bug-fix releases reach users on their next app open without
+ * hammering the GitHub API; a dismissed version is snoozed for 48h.
  *
  * The dialog and the persistent home-screen banner use the same cached
  * release but have separate dismissal state: after "Пізніше" the dialog stays
@@ -29,7 +29,7 @@ object UpdateChecker {
     private const val LATEST_RELEASE_URL =
         "https://api.github.com/repos/arewfast535-wq/Solver/releases/latest"
     private const val PREFS = "update_checker"
-    private const val CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000L
+    private const val CHECK_INTERVAL_MS = 2 * 60 * 60 * 1000L
     private const val SNOOZE_MS = 48 * 60 * 60 * 1000L
 
     // The banner is a quiet reminder after "Пізніше": it stays on the home
@@ -166,7 +166,7 @@ object UpdateChecker {
                                 version = tag.trimStart('v', 'V'),
                                 title = root.optString("name", "").trim(),
                                 notes = root.optString("body", "").trim().take(4000),
-                                apkUrl = apkUrl
+                                apkUrl = apkUrl.ifBlank { BuildConfig.UPDATE_APK_URL }
                             )
                         }
                     }
