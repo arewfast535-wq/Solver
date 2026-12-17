@@ -94,7 +94,8 @@
     return 74;
   }
 
-  var LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+  var LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+  var CYRILLIC_LETTERS = ['А', 'Б', 'В', 'Г', 'Д', 'Е', 'Є', 'Ж', 'З', 'И', 'І', 'Ї', 'Й', 'К', 'Л', 'М', 'Н', 'О', 'П', 'Р', 'С', 'Т', 'У', 'Ф', 'Х', 'Ц', 'Ч', 'Ш', 'Щ', 'Ь', 'Ю', 'Я'];
 
   var btn, label, answerDetail, busy = false, gateBusy = false, revertTimer = null;
   var SOLVER_UI_SELECTOR = '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-toast,#solver-blocked-notice';
@@ -1004,7 +1005,7 @@
     var patterns = [
       /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i,
       /retry in (\d+(?:\.\d+)?)s/i,
-      /"retry_after"\s*:\s*(\d+)/i
+      /"retry_after"\s*:\s*"?(\d+(?:\.\d+)?)"?/i
     ];
     for (var i = 0; i < patterns.length; i++) {
       var m = s.match(patterns[i]);
@@ -1013,11 +1014,52 @@
         if (sec > 0) return Math.round(sec * 1000);
       }
     }
+    // Groq style: "Please try again in 11m10.0319s." / "2m45.888s" / "1h2m3s".
+    var dur = s.match(/(?:try again|retry) in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m(?:in)?)?\s*(?:(\d+(?:\.\d+)?)\s*s)?/i);
+    if (dur) {
+      var h = parseFloat(dur[1] || '0') || 0;
+      var mm = parseFloat(dur[2] || '0') || 0;
+      var ss = parseFloat(dur[3] || '0') || 0;
+      var total = h * 3600 + mm * 60 + ss;
+      if (total > 0) return Math.round(total * 1000);
+    }
     return 0;
   }
   function retryAfterFromHeader(v) {
-    var n = parseInt(String(v || '').trim(), 10);
-    return n > 0 ? n * 1000 : 0;
+    var s = String(v || '').trim();
+    if (!s) return 0;
+    var n = parseFloat(s);
+    if (isFinite(n) && n > 0) return Math.round(n * 1000);
+    var dateMs = Date.parse(s);
+    if (!isNaN(dateMs) && dateMs > Date.now()) return dateMs - Date.now();
+    return 0;
+  }
+  function resetFromHeader(v) {
+    var s = String(v || '').trim();
+    if (!s) return 0;
+    var n = parseFloat(s);
+    if (!isFinite(n) || n <= 0) return 0;
+    // Epoch values below 10^12 are seconds, above are milliseconds.
+    var ms = n < 1e12 ? n * 1000 : n;
+    var delta = ms - Date.now();
+    return delta > 0 ? Math.min(delta, 24 * 60 * 60 * 1000) : 0;
+  }
+  function pauseForRateLimit(prov, headers, rawText, fallbackMsg) {
+    var retryMs = 0;
+    if (headers && headers.get) {
+      retryMs = retryAfterFromHeader(headers.get('retry-after')) ||
+        resetFromHeader(headers.get('x-ratelimit-reset')) ||
+        resetFromHeader(headers.get('x-rate-limit-reset'));
+    }
+    if (retryMs <= 0) retryMs = retryDelayFromBody(rawText);
+    if (retryMs <= 0) {
+      var dailyHint = /free[-_ ]models?[-_ ]per[-_ ]day|per[-_ ]day|daily|requests? per day|quota exceeded/i.test(String(rawText || ''));
+      var nextReset = nextResetMs(prov);
+      if (dailyHint && nextReset > Date.now()) retryMs = nextReset - Date.now();
+      else retryMs = 60 * 1000;
+    }
+    retryMs = Math.max(1000, Math.min(retryMs, 24 * 60 * 60 * 1000));
+    return { ms: retryMs, until: Date.now() + retryMs };
   }
 
   // --- OpenRouter live free quota (GET /api/v1/key -> free_model_daily_requests) ---
@@ -1058,14 +1100,26 @@
 
   function buildMessages(question, optionTexts, text) {
     var system =
-      'You are a precise quiz solver. The user sends a question extracted from a test web page, ' +
-      'plus the list of visible options in order. Reply with ONE JSON object only, no markdown: ' +
-      '{"index":0,"indexes":[0],"letters":["A"],"letter":"A","text":"exact correct answer text","confidence":0.9,"needs_search":false,"search_query":""}. ' +
-      'index is the 0-based position of the first correct option, or -1 if there are no options / a typed answer is needed. ' +
-      'letter is A for index 0, B for 1, C for 2, D for 3 (continue E,F,G,H). ' +
-      'text is the exact correct answer text as shown in the options, or the text to type for open questions. ' +
-      'Copy option texts EXACTLY. If SEVERAL options are correct, return indexes with ALL correct positions, letters with ALL their letters, and text with ALL correct texts joined by " • ". ' +
-      'For matching tasks return every pair in text like "1-В. Листя • 2-А. Море". ' +
+      'You are an expert Ukrainian school tutor and a precise quiz solver. The user sends a question extracted from a test web page, plus all visible options in order. ' +
+      'Reply with ONE valid JSON object only, no markdown, no text outside JSON. Your entire reply MUST start with { and end with }; never write analysis before or after the JSON — put the short solution inside the "solution" field. Put "solution" FIRST, then the answer fields: ' +
+      '{"solution":"step-by-step solution","index":0,"indexes":[0],"letters":["A"],"letter":"A","text":"exact correct answer text","confidence":0.9,"explanation":"one short sentence","needs_search":false,"search_query":""}. ' +
+      'STEP 1 — Read the question and EVERY option carefully, including signs, exponents, fractions, parentheses, negative numbers, decimal commas, superscripts, variables and Ukrainian letters. ' +
+      'OPTION LABELS: the "1) 2) 3)" numbers in the Options list below are ONLY list positions, NOT page labels. Look inside each option text for a visible label: letters (A/B/C or А/Б/В), digits (1, 2, 3 or 1) 2) 3) or 1. 2. 3.), or none. ' +
+      'index/indexes are 0-based positions in the option list and are the PRIMARY answer fields. Use them even when labels are unusual. ' +
+      'letter/letters must be the visible label of the chosen option(s): if options show letters, copy those letters; if options are numbered, the letter MUST be the visible number (e.g. "2"); if options have NO visible labels, use order letters A, B, C, D... (А, Б, В, Г... for Ukrainian). ' +
+      'Labels always match positions: 1st = A/А/1, 2nd = B/Б/2, 3rd = C/В/3, 4th = D/Г/4. ' +
+      'NEVER confuse an option VALUE with its label: if option "2) 4" or "2. 4" is correct, index is 1, letter is "2", text is "2) 4" (or "4" if the option text has no label). If options are bare numbers ("11", "15", "17") with no labels, keep the exact option text and use the order letter. ' +
+      'STEP 2 — Solve in "solution" first (2–6 short numbered steps; in Ukrainian if the test is Ukrainian; never guess). For math: show the actual calculation — common denominators, exponent rules (aᵐ·aⁿ=aᵐ⁺ⁿ, (aᵐ)ⁿ=aᵐⁿ, a⁻ⁿ=1/aⁿ, (a/b)⁻ⁿ=(b/a)ⁿ), simplification, solving the equation, checking the domain (denominator ≠ 0; reject extraneous roots), then substitute back and verify. Compare every option with your computed result. Checks: 5⁰=1; (−a) even power is positive; (x²−4)/(x−2)=0 has only ONE root x=−2; 0,00072=7,2·10⁻⁴; 45 600=4,56·10⁴. ' +
+      'For Ukrainian language: apply the exact rule and check EVERY word in EVERY option. Apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об\'єм, подвір\'я, в\'ялий, бур\'як, комп\'ютер, черв\'як, з\'їсти, під\'їхати, роз\'яснення; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути). Soft sign ь (більярд, сільський, близько, льон, сьогодні; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик). Doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя, ніччю; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). Watch straight-quote traps: осв"ячений, рив"єра, прем"єра are wrong; check each word separately. ' +
+      'For facts/literature/history: identify the exact work/event and verify that similar options are not traps. ' +
+      'STEP 3 — Answer fields. In a multiple-choice test there is always at least one correct option: never return empty indexes or say none is correct. ' +
+      'DEFAULT TO SINGLE CHOICE: unless the question explicitly says several answers are correct ("кілька правильних відповідей", "оберіть усі", "select all"), return exactly ONE index/indexes. ' +
+      'If SEVERAL options are correct, return ALL correct 0-based positions in indexes, ALL their visible labels in letters, and ALL exact option texts in text joined by " • ". ' +
+      'text is the exact correct option text as shown (including its visible label if shown), or the typed answer for open questions. ' +
+      'For matching tasks return indexes if possible, or put every pair in text like "1-В. Листя • 2-А. Море" with letters like ["1-В","2-А"]; index may be -1. ' +
+      'For typed/open questions index is -1 and text is the answer to type. ' +
+      'confidence: 0.98–1.0 only for a fully verified unambiguous answer; 0.70–0.85 with any doubt; 0.50–0.69 when guessing. ' +
+      'needs_search: true only for a genuinely uncertain factual detail (not math); then search_query is one short self-contained query, otherwise false and "". ' +
       'For any other task type do your best instead of refusing.';
     try {
       var tlvl = thinkingLevel();
@@ -1075,7 +1129,7 @@
     var userLines = [];
     if (question) userLines.push('Question: ' + question);
     if (optionTexts.length) {
-      userLines.push('Options in order:');
+      userLines.push('Options in order (numbers below are list positions only; visible labels, if any, are inside each option text):');
       optionTexts.forEach(function (o, i) { userLines.push((i + 1) + ') ' + o); });
     }
     if (text) userLines.push('\nPage text (context):\n' + String(text).slice(0, 2500));
@@ -1086,50 +1140,638 @@
     ];
   }
 
-  function parseModelJson(raw) {
-    var cleaned = String(raw || '').replace(/```json/gi, '').replace(/```/g, '').trim();
-    var start = cleaned.indexOf('{');
-    var end = cleaned.lastIndexOf('}');
-    if (start < 0 || end <= start) return null;
-    try { return JSON.parse(cleaned.slice(start, end + 1)); } catch (e) { return null; }
+  function repairJsonEscapes(raw) {
+    var s = String(raw || '');
+    var out = '';
+    var inString = false;
+    for (var i = 0; i < s.length; i++) {
+      var c = s[i];
+      if (!inString) {
+        out += c;
+        if (c === '"') inString = true;
+        continue;
+      }
+      if (c === '"') { out += c; inString = false; continue; }
+      if (c === '\\') {
+        if (i + 1 >= s.length) { out += '\\\\'; continue; }
+        var next = s[i + 1];
+        if (next === '"' || next === '\\' || next === '/' || next === 'b' || next === 'f' || next === 'n' || next === 'r' || next === 't') {
+          out += '\\' + next; i++; continue;
+        }
+        if (next === 'u' && i + 5 < s.length && /^[0-9a-fA-F]{4}$/.test(s.slice(i + 2, i + 6))) {
+          out += '\\u' + s.slice(i + 2, i + 6); i += 5; continue;
+        }
+        out += '\\\\'; continue;
+      }
+      // Raw control characters (newlines/tabs) inside strings are invalid
+      // JSON but models emit them often, especially in "solution".
+      if (c === '\n') { out += '\\n'; continue; }
+      if (c === '\r') { out += '\\r'; continue; }
+      if (c === '\t') { out += '\\t'; continue; }
+      var code = c.charCodeAt(0);
+      if (code < 0x20) {
+        out += '\\u' + ('0000' + code.toString(16)).slice(-4);
+        continue;
+      }
+      out += c;
+    }
+    return out;
   }
 
-  function normalizeAnswer(answer, optionTexts) {
+  function stripTrailingCommas(s) {
+    var src = String(s || '');
+    var out = '';
+    var inString = false, escaped = false;
+    for (var i = 0; i < src.length; i++) {
+      var c = src[i];
+      if (inString) {
+        out += c;
+        if (escaped) escaped = false;
+        else if (c === '\\') escaped = true;
+        else if (c === '"') inString = false;
+        continue;
+      }
+      if (c === '"') { inString = true; out += c; continue; }
+      if (c === ',') {
+        var j = i + 1;
+        while (j < src.length && /\s/.test(src[j])) j++;
+        if (src[j] === '}' || src[j] === ']') continue;
+      }
+      out += c;
+    }
+    return out;
+  }
+
+  function looksLikeNextKeyJS(s, closeIdx) {
+    var j = closeIdx + 1;
+    while (j < s.length && /\s/.test(s[j])) j++;
+    if (j >= s.length || s[j] !== ',') return false;
+    j++;
+    while (j < s.length && /\s/.test(s[j])) j++;
+    if (j >= s.length || s[j] !== '"') return false;
+    j++;
+    while (j < s.length && s[j] !== '"') {
+      if (s[j] === '\\') j++;
+      j++;
+    }
+    if (j >= s.length) return false;
+    j++;
+    while (j < s.length && /\s/.test(s[j])) j++;
+    return j < s.length && s[j] === ':';
+  }
+
+  function repairStrayBraces(s) {
+    var src = String(s || '');
+    var out = '';
+    var depth = 0, inString = false, escaped = false;
+    for (var i = 0; i < src.length; i++) {
+      var c = src[i];
+      if (inString) {
+        out += c;
+        if (escaped) escaped = false;
+        else if (c === '\\') escaped = true;
+        else if (c === '"') inString = false;
+        continue;
+      }
+      if (c === '"') { inString = true; out += c; continue; }
+      if (c === '{') { depth++; out += c; continue; }
+      if (c === '}') {
+        if (depth === 1 && looksLikeNextKeyJS(src, i)) continue;
+        depth--;
+        out += c;
+        continue;
+      }
+      out += c;
+    }
+    return out;
+  }
+
+  function balancedJsonAt(cleaned, start) {
+    var depth = 0, inString = false, escaped = false;
+    for (var i = start; i < cleaned.length; i++) {
+      var c = cleaned[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (c === '\\') escaped = true;
+        else if (c === '"') inString = false;
+      } else if (c === '"') {
+        inString = true;
+      } else if (c === '{') {
+        depth++;
+      } else if (c === '}') {
+        if (depth === 1 && looksLikeNextKeyJS(cleaned, i)) continue;
+        depth--;
+        if (depth === 0) return cleaned.slice(start, i + 1);
+      }
+    }
+    return null;
+  }
+
+  function repairJsonSyntax(raw) {
+    var s = String(raw || '');
+    s = s.replace(/(\\n|\n)\s*([A-Za-z_][A-Za-z0-9_]*)"\s*:/g, function (m, a, b) {
+      return a + '","' + b + '":';
+    });
+    var out = '';
+    var inString = false, escaped = false;
+    for (var i = 0; i < s.length; i++) {
+      var c = s[i];
+      if (inString) {
+        out += c;
+        if (escaped) escaped = false;
+        else if (c === '\\') escaped = true;
+        else if (c === '"') inString = false;
+        continue;
+      }
+      if (c === '"') { inString = true; out += c; continue; }
+      if (/[A-Za-z_]/.test(c)) {
+        var p = out.length - 1;
+        while (p >= 0 && /\s/.test(out[p])) p--;
+        if (p < 0 || out[p] === '{' || out[p] === ',') {
+          var k = i + 1;
+          while (k < s.length && /[A-Za-z0-9_]/.test(s[k])) k++;
+          var m = k;
+          while (m < s.length && /\s/.test(s[m])) m++;
+          if (m < s.length && s[m] === ':') {
+            out += '"' + s.slice(i, k) + '"';
+            i = k - 1;
+            continue;
+          }
+        }
+      }
+      out += c;
+    }
+    return out.replace(/([,{]\s*)"[^"]*"\s*:\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*:/g, '$1"$2":');
+  }
+
+  function tryParseJsonCandidate(cand, list) {
+    try { list.push(JSON.parse(cand)); return; } catch (e) {}
+    var repaired = repairJsonEscapes(cand);
+    try { list.push(JSON.parse(repaired)); return; } catch (e2) {}
+    var noStray = stripTrailingCommas(repairStrayBraces(repaired));
+    try { list.push(JSON.parse(noStray)); return; } catch (e3) {}
+    try { list.push(JSON.parse(repairJsonSyntax(noStray))); } catch (e4) {}
+  }
+
+  function modelAnswerScore(o) {
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return -1;
+    var score = 0;
+    if (o.answers !== undefined) score += 6;
+    if (o.options !== undefined) score += 5;
+    if (o.question !== undefined || o.q !== undefined) score += 3;
+    if (o.indexes !== undefined || o.index !== undefined || o.answer_index !== undefined || o.correct_index !== undefined) score += 3;
+    if (o.letter !== undefined || o.letters !== undefined) score += 2;
+    if (o.text !== undefined || o.correct_answer !== undefined || o.answer !== undefined) score += 1;
+    return score;
+  }
+
+  function parseModelJson(raw) {
+    var cleaned = String(raw || '').replace(/```json/gi, '').replace(/```/g, '').trim();
+    var candidates = [];
+    var from = 0;
+    while (from < cleaned.length) {
+      var start = cleaned.indexOf('{', from);
+      if (start < 0) break;
+      var cand = balancedJsonAt(cleaned, start);
+      if (cand) tryParseJsonCandidate(cand, candidates);
+      from = start + 1;
+    }
+    if (!candidates.length) {
+      var s = cleaned.indexOf('{'), e = cleaned.lastIndexOf('}');
+      if (s >= 0 && e > s) tryParseJsonCandidate(cleaned.slice(s, e + 1), candidates);
+    }
+    if (!candidates.length) return null;
+    var best = null, bestScore = -1;
+    for (var i = 0; i < candidates.length; i++) {
+      var o = candidates[i];
+      var sc = modelAnswerScore(o);
+      if (sc >= bestScore) { bestScore = sc; best = o; }
+    }
+    return bestScore >= 2 ? best : candidates[0];
+  }
+
+  // --- Option label detection (letters, Ukrainian letters, digits 1..N) ---
+  var NUM_LABEL_PATTERNS = [
+    /^\s*[\(\[]?(\d{1,2})[\)\]]\s*[:.\-–—]?\s*(.+)$/,
+    /^\s*(\d{1,2})\.(?!\d)\s*(.+)$/,
+    /^\s*(\d{1,2})\s+[-–—]\s+(.+)$/,
+    /^\s*(\d{1,2})\s*:\s*(.+)$/
+  ];
+  var LET_LABEL_PATTERNS = [
+    /^\s*[\(\[]([A-Za-zА-Яа-яІЇЄҐіїєґ])[\)\]]\s*(.+)$/,
+    /^\s*([A-Za-zА-Яа-яІЇЄҐіїєґ])\s*[\)\].:\-–—]\s*(.+)$/,
+    /^\s*([A-Za-zА-Яа-яІЇЄҐіїєґ])\s+(.+)$/
+  ];
+
+  function numericLabelCandidate(text) {
+    var t = String(text == null ? '' : text).trim();
+    for (var i = 0; i < NUM_LABEL_PATTERNS.length; i++) {
+      var m = t.match(NUM_LABEL_PATTERNS[i]);
+      if (!m) continue;
+      var rest = String(m[2] || '').trim();
+      if (!rest) continue;
+      return { label: String(parseInt(m[1], 10)), rest: rest, kind: 'numeric' };
+    }
+    return null;
+  }
+  function letterLabelCandidate(text) {
+    var t = String(text == null ? '' : text).trim();
+    for (var i = 0; i < LET_LABEL_PATTERNS.length; i++) {
+      var m = t.match(LET_LABEL_PATTERNS[i]);
+      if (!m) continue;
+      var rest = String(m[2] || '').trim();
+      if (!rest) continue;
+      var label = String(m[1]).toUpperCase();
+      var kind = /[\u0400-\u04FF]/.test(label) ? 'cyrillic' : 'latin';
+      return { label: label, rest: rest, kind: kind };
+    }
+    return null;
+  }
+  var CYRILLIC_ORDER_FULL = 'АБВГҐДЕЄЖЗИІЇЙКЛМНОПРСТУФХЦЧШЩЬЮЯ';
+  var CYR_TO_LATIN_LABEL = { 'А': 'A', 'В': 'B', 'С': 'C', 'Е': 'E', 'Н': 'H', 'І': 'I', 'К': 'K', 'М': 'M', 'О': 'O', 'Р': 'P', 'Т': 'T', 'Х': 'X', 'У': 'Y' };
+  var LATIN_TO_CYR_LABEL = { 'A': 'А', 'B': 'В', 'C': 'С', 'E': 'Е', 'H': 'Н', 'I': 'І', 'K': 'К', 'M': 'М', 'O': 'О', 'P': 'Р', 'T': 'Т', 'X': 'Х', 'Y': 'У' };
+  function toLatinLabelJS(ch) {
+    if (/^[A-Z]$/.test(ch)) return ch;
+    return CYR_TO_LATIN_LABEL[ch] || '';
+  }
+  function toCyrillicLabelJS(ch) {
+    if (/^[\u0400-\u04FF]$/.test(ch)) return ch;
+    return LATIN_TO_CYR_LABEL[ch] || '';
+  }
+  function inferOptionLabels(options) {
+    var clean = (options || []).map(function (o) { return String(o == null ? '' : o).trim(); });
+    if (!clean.length) return { style: 'none', labels: [] };
+    var n = clean.length;
+    var nums = clean.map(numericLabelCandidate);
+    var okNum = true;
+    for (var i = 0; i < n; i++) {
+      if (!nums[i] || nums[i].kind !== 'numeric' || nums[i].label !== String(i + 1)) { okNum = false; break; }
+    }
+    if (okNum) return { style: 'numeric', labels: nums.map(function (x) { return x.label; }) };
+    var lets = clean.map(letterLabelCandidate);
+    if (lets.every(function (x) { return !!x; })) {
+      var latin = lets.map(function (x) { return toLatinLabelJS(x.label); });
+      if (latin.every(function (ch, i) { return ch && ch === LETTERS[i]; })) {
+        return { style: 'latin', labels: latin };
+      }
+      var cyr = lets.map(function (x) { return toCyrillicLabelJS(x.label); });
+      if (cyr.every(function (ch) { return !!ch; })) {
+        var school = cyr.every(function (ch, i) { return ch === CYRILLIC_LETTERS[i]; });
+        var fullOk = cyr[0] === 'А';
+        var prevCyr = -1;
+        for (var ca = 0; ca < n; ca++) {
+          var ci = CYRILLIC_ORDER_FULL.indexOf(cyr[ca]);
+          if (ci <= prevCyr) { fullOk = false; break; }
+          prevCyr = ci;
+        }
+        if (school || fullOk) return { style: 'cyrillic', labels: cyr };
+      }
+    }
+    return { style: 'none', labels: [] };
+  }
+  function stripLeadingLabel(text) {
+    var s = String(text == null ? '' : text).trim();
+    var c = numericLabelCandidate(s);
+    if (c && c.rest) return c.rest;
+    c = letterLabelCandidate(s);
+    if (c && c.rest) return c.rest;
+    return s;
+  }
+  function labelForIndexJS(index, info, cyrillicContext) {
+    if (index < 0) return '';
+    if (info && info.labels && info.labels[index]) return info.labels[index];
+    var alphabet = cyrillicContext ? CYRILLIC_LETTERS : LETTERS;
+    return alphabet[index] || String(index + 1);
+  }
+  function uniqueNonBlank(list) {
+    var out = [];
+    (list || []).forEach(function (x) {
+      var s = String(x == null ? '' : x);
+      if (s && out.indexOf(s) < 0) out.push(s);
+    });
+    return out;
+  }
+  var MATCH_HOMOGLYPHS = {
+    'а': 'a', 'в': 'b', 'е': 'e', 'к': 'k', 'м': 'm', 'н': 'h', 'о': 'o', 'р': 'p',
+    'с': 'c', 'т': 't', 'х': 'x', 'у': 'y', 'і': 'i'
+  };
+  function normalizeMatchText(raw) {
+    var s = String(raw == null ? '' : raw).trim().toLowerCase()
+      .replace(/[“”„‟ʼ’`«»]/g, "'")
+      .replace(/[−–—]/g, '-')
+      .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]/g, function (ch) { return String('0123456789'['⁰¹²³⁴⁵⁶⁷⁸⁹'.indexOf(ch)]); })
+      .replace(/⁻/g, '-').replace(/⁺/g, '+')
+      .replace(/[·⋅×]/g, '*')
+      .replace(/\^/g, '')
+      .replace(/(\d),(\d)/g, '$1.$2')
+      .replace(/\u00a0/g, ' ');
+    s = s.replace(/[авекмнорстухі]/g, function (ch) { return MATCH_HOMOGLYPHS[ch] || ch; });
+    return s.replace(/\s+/g, ' ')
+      .replace(/[.;]+$/, '').trim();
+  }
+  function compactMatchText(s) { return String(s || '').replace(/\s+/g, ''); }
+
+  function matchOptionIndexesJS(text, options) {
+    var answer = normalizeMatchText(text);
+    if (!answer) return [];
+    var answerStripped = normalizeMatchText(stripLeadingLabel(text));
+    var answerVariants = uniqueNonBlank([answer, answerStripped]);
+    var answerCompact = uniqueNonBlank(answerVariants.map(compactMatchText));
+    var optionVariants = options.map(function (opt) {
+      return uniqueNonBlank([normalizeMatchText(opt), normalizeMatchText(stripLeadingLabel(opt))]);
+    });
+    var optionCompact = optionVariants.map(function (list) {
+      return uniqueNonBlank(list.map(compactMatchText));
+    });
+    var exact = [];
+    for (var i = 0; i < options.length; i++) {
+      var hit = optionVariants[i].some(function (v) { return answerVariants.indexOf(v) >= 0; }) ||
+        optionCompact[i].some(function (v) { return answerCompact.indexOf(v) >= 0; });
+      if (hit) exact.push(i);
+    }
+    if (exact.length) {
+      var best = exact.filter(function (i) {
+        var os = normalizeMatchText(stripLeadingLabel(options[i]));
+        return os && os === answerStripped;
+      });
+      return best.length ? best : exact;
+    }
+    var bestIdx = -1, bestScore = -1;
+    for (var j = 0; j < options.length; j++) {
+      var local = -1;
+      for (var a = 0; a < optionVariants[j].length; a++) {
+        for (var b = 0; b < answerVariants.length; b++) {
+          var ov = optionVariants[j][a], av = answerVariants[b];
+          if (ov.length >= 3 && av.length >= 3 && (ov.indexOf(av) >= 0 || av.indexOf(ov) >= 0)) {
+            local = Math.max(local, Math.min(ov.length, av.length));
+          }
+        }
+      }
+      if (local > bestScore) { bestScore = local; bestIdx = j; }
+    }
+    return bestIdx >= 0 ? [bestIdx] : [];
+  }
+
+  function resolveLetterToLabelJS(rawLetter, options, info, cyrillicContext) {
+    var raw = String(rawLetter == null ? '' : rawLetter).trim()
+      .replace(/^[\s"'`(\[]+/, '').replace(/[\s"'`)\].:]+$/, '');
+    if (!raw) return '';
+    for (var i = 0; i < info.labels.length; i++) {
+      if (info.labels[i].toLowerCase() === raw.toLowerCase()) return info.labels[i];
+    }
+    if (info.style === 'latin' && raw.length === 1) {
+      var mappedLatin = toLatinLabelJS(raw.toUpperCase());
+      if (mappedLatin) {
+        for (var mi = 0; mi < info.labels.length; mi++) {
+          if (info.labels[mi] === mappedLatin) return info.labels[mi];
+        }
+      }
+    }
+    if (/^\d+$/.test(raw)) {
+      var num = parseInt(raw, 10);
+      if (num >= 1 && num <= options.length) return labelForIndexJS(num - 1, info, cyrillicContext);
+    }
+    if (raw.length === 1) {
+      var ch = raw.toUpperCase();
+      var idx = LETTERS.indexOf(ch);
+      if (idx < 0) idx = CYRILLIC_LETTERS.indexOf(ch);
+      if (idx < 0 && ch === 'Ґ') idx = 4;
+      if (idx >= 0 && idx < options.length) return labelForIndexJS(idx, info, cyrillicContext);
+    }
+    var pair = raw.match(/^(\d+)\s*[-–—]\s*(.+)$/);
+    if (pair) {
+      var mapped = resolveLetterToLabelJS(pair[2].trim(), options, info, cyrillicContext);
+      if (mapped) return pair[1] + '-' + mapped;
+    }
+    return raw;
+  }
+
+  function toJoinedText(v) {
+    if (v == null) return '';
+    if (Array.isArray(v)) {
+      return v.map(function (x) {
+        if (x && typeof x === 'object') return String(x.text != null ? x.text : (x.answer != null ? x.answer : ''));
+        return String(x == null ? '' : x);
+      }).filter(Boolean).join(' • ');
+    }
+    if (typeof v === 'object') return String(v.text != null ? v.text : (v.answer != null ? v.answer : ''));
+    return String(v);
+  }
+
+  function normalizeAnswer(answer, optionTexts, questionText) {
     if (!answer) return null;
+    if (typeof answer === 'string' || typeof answer === 'number') answer = { text: String(answer) };
+    if (Array.isArray(answer)) answer = { answers: answer };
+    if (typeof answer !== 'object') return null;
+
+    // Tolerate nested shapes: {"answer":{...}}, {"answer":"..."},
+    // {"correct_answer":"..."}, {"answers":[...]} at top level.
+    if (answer.answer && typeof answer.answer === 'object' && !Array.isArray(answer.answer) &&
+        answer.index === undefined && !Array.isArray(answer.indexes) &&
+        answer.text === undefined && answer.letter === undefined && !Array.isArray(answer.letters)) {
+      var mergedObj = {};
+      Object.keys(answer).forEach(function (k) { mergedObj[k] = answer[k]; });
+      Object.keys(answer.answer).forEach(function (k) { if (mergedObj[k] === undefined) mergedObj[k] = answer.answer[k]; });
+      answer = mergedObj;
+    }
+    if ((answer.text === undefined || answer.text === null || answer.text === '') &&
+        answer.answer !== undefined && (typeof answer.answer === 'string' || typeof answer.answer === 'number')) {
+      answer = Object.assign({}, answer, { text: String(answer.answer) });
+    }
+    if ((answer.text === undefined || answer.text === null || answer.text === '') &&
+        answer.correct_answer !== undefined && typeof answer.correct_answer !== 'object') {
+      answer = Object.assign({}, answer, { text: String(answer.correct_answer) });
+    }
+    if (Array.isArray(answer.answers) && answer.answers.length &&
+        answer.index === undefined && !Array.isArray(answer.indexes) &&
+        (answer.text === undefined || answer.text === '') &&
+        (answer.letter === undefined || answer.letter === '') &&
+        (!Array.isArray(answer.letters) || !answer.letters.length)) {
+      var nestedAnswers = answer.answers.map(function (x) {
+        if (x && typeof x === 'object') return x;
+        if (x === null || x === undefined) return null;
+        return { text: String(x) };
+      }).filter(Boolean);
+      if (nestedAnswers.length) {
+        var merged = {};
+        Object.keys(answer).forEach(function (k) { merged[k] = answer[k]; });
+        var nestedIndexes = [];
+        nestedAnswers.forEach(function (n) {
+          if (Array.isArray(n.indexes)) n.indexes.forEach(function (x) { nestedIndexes.push(x); });
+          else if (n.index !== undefined) nestedIndexes.push(n.index);
+        });
+        if (nestedIndexes.length) merged.indexes = nestedIndexes;
+        merged.answers = undefined;
+        merged.letter = nestedAnswers.map(function (n) {
+          if (Array.isArray(n.letters) && n.letters.length) return n.letters.join(', ');
+          return n.letter != null ? String(n.letter) : '';
+        }).filter(Boolean).join(', ');
+        merged.letters = undefined;
+        merged.text = nestedAnswers.map(function (n) {
+          return toJoinedText(n.text != null ? n.text : (n.correct_answer != null ? n.correct_answer : n.answer));
+        }).filter(Boolean).join(' • ');
+        answer = merged;
+      }
+    }
+
+    if (Array.isArray(answer.indexes) && answer.indexes.length) {
+      answer = Object.assign({}, answer, {
+        indexes: answer.indexes.map(function (x) { return x; })
+      });
+    }
+
+    var modelOptions = [];
+    if (Array.isArray(answer.options)) {
+      answer.options.forEach(function (o) {
+        if (o && typeof o === 'object') {
+          var ot = o.text != null ? o.text : (o.label != null ? o.label : o.value);
+          if (ot != null && String(ot).trim()) modelOptions.push(String(ot).trim());
+        } else if (o != null && String(o).trim()) {
+          modelOptions.push(String(o).trim());
+        }
+      });
+    }
+    var options = ((Array.isArray(optionTexts) && optionTexts.length ? optionTexts : modelOptions) || [])
+      .map(function (o) { return String(o == null ? '' : o); });
+    var info = inferOptionLabels(options);
+    var cyrillicContext;
+    if (info.style === 'cyrillic') cyrillicContext = true;
+    else if (info.style === 'latin' || info.style === 'numeric') cyrillicContext = false;
+    else {
+      var allText = options.join(' ') + ' ' + String(questionText == null ? '' : questionText);
+      cyrillicContext = /[\u0400-\u04FF]/.test(allText);
+    }
+
     var indexes = [];
-    if (Array.isArray(answer.indexes)) {
-      indexes = answer.indexes.filter(function (i) {
-        return Number.isInteger(i) && i >= 0 && i < optionTexts.length;
+    function pushIdx(v) {
+      if (typeof v === 'string' && /^\s*\d+\s*$/.test(v)) v = parseInt(v, 10);
+      if (typeof v === 'string' && /^\s*\d+(?:\s*[,;]\s*\d+)+\s*$/.test(v)) {
+        v.split(/[,;]/).forEach(pushIdx);
+        return;
+      }
+      if (typeof v === 'number' && isFinite(v)) v = Math.trunc(v);
+      if (Number.isInteger(v) && v >= 0 && v < options.length && indexes.indexOf(v) < 0) indexes.push(v);
+    }
+    if (Array.isArray(answer.indexes)) answer.indexes.forEach(pushIdx);
+    else if (answer.indexes !== undefined && typeof answer.indexes !== 'number') pushIdx(answer.indexes);
+    if (!indexes.length && answer.index !== undefined) {
+      if (Array.isArray(answer.index)) answer.index.forEach(pushIdx); else pushIdx(answer.index);
+    }
+    if (!indexes.length) {
+      ['answer_index', 'correct_index', 'option_index', 'correctIndex', 'optionIndex'].forEach(function (k) {
+        if (!indexes.length && answer[k] !== undefined) pushIdx(answer[k]);
       });
     }
-    if (!indexes.length && typeof answer.index === 'number' && answer.index >= 0 && answer.index < optionTexts.length) {
-      indexes = [answer.index];
+
+    var rawText = answer.text !== undefined && answer.text !== null
+      ? toJoinedText(answer.text)
+      : (answer.answer_text !== undefined && answer.answer_text !== null ? toJoinedText(answer.answer_text) : '');
+
+    if (!indexes.length && rawText) {
+      var parts = rawText.split(/\s*(?:•|;|\n)\s*/).map(function (s) { return s.trim(); }).filter(Boolean);
+      if (parts.length > 1) {
+        var matchedParts = parts.map(function (p) {
+          var m = matchOptionIndexesJS(p, options);
+          return m.length ? m[0] : -1;
+        });
+        var distinctParts = {};
+        var allMatched = matchedParts.every(function (x) {
+          if (x < 0 || distinctParts[x]) return false;
+          distinctParts[x] = 1;
+          return true;
+        });
+        if (allMatched) indexes = matchedParts;
+      }
+      if (!indexes.length) {
+        var byText = matchOptionIndexesJS(rawText, options);
+        if (byText.length) indexes = [byText[0]];
+      }
     }
-    if (!indexes.length && answer.text) {
-      var want = normalize(answer.text).toLowerCase();
-      var byText = -1;
-      optionTexts.forEach(function (o, i) {
-        if (normalize(o).toLowerCase() === want && byText < 0) byText = i;
+
+    var rawLetters = [];
+    if (Array.isArray(answer.letters) && answer.letters.length) {
+      answer.letters.forEach(function (l) {
+        if (l != null && String(l).trim()) rawLetters.push(String(l).trim());
       });
-      if (byText >= 0) indexes = [byText];
+    } else if (typeof answer.letters === 'string' && answer.letters.trim()) {
+      rawLetters = answer.letters.trim().split(/[\s,;]+/).filter(Boolean);
     }
+    var rawLetterSingle = '';
+    if (answer.letter !== undefined && answer.letter !== null) {
+      if (Array.isArray(answer.letter)) {
+        answer.letter.forEach(function (l) { if (l != null && String(l).trim()) rawLetters.push(String(l).trim()); });
+      } else {
+        rawLetterSingle = String(answer.letter).trim();
+      }
+    }
+    if (!rawLetters.length && rawLetterSingle) {
+      var splitLetters = rawLetterSingle.split(/[\s,;]+/).filter(Boolean);
+      // "AB"/"АБ" without separators = list of letters.
+      if (splitLetters.length === 1 && /^[A-Za-zА-Яа-яІЇЄҐіїєґ]{2,}$/.test(splitLetters[0])) {
+        splitLetters = splitLetters[0].split('');
+      }
+      rawLetters = splitLetters;
+    }
+    var rawLetterCombined = rawLetterSingle ||
+      (rawLetters.length ? rawLetters.join(', ') : '');
+
+    if (!indexes.length && rawLetters.length) {
+      var mappedIdx = [];
+      rawLetters.forEach(function (l) {
+        var lab = resolveLetterToLabelJS(l, options, info, cyrillicContext);
+        var ix = -1;
+        for (var k = 0; k < info.labels.length; k++) {
+          if (info.labels[k].toLowerCase() === String(lab).toLowerCase()) { ix = k; break; }
+        }
+        if (ix < 0 && /^\d+$/.test(String(lab))) {
+          var n = parseInt(lab, 10);
+          if (n >= 1 && n <= options.length) ix = n - 1;
+        }
+        if (ix < 0 && String(lab).length === 1) {
+          var u = String(lab).toUpperCase();
+          var li = LETTERS.indexOf(u);
+          if (li < 0) li = CYRILLIC_LETTERS.indexOf(u);
+          if (li < 0 && u === 'Ґ') li = 4;
+          if (li >= 0 && li < options.length) ix = li;
+        }
+        if (ix >= 0 && mappedIdx.indexOf(ix) < 0) mappedIdx.push(ix);
+      });
+      if (mappedIdx.length) indexes = mappedIdx;
+    }
+
     var letterOut = '';
     var textOut = '';
+    var isPairLetter = rawLetters.length <= 1 && /^\d+\s*[-–—]\s*.+$/.test(rawLetterCombined.trim());
+    var isPairText = /^\s*\d+\s*[-–—]\s*/.test(rawText.trim());
     if (indexes.length) {
-      letterOut = indexes.map(function (i) { return LETTERS[i]; }).join(', ');
-      textOut = indexes.map(function (i) { return optionTexts[i]; }).join(' • ');
+      if (isPairLetter && isPairText && indexes.length <= 1) {
+        letterOut = resolveLetterToLabelJS(rawLetterCombined, options, info, cyrillicContext);
+        textOut = rawText.trim() || options[indexes[0]];
+      } else if (info.style === 'none' && indexes.length === 1 && rawLetters.length === 1 &&
+                 /^\d+$/.test(rawLetters[0]) && parseInt(rawLetters[0], 10) === indexes[0] + 1) {
+        letterOut = rawLetters[0];
+        textOut = options[indexes[0]];
+      } else {
+        letterOut = indexes.map(function (i) { return labelForIndexJS(i, info, cyrillicContext); }).join(', ');
+        textOut = indexes.map(function (i) { return options[i]; }).join(' • ');
+      }
     } else {
-      letterOut = Array.isArray(answer.letters) && answer.letters.length
-        ? answer.letters.join(', ')
-        : (answer.letter || '');
-      textOut = answer.text || '';
+      if (rawLetters.length) {
+        letterOut = rawLetters.map(function (x) {
+          return resolveLetterToLabelJS(x, options, info, cyrillicContext);
+        }).join(', ');
+      } else if (rawLetterCombined) {
+        letterOut = resolveLetterToLabelJS(rawLetterCombined, options, info, cyrillicContext);
+      }
+      textOut = rawText;
     }
     return {
       index: indexes.length ? indexes[0] : -1,
       indexes: indexes,
       letter: letterOut,
       text: textOut,
-      confidence: typeof answer.confidence === 'number' ? answer.confidence : 0
+      confidence: typeof answer.confidence === 'number' ? answer.confidence : (parseFloat(answer.confidence) || 0),
+      explanation: answer.explanation != null ? String(answer.explanation) : ''
     };
   }
 
@@ -1138,36 +1780,53 @@
     var curCfg = providerConfig(curProv);
     var out = [];
     var seen = {};
-    var maxCandidates = 12;
-    function add(prov, model, url) {
-      if (out.length >= maxCandidates) return;
-      if (!model || !url) return;
-      var keys = providerKeys(prov);
-      keys.forEach(function (key) {
-        if (out.length >= maxCandidates) return;
-        var id = prov + '|' + model + '|' + key;
-        if (seen[id]) return;
-        seen[id] = 1;
-        out.push({ prov: prov, cfg: { url: url, model: model }, key: key });
+    function addOne(prov, model, url, key) {
+      if (out.length >= 60) return;
+      if (!model || !url || !key) return;
+      var id = prov + '|' + model + '|' + key;
+      if (seen[id]) return;
+      seen[id] = 1;
+      out.push({ prov: prov, cfg: { url: url, model: model }, key: key });
+    }
+    // 1) Selected provider + selected model: every key first (preferred path).
+    if (curCfg.url && curCfg.model) {
+      providerKeys(curProv).forEach(function (key) {
+        addOne(curProv, curCfg.model, curCfg.url, key);
       });
     }
-    if (curCfg.url && curCfg.model) add(curProv, curCfg.model, curCfg.url);
+    // 2) Fallback models/providers are interleaved round-robin by key index so
+    //    a model/project with many rate-limited keys cannot starve the rest.
+    var buckets = [];
+    function addBucket(prov, model, url) {
+      if (!model || !url) return;
+      var keys = providerKeys(prov);
+      if (!keys.length) return;
+      buckets.push({ prov: prov, model: model, url: url, keys: keys });
+    }
     if (curProv !== 'custom' && PRESETS[curProv]) {
       presetModels(curProv).forEach(function (m) {
-        if (m.id !== curCfg.model) add(curProv, m.id, PRESETS[curProv].url);
+        if (m.id !== curCfg.model) addBucket(curProv, m.id, PRESETS[curProv].url);
       });
     }
     ['gemini', 'groq', 'openrouter'].forEach(function (p) {
       if (p === curProv || !providerKeys(p).length) return;
-      add(p, PRESETS[p].model, PRESETS[p].url);
+      addBucket(p, PRESETS[p].model, PRESETS[p].url);
       presetModels(p).forEach(function (m) {
-        if (m.id !== PRESETS[p].model) add(p, m.id, PRESETS[p].url);
+        if (m.id !== PRESETS[p].model) addBucket(p, m.id, PRESETS[p].url);
       });
     });
     if (curProv !== 'custom') {
       var cKeys = providerKeys('custom');
       var cCfg = providerConfig('custom');
-      if (cKeys.length && cCfg.model && cCfg.url) add('custom', cCfg.model, cCfg.url);
+      if (cKeys.length && cCfg.model && cCfg.url) addBucket('custom', cCfg.model, cCfg.url);
+    }
+    var maxKeys = 0;
+    buckets.forEach(function (b) { if (b.keys.length > maxKeys) maxKeys = b.keys.length; });
+    for (var ki = 0; ki < maxKeys; ki++) {
+      for (var bi = 0; bi < buckets.length; bi++) {
+        var b = buckets[bi];
+        if (b.keys[ki]) addOne(b.prov, b.model, b.url, b.keys[ki]);
+      }
     }
     return out;
   }
@@ -1194,6 +1853,7 @@
     } else if (host.indexOf('openrouter.ai') >= 0) {
       body.max_tokens = Math.max(body.max_tokens, 4000);
       body.reasoning = { effort: tp.level === 'deep' ? 'high' : 'low' };
+      if (!body.response_format) body.response_format = { type: 'json_object' };
     } else if (host.indexOf('groq.com') >= 0) {
       body.max_tokens = Math.max(body.max_tokens, 2600);
       body.reasoning_effort = 'low';
@@ -1207,11 +1867,23 @@
       headers['X-Title'] = 'Solver';
     }
     recordUsage(prov, cfg.model);
-    return fetch(url, {
+    var controller = null;
+    var timeoutId = null;
+    var fetchOptions = {
       method: 'POST',
       headers: headers,
       body: JSON.stringify(body)
-    }).then(function (r) {
+    };
+    try {
+      if (typeof AbortController !== 'undefined') {
+        controller = new AbortController();
+        fetchOptions.signal = controller.signal;
+        timeoutId = setTimeout(function () {
+          try { controller.abort(); } catch (eAbort) {}
+        }, 75000);
+      }
+    } catch (eTimeout) {}
+    var requestPromise = fetch(url, fetchOptions).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
         if (!r.ok) {
           var rawText = '';
@@ -1219,20 +1891,80 @@
           var err = new Error('provider failed (' + r.status + ')');
           err.status = r.status;
           if (r.status === 429) {
-            var retryMs = retryAfterFromHeader(r.headers.get('retry-after')) || retryDelayFromBody(rawText);
-            err.untilMs = retryMs > 0 ? Date.now() + retryMs : nextResetMs(prov);
+            var rl = pauseForRateLimit(prov, r.headers, rawText);
+            err.untilMs = rl.until;
+            err.retryMs = rl.ms;
           }
           throw err;
         }
         clearPause(prov, key, cfg.model);
         clearPause(prov, key, '*');
-        var msg = (j.choices && j.choices[0] && j.choices[0].message) || {};
-        var content = msg.content || msg.reasoning_content || '';
-        var parsed = parseModelJson(content);
-        var normalized = normalizeAnswer(parsed, optionTexts);
+        var choice = (j.choices && j.choices[0]) || {};
+        var msg = choice.message || {};
+        var finishReason = String(choice.finish_reason || '');
+        var contentText = function (v) {
+          if (typeof v === 'string') return v;
+          if (Array.isArray(v)) {
+            return v.map(function (p) {
+              return typeof p === 'string' ? p : (p && typeof p.text === 'string' ? p.text : '');
+            }).filter(Boolean).join('\n');
+          }
+          return '';
+        };
+        var mainContent = contentText(msg.content);
+        var rawVariants = [mainContent];
+        // A reasoning field cut off by max_tokens is not a reliable answer;
+        // reject it so the app falls through to the next key/model instead of
+        // showing a half-reasoned draft.
+        if (!(finishReason === 'length' && !mainContent.trim())) {
+          rawVariants.push(contentText(msg.reasoning_content));
+          rawVariants.push(contentText(msg.reasoning));
+          rawVariants.push(contentText(choice.text));
+        }
+        var normalized = null;
+        for (var rv = 0; rv < rawVariants.length; rv++) {
+          var variant = rawVariants[rv];
+          if (!variant || !variant.trim()) continue;
+          var parsedVariant = parseModelJson(variant);
+          var normalizedVariant = parsedVariant ? normalizeAnswer(parsedVariant, optionTexts, question) : null;
+          if (normalizedVariant && (normalizedVariant.letter || normalizedVariant.text)) {
+            normalized = normalizedVariant;
+            break;
+          }
+        }
+        if (!normalized) {
+          // Custom OpenAI-compatible models sometimes answer with plain text
+          // (just "B", "2", or the typed answer) instead of JSON. Try this
+          // only after every field failed JSON parsing, so a short preamble
+          // in content cannot hide the real JSON answer in reasoning.
+          for (var pv = 0; pv < rawVariants.length; pv++) {
+            var plainVariant = rawVariants[pv];
+            if (!plainVariant || !plainVariant.trim()) continue;
+            var plain = plainVariant.trim().replace(/^```[a-z]*\s*/i, '').replace(/```$/i, '').trim();
+            if (!plain || plain.length > 300 || /^[{[]/.test(plain) || /^null$/i.test(plain)) continue;
+            var plainNormalized = null;
+            if (/^[A-Za-zА-Яа-яІЇЄҐіїєґ0-9]$/.test(plain)) {
+              plainNormalized = normalizeAnswer({ letter: plain }, optionTexts, question);
+            }
+            if (!plainNormalized || (!plainNormalized.letter && !plainNormalized.text)) {
+              plainNormalized = normalizeAnswer({ text: plain }, optionTexts, question);
+            }
+            if (plainNormalized && (plainNormalized.letter || plainNormalized.text)) {
+              normalized = plainNormalized;
+              break;
+            }
+          }
+        }
         if (!normalized || (!normalized.letter && !normalized.text)) throw new Error('empty provider answer');
         return normalized;
       });
+    });
+    return requestPromise.then(function (result) {
+      if (timeoutId) clearTimeout(timeoutId);
+      return result;
+    }, function (err) {
+      if (timeoutId) clearTimeout(timeoutId);
+      throw err;
     });
   }
 
@@ -1241,8 +1973,12 @@
     if (!candidates.length) return Promise.reject(new Error('provider incomplete'));
     var idx = 0;
     var attempted = 0;
+    var deadline = Date.now() + 90000;
     function next() {
       while (idx < candidates.length) {
+        if (attempted >= 36 || Date.now() > deadline) {
+          return Promise.reject(new Error('all models failed'));
+        }
         var cand = candidates[idx++];
         if (isPaused(cand.prov, cand.key, cand.cfg.model)) continue;
         attempted++;

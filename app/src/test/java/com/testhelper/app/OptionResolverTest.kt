@@ -1,0 +1,423 @@
+package com.testhelper.app
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class OptionResolverTest {
+
+    @Test
+    fun detectsNumericLabelsWithParensAndDots() {
+        val a = OptionResolver.inferOptionLabels(listOf("1) 3", "2) 4", "3) 5", "4) 6"))
+        assertEquals("numeric", a.style)
+        assertEquals(listOf("1", "2", "3", "4"), a.labels)
+
+        val b = OptionResolver.inferOptionLabels(listOf("1. Київ", "2. Львів", "3. Одеса"))
+        assertEquals("numeric", b.style)
+        assertEquals(listOf("1", "2", "3"), b.labels)
+    }
+
+    @Test
+    fun detectsLetterLabels() {
+        val latin = OptionResolver.inferOptionLabels(listOf("A. one", "B. two", "C. three", "D. four"))
+        assertEquals("latin", latin.style)
+        assertEquals(listOf("A", "B", "C", "D"), latin.labels)
+
+        val cyr = OptionResolver.inferOptionLabels(listOf("А) Київ", "Б) Львів", "В) Одеса", "Г) Харків"))
+        assertEquals("cyrillic", cyr.style)
+        assertEquals(listOf("А", "Б", "В", "Г"), cyr.labels)
+
+        val spaced = OptionResolver.inferOptionLabels(listOf("A one", "B two", "C three"))
+        assertEquals("latin", spaced.style)
+    }
+
+    @Test
+    fun doesNotMistakeValuesForLabels() {
+        val bareNumbers = OptionResolver.inferOptionLabels(listOf("1", "2", "3", "4"))
+        assertEquals("none", bareNumbers.style)
+
+        val decimals = OptionResolver.inferOptionLabels(listOf("1.5", "2.5", "3.5", "4.5"))
+        assertEquals("none", decimals.style)
+
+        val abbreviations = OptionResolver.inferOptionLabels(listOf("м. Київ", "с. Львів", "м. Одеса", "с. Суми"))
+        assertEquals("none", abbreviations.style)
+
+        val valuesWithLabels = OptionResolver.inferOptionLabels(listOf("1) 5", "2) 7", "3) 9", "4) 11"))
+        assertEquals("numeric", valuesWithLabels.style)
+    }
+
+    @Test
+    fun stripsLabelsForMatchingShortOptions() {
+        val options = listOf("1) 5", "2) 7", "3) 9", "4) 11")
+        assertEquals(listOf(1), OptionResolver.matchOptionIndexes("7", options))
+        assertEquals(listOf(1), OptionResolver.matchOptionIndexes("2) 7", options))
+        assertEquals(listOf(0), OptionResolver.matchOptionIndexes("5", options))
+        assertEquals(listOf(3), OptionResolver.matchOptionIndexes("11", options))
+    }
+
+    @Test
+    fun matchesSuperscriptsDashesAndSpaces() {
+        val options = listOf("A. D = b² − 4ac", "B. D = b² + 4ac", "C. D = 4ac - b2")
+        assertEquals(listOf(0), OptionResolver.matchOptionIndexes("D = b2 - 4ac", options))
+        assertEquals(listOf(0), OptionResolver.matchOptionIndexes("D=b²−4ac", options))
+    }
+
+    @Test
+    fun resolvesLettersAndNumbersToVisibleLabels() {
+        val numeric = OptionResolver.inferOptionLabels(listOf("1) 3", "2) 4", "3) 5", "4) 6"))
+        val opts = listOf("1) 3", "2) 4", "3) 5", "4) 6")
+        assertEquals("2" to 1, OptionResolver.resolveAnswer("4", "B", opts, numeric, false).let { it.second to it.first })
+        assertEquals("2" to 1, OptionResolver.resolveAnswer("2) 4", "B", opts, numeric, false).let { it.second to it.first })
+        assertEquals("3" to 2, OptionResolver.resolveAnswer("", "C", opts, numeric, false).let { it.second to it.first })
+        assertEquals("2" to 1, OptionResolver.resolveAnswer("", "2", opts, numeric, false).let { it.second to it.first })
+
+        val cyrOpts = listOf("А. Київ", "Б. Львів", "В. Одеса", "Г. Харків")
+        val cyr = OptionResolver.inferOptionLabels(cyrOpts)
+        assertEquals("Б" to 1, OptionResolver.resolveAnswer("Львів", "B", cyrOpts, cyr, true).let { it.second to it.first })
+        assertEquals("Б" to 1, OptionResolver.resolveAnswer("", "B", cyrOpts, cyr, true).let { it.second to it.first })
+        assertEquals("В" to 2, OptionResolver.resolveAnswer("", "В", cyrOpts, cyr, true).let { it.second to it.first })
+    }
+
+    @Test
+    fun parseResultHandlesNumericLabelsAndValueConfusion() {
+        val raw = """
+            {
+              "solution": "2+2=4",
+              "question": "Оберіть правильну відповідь",
+              "options": ["1) 3", "2) 4", "3) 5", "4) 6"],
+              "answers": [{"text": "4", "letter": "B", "input": false, "x": 10, "y": 20, "w": 100, "h": 40}],
+              "explanation": "2+2=4",
+              "confidence": 0.99
+            }
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertEquals(1, r.answers.size)
+        assertEquals("2", r.answers[0].letter)
+        assertEquals("2) 4", r.answers[0].text)
+    }
+
+    @Test
+    fun parseResultHandlesNumericLabelReturnedAsLetterAndTextValue() {
+        val raw = """
+            {"question":"Оберіть число","options":["1. 5","2. 7","3. 9","4. 11"],
+             "answers":[{"text":"2. 7","letter":"2"}],"confidence":0.9}
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertEquals("2", r.answers[0].letter)
+    }
+
+    @Test
+    fun parseResultHandlesUnknownOptionsListAndTopLevelLetter() {
+        val raw = """
+            {"solution":"...","question":"Столиця України?","question_box":{"x":10,"y":10,"w":300,"h":80},
+             "options":["А. Київ","Б. Львів","В. Одеса"],
+             "letter":"A","text":"Київ","explanation":"Київ — столиця","confidence":0.98}
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertEquals(1, r.answers.size)
+        assertEquals("А", r.answers[0].letter)
+        assertEquals("А. Київ", r.answers[0].text)
+        assertNotNull(r.questionBox)
+    }
+
+    @Test
+    fun parseResultSupportsManyOptionsBeyondH() {
+        val opts = (0 until 15).joinToString(",") { i -> "\"${('A' + i)}. option ${i + 1}\"" }
+        val raw = """
+            {"question":"Many","options":[$opts],"answers":[{"text":"M. option 13","letter":"M"}],"confidence":0.9}
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertEquals("M", r.answers[0].letter)
+        assertEquals(15, r.options.size)
+    }
+
+    @Test
+    fun parseResultSplitsPackedMultiAnswersAndMatchesShortOptions() {
+        val raw = """
+            {"question":"Оберіть кілька","options":["1) Так","2) Ні","3) Можливо"],
+             "answers":[{"text":"Так • Можливо","letter":"","input":false}],"confidence":0.9}
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertEquals(listOf("1", "3"), r.answers.map { it.letter })
+        assertEquals(listOf("1) Так", "3) Можливо"), r.answers.map { it.text })
+    }
+
+    @Test
+    fun parseResultRepairsLatexEscapesAndFences() {
+        val raw = "```json\n{\"solution\":\"a \\cdot b = 6\",\"question\":\"2*3?\",\"options\":[\"5\",\"6\",\"7\"],\"answers\":[{\"text\":\"6\",\"letter\":\"B\"}],\"confidence\":0.9}\n```"
+        val r = AiClient.parseResult(raw)
+        assertEquals("B", r.answers[0].letter)
+        assertTrue(r.options.contains("6"))
+    }
+
+    @Test
+    fun parseResultMapsMatchingPairLetterToVisibleCyrillicStyle() {
+        val raw = """
+            {"question":"Встановіть відповідність","options":["А. Київ","Б. Львів","В. Одеса"],
+             "answers":[{"text":"1 — Львів","letter":"1-B"}],"confidence":0.9}
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertTrue(r.answers[0].letter.startsWith("1-"))
+        assertTrue(r.answers[0].letter.endsWith("Б"))
+        assertEquals("1 — Львів", r.answers[0].text)
+    }
+
+    @Test
+    fun detectsCyrillicLabelsWithGheAndDifferentAlphabetOrder() {
+        val full = OptionResolver.inferOptionLabels(listOf("А. a", "Б. b", "В. c", "Г. d", "Ґ. e", "Д. f"))
+        assertEquals("cyrillic", full.style)
+        assertEquals(listOf("А", "Б", "В", "Г", "Ґ", "Д"), full.labels)
+        val regular = OptionResolver.inferOptionLabels(listOf("А. a", "Б. b", "В. c", "Г. d", "Д. e"))
+        assertEquals("cyrillic", regular.style)
+        assertEquals(listOf("А", "Б", "В", "Г", "Д"), regular.labels)
+    }
+
+    @Test
+    fun matchesDecimalCommasSuperscriptsOperatorsAndHomoglyphs() {
+        val opts = listOf("A. 0,5", "B. 1/2 x²", "C. 2·3", "D. 10⁻²")
+        assertEquals(listOf(0), OptionResolver.matchOptionIndexes("0.5", opts))
+        assertEquals(listOf(1), OptionResolver.matchOptionIndexes("1/2 x^2", opts))
+        assertEquals(listOf(2), OptionResolver.matchOptionIndexes("2×3", opts))
+        assertEquals(listOf(3), OptionResolver.matchOptionIndexes("10^-2", opts))
+        assertEquals(listOf(0), OptionResolver.matchOptionIndexes("0,5", listOf("0.5", "1,5")))
+    }
+
+    @Test
+    fun parseResultAcceptsTopLevelIndexesOnly() {
+        val raw = """
+            {"solution":"...","question":"Оберіть усі парні","options":["1) 2","2) 3","3) 4","4) 5"],
+             "indexes":[0,2],"confidence":0.9}
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertEquals(listOf("1", "3"), r.answers.map { it.letter })
+        assertEquals(listOf("1) 2", "3) 4"), r.answers.map { it.text })
+    }
+
+    @Test
+    fun parseResultAcceptsTopLevelIndexOnlyWithNumericLabels() {
+        val raw = """
+            {"solution":"...","question":"2+2?","options":["1) 3","2) 4","3) 5","4) 6"],
+             "index":1,"confidence":0.9}
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertEquals(1, r.answers.size)
+        assertEquals("2", r.answers[0].letter)
+        assertEquals("2) 4", r.answers[0].text)
+    }
+
+    @Test
+    fun parseResultAcceptsAnswerStringAndPrimitiveArray() {
+        val r1 = AiClient.parseResult(
+            """{"question":"2+2?","options":["1) 3","2) 4","3) 5"],"answer":"4"}"""
+        )
+        assertEquals("2", r1.answers[0].letter)
+        assertEquals("2) 4", r1.answers[0].text)
+
+        val r2 = AiClient.parseResult(
+            """{"question":"Оберіть","options":["А. Так","Б. Ні","В. Можливо"],"answers":["Так","Можливо"]}"""
+        )
+        assertEquals(listOf("А", "В"), r2.answers.map { it.letter })
+    }
+
+    @Test
+    fun parseResultAcceptsOptionObjectsAndLettersArray() {
+        val raw = """
+            {"question":"Число","options":[{"text":"1) 3"},{"text":"2) 4"},{"text":"3) 5"}],
+             "answers":[{"letter":["B"],"text":["4"]}],"confidence":0.9}
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertEquals(listOf("1) 3", "2) 4", "3) 5"), r.options)
+        assertEquals("2", r.answers[0].letter)
+        assertEquals("2) 4", r.answers[0].text)
+    }
+
+    @Test
+    fun parseResultRepairsRawNewlinesAndTrailingCommas() {
+        val raw = "{\n\"solution\":\"1. First line\n2. Second line\",\n\"question\":\"2+2?\",\n\"options\":[\"1) 3\",\"2) 4\",\"3) 5\",],\n\"answers\":[{\"text\":\"4\",\"letter\":\"B\",},],\n}"
+        val r = AiClient.parseResult(raw)
+        assertEquals("2", r.answers[0].letter)
+        assertEquals("2) 4", r.answers[0].text)
+    }
+
+    @Test
+    fun parseResultSplitsPackedLetters() {
+        val raw = """
+            {"question":"Оберіть усі парні","options":["1) 2","2) 3","3) 4","4) 5"],
+             "answers":[{"letter":"1, 3","text":""}],"confidence":0.9}
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertEquals(listOf("1", "3"), r.answers.map { it.letter })
+        assertEquals(listOf("1) 2", "3) 4"), r.answers.map { it.text })
+    }
+
+    @Test
+    fun parseResultHandlesNestedAnswerObjectAndPlainText() {
+        val nested = AiClient.parseResult(
+            """{"question":"2+2?","options":["1) 3","2) 4","3) 5"],"answer":{"text":"4","letter":"B"}}"""
+        )
+        assertEquals("2", nested.answers[0].letter)
+        assertEquals("2) 4", nested.answers[0].text)
+
+        val typed = AiClient.parseResult("42")
+        assertEquals("42", typed.answers[0].text)
+        assertEquals("", typed.answers[0].letter)
+
+        val letter = AiClient.parseResult("Б")
+        assertEquals("Б", letter.answers[0].letter)
+    }
+
+    @Test
+    fun matchesMixedHomoglyphOptionLabelsFromVisionModels() {
+        val opts = listOf("A. 2; −2", "B. 2", "С. −2", "D. 0")
+        assertEquals(listOf(2), OptionResolver.matchOptionIndexes("С. −2", opts))
+        val info = OptionResolver.inferOptionLabels(opts)
+        assertEquals("latin", info.style)
+        assertEquals(listOf("A", "B", "C", "D"), info.labels)
+        assertEquals(2 to "C", OptionResolver.resolveAnswer("С. −2", "С", opts, info, true))
+    }
+
+    @Test
+    fun parseResultSplitsPackedTextEvenWhenLetterAlsoPacked() {
+        val raw = """
+            {"question":"Оберіть усі парні","options":["1) 2","2) 3","3) 4","4) 5"],
+             "answers":[{"text":"2 • 4","letter":"A, C"}],"confidence":0.9}
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertEquals(listOf("1", "3"), r.answers.map { it.letter })
+        assertEquals(listOf("1) 2", "3) 4"), r.answers.map { it.text })
+    }
+
+    @Test
+    fun parseResultRepairsStrayTopLevelBraceFromVisionModel() {
+        val raw = """{"solution":"апостроф у слові об'єм"},"question":"У якому слові пишеться апостроф?","question_box":{"x":46,"y":95,"w":720,"h":170},"options":["А. об'єм","Б. бюджет","В. свято","Г. дебют"],"answers":[{"text":"А. об'єм","letter":"А","input":false,"x":46,"y":190,"w":948,"h":260}],"explanation":"...","confidence":1,"needs_search":false,"search_query":""}"""
+        val r = AiClient.parseResult(raw)
+        assertEquals(4, r.options.size)
+        assertEquals(1, r.answers.size)
+        assertEquals("А", r.answers[0].letter)
+        assertEquals("А. об'єм", r.answers[0].text)
+        assertNotNull(r.answers[0].box)
+        assertNotNull(r.questionBox)
+    }
+
+    @Test
+    fun parseResultRepairsGeminiBareIdDoubleKey() {
+        val raw = """{
+  "solution": "2+2=4",
+  "question": "Обчисліть: 2 + 2",
+  "question_box": { "x": 46, "y": 105, "w": 464, "h": 32 },
+  "options": [ "А. 3", "Б. 4", "В. 5", "Г. 6" ],
+  "answers": [ { "text": "Б. 4", "letter": "Б", "input": false, "x": 46, "y": 239, "w": 904, "h": 69 } ],
+  "explanation": "Сума чисел 2 і 2 дорівнює 4.",
+  "confidence": 1.0,
+  "needs_search": false,
+  id: "search_query": ""
+}"""
+        val r = AiClient.parseResult(raw)
+        assertEquals(4, r.options.size)
+        assertEquals("Б", r.answers[0].letter)
+        assertEquals("Б. 4", r.answers[0].text)
+        assertNotNull(r.answers[0].box)
+    }
+
+    @Test
+    fun parseResultRepairsUnclosedMultilineSolutionBeforeNextKey() {
+        val raw = """{"solution":"1. Обчислимо: 7 × 8 = 56.\n2. Відповідь B.\nletter":"Б","text":"56","explanation":"7 × 8 = 56","confidence":0.95}"""
+        val r = AiClient.parseResult(raw)
+        assertEquals(1, r.answers.size)
+        assertEquals("Б", r.answers[0].letter)
+        assertEquals("56", r.answers[0].text)
+    }
+
+    @Test
+    fun parseResultParsesArrayBoxesAndQuestionBoxArrays() {
+        val raw = """{"solution":"2x+3=7","question":"Чому дорівнює x?","question_box":[40,95,800,140],"options":["1. 1","2. 2","3. 3","4. 4"],"answers":[{"text":"2. 2","letter":"2","input":false,"x":[50,280,950,340]}],"confidence":1}"""
+        val r = AiClient.parseResult(raw)
+        assertEquals("2", r.answers[0].letter)
+        val b = r.answers[0].box!!
+        assertEquals(50, b.x)
+        assertEquals(280, b.y)
+        assertEquals(900, b.w)
+        assertEquals(60, b.h)
+        val qb = r.questionBox!!
+        assertEquals(40, qb.x)
+        assertEquals(95, qb.y)
+        assertEquals(760, qb.w)
+        assertEquals(45, qb.h)
+    }
+
+    @Test
+    fun parseTextQuestionDropsHallucinatedLetterForTypedOpenQuestion() {
+        val typed = AiClient.parseTextQuestionResult(
+            """{"solution":"6*7=42","letter":"А","text":"42","explanation":"...","confidence":0.99}""",
+            "Запишіть відповідь: 6 × 7 = ?"
+        )!!
+        assertEquals("", typed.letter)
+        assertEquals("42", typed.text)
+
+        val choice = AiClient.parseTextQuestionResult(
+            """{"solution":"...","letter":"Б","text":"4","confidence":0.99}""",
+            "Обчисліть: 2 + 2\nА. 3\nБ. 4\nВ. 5\nГ. 6"
+        )!!
+        assertEquals("Б", choice.letter)
+        assertEquals("4", choice.text)
+
+        val numericChoice = AiClient.parseTextQuestionResult(
+            """{"solution":"...","letter":"2","text":"11"}""",
+            "Яке число є простим?\n1) 9\n2) 11\n3) 15"
+        )!!
+        assertEquals("2", numericChoice.letter)
+
+        val multi = AiClient.parseTextQuestionResult(
+            """{"solution":"...","letters":["A","C"],"text":"2 • 4"}""",
+            "Оберіть усі парні: A. 2, B. 3, C. 4"
+        )!!
+        assertEquals("A, C", multi.letter)
+    }
+
+    @Test
+    fun parseTextQuestionNormalizesLettersToVisibleQuestionLabels() {
+        val qLatin = "Скільки буде 7 × 8?\nA) 54\nB) 56\nC) 64\nD) 48"
+        val r1 = AiClient.parseTextQuestionResult("""{"letter":"Б","text":"56"}""", qLatin)!!
+        assertEquals("B", r1.letter)
+        assertEquals("56", r1.text)
+
+        val r2 = AiClient.parseTextQuestionResult(
+            """{"letter":"Б","text":"12"}""",
+            "Чому дорівнює 2³ + 2²?\nA. 10\nB. 12\nC. 14\nD. 16"
+        )!!
+        assertEquals("B", r2.letter)
+
+        val r2b = AiClient.parseTextQuestionResult(
+            """{"letter":"В","text":"−2"}""",
+            "Розв’яжіть рівняння (x²−4)/(x−2)=0\nA. 2; −2\nB. 2\nC. −2\nD. 0"
+        )!!
+        assertEquals("C", r2b.letter)
+
+        val qNum = "Яке число є простим?\n1) 9\n2) 11\n3) 15\n4) 21"
+        val r3 = AiClient.parseTextQuestionResult("""{"letter":"Б","text":"11"}""", qNum)!!
+        assertEquals("2", r3.letter)
+
+        val qMulti = "Оберіть усі парні числа: A. 2, B. 3, C. 4, D. 5"
+        val r4 = AiClient.parseTextQuestionResult("""{"letters":["A","C"],"text":"2 • 4"}""", qMulti)!!
+        assertEquals("A, C", r4.letter)
+
+        val r5 = AiClient.parseTextQuestionResult(
+            """{"letter":"Б","text":"11"}""",
+            "Яке число є простим?\n9\n11\n15\n21"
+        )!!
+        assertEquals("Б", r5.letter)
+    }
+
+    @Test
+    fun parseResultNumericValuesWithoutLabelsUsesOrderLetter() {
+        val raw = """
+            {"question":"Яке число є простим?","options":["9","11","15","21"],
+             "answers":[{"text":"11","letter":"Б"}],"confidence":0.9}
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertEquals(1, r.answers.size)
+        assertEquals("11", r.answers[0].text)
+        assertEquals("Б", r.answers[0].letter)
+    }
+}

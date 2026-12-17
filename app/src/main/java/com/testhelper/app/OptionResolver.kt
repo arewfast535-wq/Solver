@@ -1,0 +1,347 @@
+package com.testhelper.app
+
+/**
+ * Pure helper for option-label detection and answer matching.
+ *
+ * Tests in the wild label options as Latin letters (A/B/C), Ukrainian letters
+ * (А/Б/В), digits (1., 2., 1), 2)) or show no labels at all. Option VALUES can
+ * also be numbers ("1", "2", "3") or formulas, so a numeric prefix is treated
+ * as a label only when the labels form the exact 1..N sequence.
+ */
+data class OptionLabelInfo(
+    val style: String,
+    val labels: List<String>
+) {
+    val hasVisibleLabels: Boolean get() = style != "none"
+}
+
+object OptionResolver {
+    val LATIN: List<String> = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".map { it.toString() }
+    val CYRILLIC: List<String> = listOf(
+        "А", "Б", "В", "Г", "Д", "Е", "Є", "Ж", "З", "И", "І", "Ї", "Й", "К", "Л", "М",
+        "Н", "О", "П", "Р", "С", "Т", "У", "Ф", "Х", "Ц", "Ч", "Ш", "Щ", "Ь", "Ю", "Я"
+    )
+    private const val CYRILLIC_ORDER_FULL = "АБВГҐДЕЄЖЗИІЇЙКЛМНОПРСТУФХЦЧШЩЬЮЯ"
+
+    private const val LETTER_CHARS = "A-Za-zА-Яа-яІЇЄҐіїєґ"
+    private val CYR_TO_LATIN_LABEL = mapOf(
+        'А' to 'A', 'В' to 'B', 'С' to 'C', 'Е' to 'E', 'Н' to 'H',
+        'І' to 'I', 'К' to 'K', 'М' to 'M', 'О' to 'O', 'Р' to 'P',
+        'Т' to 'T', 'Х' to 'X', 'У' to 'Y'
+    )
+    private val LATIN_TO_CYR_LABEL = mapOf(
+        'A' to 'А', 'B' to 'В', 'C' to 'С', 'E' to 'Е', 'H' to 'Н',
+        'I' to 'І', 'K' to 'К', 'M' to 'М', 'O' to 'О', 'P' to 'Р',
+        'T' to 'Т', 'X' to 'Х', 'Y' to 'У'
+    )
+    private fun toLatinLabel(ch: Char): Char? = when {
+        ch in 'A'..'Z' -> ch
+        else -> CYR_TO_LATIN_LABEL[ch]
+    }
+    private fun toCyrillicLabel(ch: Char): Char? = when {
+        ch in '\u0400'..'\u04FF' -> ch
+        else -> LATIN_TO_CYR_LABEL[ch]
+    }
+
+    private val NUM_PAREN = Regex("^\\s*[\\(\\[]?(\\d{1,2})[\\)\\]]\\s*[:.\\-–—]?\\s*(.+)$")
+    private val NUM_DOT = Regex("^\\s*(\\d{1,2})\\.(?!\\d)\\s*(.+)$")
+    private val NUM_SEP = Regex("^\\s*(\\d{1,2})\\s+[-–—]\\s+(.+)$")
+    private val NUM_COLON = Regex("^\\s*(\\d{1,2})\\s*[:]\\s*(.+)$")
+
+    private val LET_PAREN = Regex("^\\s*[\\(\\[]([$LETTER_CHARS])[\\)\\]]\\s*(.+)$")
+    private val LET_SEP = Regex("^\\s*([$LETTER_CHARS])\\s*[\\)\\].:\\-–—]\\s*(.+)$")
+    private val LET_SPACE = Regex("^\\s*([$LETTER_CHARS])\\s+(.+)$")
+
+    private data class LabelCandidate(val label: String, val rest: String, val kind: String)
+
+    private fun numericCandidate(text: String): LabelCandidate? {
+        val patterns = listOf(NUM_PAREN, NUM_DOT, NUM_SEP, NUM_COLON)
+        for (re in patterns) {
+            val m = re.find(text) ?: continue
+            val n = m.groupValues[1].toIntOrNull() ?: continue
+            val rest = m.groupValues[2].trim()
+            if (rest.isNotBlank()) return LabelCandidate(n.toString(), rest, "numeric")
+        }
+        return null
+    }
+
+    private fun letterCandidate(text: String): LabelCandidate? {
+        val patterns = listOf(LET_PAREN, LET_SEP, LET_SPACE)
+        for (re in patterns) {
+            val m = re.find(text) ?: continue
+            val ch = m.groupValues[1].uppercase()
+            val rest = m.groupValues[2].trim()
+            if (rest.isBlank()) continue
+            val kind = if (ch[0] in '\u0400'..'\u04FF') "cyrillic" else "latin"
+            return LabelCandidate(ch, rest, kind)
+        }
+        return null
+    }
+
+    private fun matchesSequence(candidate: LabelCandidate?, expected: String?, kind: String): Boolean {
+        if (candidate == null) return false
+        if (candidate.kind != kind) return false
+        return expected != null && candidate.label == expected
+    }
+
+    /**
+     * Detects the visible label style of [options]. Returns style "latin",
+     * "cyrillic", "numeric" or "none" and the label per option.
+     */
+    fun inferOptionLabels(options: List<String>): OptionLabelInfo {
+        val clean = options.map { it.trim() }
+        if (clean.isEmpty()) return OptionLabelInfo("none", emptyList())
+        val n = clean.size
+
+        val numeric = clean.map { numericCandidate(it) }
+        if (n > 0 && numeric.withIndex().all { (i, c) ->
+                matchesSequence(c, (i + 1).toString(), "numeric")
+            }) {
+            return OptionLabelInfo("numeric", numeric.map { it!!.label })
+        }
+
+        val letters = clean.map { letterCandidate(it) }
+        if (letters.all { it != null }) {
+            // Latin A, B, C... option labels, tolerating Cyrillic lookalikes
+            // a vision model may transcribe (А/В/С/Е...) and canonicalizing
+            // homoglyph labels back to the actual Latin sequence.
+            val latin = letters.map { c -> c!!.label[0].let { toLatinLabel(it) } }
+            if (latin.all { it != null } && latin.withIndex().all { (i, ch) -> ch == LATIN.getOrNull(i)?.get(0) }) {
+                return OptionLabelInfo("latin", latin.map { it!!.toString() })
+            }
+            // Ukrainian А, Б, В, Г... (both the school Д order and full alphabet
+            // with Ґ), tolerating Latin lookalikes from the model.
+            val cyr = letters.map { c -> c!!.label[0].let { toCyrillicLabel(it) } }
+            if (cyr.all { it != null }) {
+                val cyrStr = cyr.map { it!!.toString() }
+                val school = cyrStr == CYRILLIC.take(n)
+                var fullOk = cyrStr.firstOrNull() == "А"
+                var prev = -1
+                for (s in cyrStr) {
+                    val idx = CYRILLIC_ORDER_FULL.indexOf(s)
+                    if (idx <= prev) {
+                        fullOk = false
+                        break
+                    }
+                    prev = idx
+                }
+                if (school || fullOk) return OptionLabelInfo("cyrillic", cyrStr)
+            }
+        }
+        return OptionLabelInfo("none", emptyList())
+    }
+
+    /** Removes a leading visible label (A. / Б) / 1. / 2)) from an option or answer text. */
+    fun stripLeadingLabel(text: String): String {
+        val s = text.trim()
+        numericCandidate(s)?.let { if (it.rest.isNotBlank()) return it.rest }
+        letterCandidate(s)?.let { if (it.rest.isNotBlank()) return it.rest }
+        return s
+    }
+
+    fun fallbackLabels(count: Int, cyrillic: Boolean): List<String> {
+        val alphabet = if (cyrillic) CYRILLIC else LATIN
+        return (0 until count).map { i ->
+            alphabet.getOrNull(i) ?: (i + 1).toString()
+        }
+    }
+
+    fun labelForIndex(index: Int, info: OptionLabelInfo, cyrillicContext: Boolean): String {
+        if (index < 0) return ""
+        info.labels.getOrNull(index)?.let { if (it.isNotBlank()) return it }
+        val alphabet = if (cyrillicContext) CYRILLIC else LATIN
+        return alphabet.getOrNull(index) ?: (index + 1).toString()
+    }
+
+    private val HOMOGLYPHS = mapOf(
+        'а' to 'a', 'в' to 'b', 'е' to 'e', 'к' to 'k', 'м' to 'm', 'н' to 'h',
+        'о' to 'o', 'р' to 'p', 'с' to 'c', 'т' to 't', 'х' to 'x', 'у' to 'y', 'і' to 'i'
+    )
+
+    /** Normalization used only for comparing answer text with option text. */
+    fun normalizeForMatch(raw: String): String {
+        var s = raw.trim().lowercase()
+        s = s.replace(Regex("[“”„‟ʼ’`«»]"), "'")
+        s = s.replace('−', '-').replace('–', '-').replace('—', '-')
+        val sup = "⁰¹²³⁴⁵⁶⁷⁸⁹"
+        val out = StringBuilder(s.length)
+        for (ch in s) {
+            val si = sup.indexOf(ch)
+            when {
+                si >= 0 -> out.append(('0' + si))
+                ch == '⁻' -> out.append('-')
+                ch == '⁺' -> out.append('+')
+                ch == '·' || ch == '⋅' || ch == '×' -> out.append('*')
+                ch == '^' -> {}
+                else -> out.append(ch)
+            }
+        }
+        s = out.toString()
+        s = s.replace(Regex("(\\d),(\\d)"), "$1.$2")
+        s = s.replace('\u00A0', ' ')
+        s = s.map { HOMOGLYPHS[it] ?: it }.joinToString("")
+        s = s.replace(Regex("[\\s\\u00A0]+"), " ")
+        s = s.trimEnd('.', ';')
+        return s.trim()
+    }
+
+    private fun compact(s: String): String = s.replace(Regex("\\s+"), "")
+
+    /**
+     * Finds the option index(es) whose text matches [answerText]. Handles an
+     * answer that repeats the visible label, short options, superscripts,
+     * dashes and missing/extra label prefixes.
+     */
+    fun matchOptionIndexes(answerText: String, options: List<String>): List<Int> {
+        val answer = normalizeForMatch(answerText)
+        if (answer.isBlank()) return emptyList()
+        val answerStripped = normalizeForMatch(stripLeadingLabel(answerText))
+        val answerVariants = listOf(answer, answerStripped).filter { it.isNotBlank() }.distinct()
+        val answerCompact = answerVariants.map { compact(it) }.filter { it.isNotBlank() }.distinct()
+
+        val optionVariants = options.map { opt ->
+            val full = normalizeForMatch(opt)
+            val stripped = normalizeForMatch(stripLeadingLabel(opt))
+            val set = mutableListOf<String>()
+            if (full.isNotBlank()) set.add(full)
+            if (stripped.isNotBlank()) set.add(stripped)
+            set.distinct()
+        }
+        val optionCompact = optionVariants.map { list -> list.map { compact(it) }.filter { it.isNotBlank() }.distinct() }
+
+        // 1) Exact full/stripped match, then compact match.
+        val exact = options.indices.filter { i ->
+            optionVariants[i].any { it in answerVariants } || optionCompact[i].any { it in answerCompact }
+        }
+        if (exact.isNotEmpty()) {
+            // Prefer a stripped-vs-stripped exact match when both exist.
+            val best = exact.filter { i ->
+                val optStripped = normalizeForMatch(stripLeadingLabel(options[i]))
+                optStripped.isNotBlank() && optStripped == answerStripped
+            }
+            return if (best.isNotEmpty()) best else exact
+        }
+
+        // 2) Containment for meanings like "Київ" vs "Київ (столиця)" or
+        //    "D = b2 - 4ac" vs "D = b^2 - 4ac"; short fragments (<3 chars) only exact.
+        var bestIdx = -1
+        var bestScore = -1
+        for (i in options.indices) {
+            val variants = optionVariants[i]
+            var localScore = -1
+            for (ov in variants) {
+                for (av in answerVariants) {
+                    if (ov.length >= 3 && av.length >= 3 && (ov.contains(av) || av.contains(ov))) {
+                        localScore = maxOf(localScore, minOf(ov.length, av.length))
+                    }
+                }
+            }
+            if (localScore > bestScore) {
+                bestScore = localScore
+                bestIdx = i
+            }
+        }
+        if (bestIdx >= 0) return listOf(bestIdx)
+        return emptyList()
+    }
+
+    /**
+     * Maps a raw model letter (or 1-based number, or "1-В" matching pair) to
+     * the visible label of the selected option. Returns empty if it cannot be
+     * resolved to a valid option.
+     */
+    fun resolveLetterToLabel(
+        rawLetter: String,
+        options: List<String>,
+        info: OptionLabelInfo,
+        cyrillicContext: Boolean
+    ): String {
+        val raw = rawLetter.trim()
+            .trim(' ', '"', '\'', '`', '(', '[', ')', ']', '.', ':')
+        if (raw.isEmpty()) return ""
+        val n = options.size
+
+        // Exact visible label match first.
+        info.labels.indexOfFirst { it.equals(raw, ignoreCase = true) }.let {
+            if (it >= 0) return info.labels[it]
+        }
+        // A lookalike letter from the other script (e.g. Cyrillic "С" for a
+        // Latin-labelled option C) still identifies the same visible label.
+        if (info.style == "latin" && raw.length == 1) {
+            val mapped = toLatinLabel(raw[0].uppercaseChar())
+            if (mapped != null) {
+                val idx = info.labels.indexOfFirst { it.equals(mapped.toString(), ignoreCase = true) }
+                if (idx >= 0) return info.labels[idx]
+            }
+        }
+        if (raw.all { it.isDigit() }) {
+            val num = raw.toIntOrNull()
+            if (num != null && num in 1..n) return labelForIndex(num - 1, info, cyrillicContext)
+        }
+        if (raw.length == 1) {
+            val ch = raw[0].uppercaseChar()
+            val idx = when {
+                ch in 'A'..'Z' -> LATIN.indexOf(ch.toString())
+                ch in '\u0400'..'\u04FF' -> {
+                    val ci = CYRILLIC.indexOf(ch.toString())
+                    if (ci >= 0) ci else if (ch == 'Ґ') 4 else -1
+                }
+                else -> -1
+            }
+            if (idx in 0 until n) return labelForIndex(idx, info, cyrillicContext)
+        }
+        // Matching pair "1-В" / "1-B": map the right side to the option label.
+        val pair = Regex("^(\\d+)\\s*[-–—]\\s*(.+)$").matchEntire(raw)
+        if (pair != null) {
+            val right = pair.groupValues[2].trim()
+            val mapped = resolveLetterToLabel(right, options, info, cyrillicContext)
+            if (mapped.isNotBlank()) return pair.groupValues[1] + "-" + mapped
+        }
+        return raw
+    }
+
+    /**
+     * Full resolution for one answer: returns the option index if [text] or
+     * [letter] points to a valid option, plus the visible label.
+     */
+    fun resolveAnswer(
+        text: String,
+        rawLetter: String,
+        options: List<String>,
+        info: OptionLabelInfo,
+        cyrillicContext: Boolean
+    ): Pair<Int, String> {
+        val byText = matchOptionIndexes(text, options)
+        val pairLetter = rawLetter.trim().matches(Regex("^\\d+\\s*[-–—]\\s*.+$"))
+        val pairText = Regex("^\\s*\\d+\\s*[-–—]\\s*").containsMatchIn(text.trim())
+        if (pairLetter && (pairText || byText.isEmpty())) {
+            val mapped = resolveLetterToLabel(rawLetter, options, info, cyrillicContext)
+            return (byText.firstOrNull() ?: -1) to mapped
+        }
+        if (byText.isNotEmpty()) {
+            val idx = byText.first()
+            val rawTrim = rawLetter.trim()
+            // The model may have dropped numeric labels from options but still
+            // returned the visible number in letter (e.g. options "9","11" on
+            // a numbered page, letter "2"). Keep that number as the label.
+            if (info.style == "none" && rawTrim.all { it.isDigit() } &&
+                rawTrim.toIntOrNull() == idx + 1
+            ) {
+                return idx to rawTrim
+            }
+            return idx to labelForIndex(idx, info, cyrillicContext)
+        }
+        if (rawLetter.isNotBlank()) {
+            val label = resolveLetterToLabel(rawLetter, options, info, cyrillicContext)
+            val idx = info.labels.indexOfFirst { it.equals(label, ignoreCase = true) }
+            if (idx >= 0) return idx to label
+            val matchIdx = when {
+                label.all { it.isDigit() } -> (label.toIntOrNull() ?: 0) - 1
+                else -> -1
+            }
+            if (matchIdx in options.indices) return matchIdx to labelForIndex(matchIdx, info, cyrillicContext)
+            return -1 to label
+        }
+        return -1 to ""
+    }
+}

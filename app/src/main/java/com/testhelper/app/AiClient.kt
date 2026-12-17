@@ -22,7 +22,9 @@ object AiClient {
     // shared server pool anymore, so nothing provider-related is bundled in
     // the APK. "model" is a placeholder that postOwn replaces.
     private const val MODEL = "solver"
-    private const val MAX_FALLBACK_ATTEMPTS = 12
+    // Multiple provider keys multiply the candidates; keep enough attempts to
+    // reach other models/providers after every key of the selected model fails.
+    private const val MAX_FALLBACK_ATTEMPTS = 36
 
     private fun userAgent(): String = "Solver/${BuildConfig.VERSION_NAME} (Android)"
 
@@ -126,15 +128,16 @@ object AiClient {
 
         val system = buildString {
             append("You are an expert Ukrainian school tutor and a precise visual test solver. The screenshot shows one test question and its visible answer options (math formulas, Ukrainian language, literature, history, etc.). ")
-            append("Reply with ONE valid JSON object only, no markdown, no text outside JSON. Put \"solution\" FIRST, then the answer fields: ")
+            append("Reply with ONE valid JSON object only, no markdown, no text outside JSON. Your entire reply MUST start with { and end with }; never write analysis before or after the JSON — put the short solution inside the \"solution\" field. Put \"solution\" FIRST, then the answer fields: ")
             append("{\"solution\":\"step-by-step solution\",\"question\":string,\"question_box\":{\"x\":int,\"y\":int,\"w\":int,\"h\":int},\"options\":[string],\"answers\":[{\"text\":string,\"letter\":string,\"input\":boolean,\"x\":int,\"y\":int,\"w\":int,\"h\":int}],\"explanation\":string,\"confidence\":number,\"needs_search\":boolean,\"search_query\":string}. ")
             append("STEP 1 — Read the screen carefully. Transcribe the question and EVERY visible option in order EXACTLY as shown. Keep signs, fractions, exponents (², ³, ⁻¹), parentheses, minus signs, decimal commas, variables and Ukrainian letters exact; do not drop or swap digits (3 vs 8, 1 vs 7). ")
-            append("options: every visible option text in order; an empty list only for typed-input tasks. Ignore the small floating star/button overlay in a corner — it is not part of the test. Identify option labels as shown (А/Б/В/Г/Д... or A/B/C/D...); if options have no labels, use А, Б, В, Г... for Ukrainian tests and A, B, C, D... for English tests. ")
+            append("options: every visible option text in order; an empty list only for typed-input tasks. Ignore the small floating star/button overlay in a corner — it is not part of the test. If options have visible labels — letters (А/Б/В/Г/Д... or A/B/C/D...) OR numbers (1, 2, 3 or 1) 2) 3) or 1. 2. 3.) — include the visible label inside each option string exactly as shown, e.g. \"A. Київ\", \"Б) Київ\", \"1) 5\", \"2. 7\". If options have no visible labels, return the option texts only, in order. ")
+            append("LABEL RULES: labels can be LETTERS or DIGITS. Read the actual label shown for each option; do not assume letters. If options are numbered (1, 2, 3...), the correct answer's letter MUST be the visible number (\"1\", \"2\", \"3\"...). Never confuse an option's numeric VALUE with its label: if option 2 says \"4\" (e.g. \"2) 4\" or \"2. 4\"), its label is \"2\" and its value/text is \"4\". If option values themselves are numbers (e.g. options \"11\", \"15\", \"17\" without visible labels), keep the exact option text and use order letters only for letter. Labels always match positions: first option = A/А/1, second = B/Б/2, third = C/В/3, fourth = D/Г/4. If there are no labels at all, use А, Б, В, Г... for Ukrainian tests and A, B, C, D... for English tests. ")
             append("STEP 2 — Solve in \"solution\" (2–6 short numbered steps, in Ukrainian if the test is Ukrainian; never guess). For math: show the actual calculation — common denominators, exponent rules (aᵐ·aⁿ=aᵐ⁺ⁿ, (aᵐ)ⁿ=aᵐⁿ, a⁻ⁿ=1/aⁿ, (a/b)⁻ⁿ=(b/a)ⁿ), simplification, solving the equation, checking the domain (denominator ≠ 0; reject extraneous roots), then substitute back and verify. Compare every option with your computed result. Checks: 5⁰=1; (−a) even power is positive; (x²−4)/(x−2)=0 has only ONE root x=−2; 0,00072=7,2·10⁻⁴; 45 600=4,56·10⁴. ")
             append("For Ukrainian language: apply the exact rule and check EVERY word in EVERY option. Apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об'єм, подвір'я, в'ялий, бур'як, комп'ютер, черв'як, з'їсти, під'їхати, роз'яснення; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути). Soft sign ь (більярд, сільський, близько, льон, сьогодні; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик). Doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя, ніччю; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). Watch straight-quote traps: осв\"ячений, рив\"єра, прем\"єра are wrong; check each word separately. ")
             append("For literature/history/other facts: identify the exact work/event and verify that similar options are not traps. ")
             append("STEP 3 — Final answer fields. In a multiple-choice test there is always at least one correct option: never return empty answers or \"none of the options is correct\" — choose the best supported option(s) according to the rules. If ONE option is correct: exactly one answers entry. If SEVERAL options are correct (multiple-select / \"кілька правильних відповідей\"): a separate answers entry for EACH correct option, in option order; never pack several answers into one entry. ")
-            append("text copies the correct option text EXACTLY as shown (or the typed answer). letter is the option label as shown: Ukrainian labels are Cyrillic А, Б, В, Г, Д (third option is \"В\", not Latin \"B\"); Latin A, B, C, D only for Latin labels; if no labels, use order. For typed answers letter is empty and input=true, with the box around the input field; several blanks = several entries. ")
+            append("text copies the correct option text EXACTLY as shown, including its visible label if the option shows one (e.g. \"2) 4\" or \"Б. Київ\"; for typed answers — the typed value). letter is the option label EXACTLY as shown: digits if options are numbered (\"1\", \"2\", \"3\"...), Cyrillic А, Б, В, Г, Д for Ukrainian letter labels (third option is \"В\", not Latin \"B\"), Latin A, B, C, D only for Latin labels; if there are no visible labels, use order letters. NEVER put the option value instead of its label in letter (if option \"2) 5\" is correct, letter is \"2\", text is \"2) 5\"; if options are unlabeled numbers \"5\", \"7\", \"9\" and 7 is correct, text is \"7\" and letter is the order letter). For typed answers letter is empty and input=true, with the box around the input field; several blanks = several entries. ")
             append("For matching/connection tasks (connect left items 1, 2, 3... with right options А, Б, В... or A, B, C...) return ONE answers entry PER PAIR: text like \"1 — В. Листя\" (left label — right label + right text), letter like \"1-В\", box around the RIGHT-side element of that pair. For ordering return one entry per position. ")
             append("Coordinates x,y,w,h (both question_box and answers) are normalized 0..1000 relative to the WHOLE screenshot including status/browser bars; x,y is the top-left corner. Make each box hug its element tightly: include the radio circle/checkbox and the full text; for option cards enclose the whole card, for plain text lines only that line. Boxes must not overlap neighbouring options. question_box tightly around the question text/prompt only (not the options); omit it or use zeros if no visible question. Verify every box against the image position before answering. ")
             append("explanation: at most 25 words, in $langName, simple and clear; state only facts you are sure about and never invent details. confidence: honest 0..1 after verification. ")
@@ -218,35 +221,74 @@ object AiClient {
         val retryAfterMs: Long = 0L
     ) : Exception("own key http $code")
 
-    /** Parses Retry-After seconds or OpenRouter's X-RateLimit-Reset (epoch ms). */
-    private fun retryAfterFromHeaders(headers: okhttp3.Headers, nowMs: Long): Long {
-        val reset = headers["X-RateLimit-Reset"]?.trim()?.toLongOrNull()
-        if (reset != null && reset > nowMs) return reset - nowMs
-        val retry = headers["Retry-After"]?.trim()?.toLongOrNull()
-        if (retry != null && retry > 0) return retry * 1000L
-        return 0L
-    }
-
-    /** Residual provider body hints for a 429 (Gemini/OpenRouter include retry delay in text). */
-    private fun retryDelayFromBody(body: String): Long {
-        val patterns = listOf(
-            Regex("\"retryDelay\"\\s*:\\s*\"(\\d+(?:\\.\\d+)?)s\""),
-            Regex("retry in (\\d+(?:\\.\\d+)?)s", RegexOption.IGNORE_CASE),
-            Regex("\"retry_after\"\\s*:\\s*(\\d+)")
-        )
-        for (re in patterns) {
-            val m = re.find(body) ?: continue
-            val sec = m.groupValues[1].toDoubleOrNull() ?: continue
-            if (sec > 0) return (sec * 1000.0).toLong()
+    /** Parses Retry-After (seconds/date) or X-RateLimit-Reset (epoch s or ms). */
+    internal fun retryAfterFromHeaders(headers: okhttp3.Headers, nowMs: Long): Long {
+        for (name in listOf("X-RateLimit-Reset", "X-Rate-Limit-Reset")) {
+            val raw = headers[name]?.trim()?.toDoubleOrNull() ?: continue
+            if (raw <= 0) continue
+            val resetMs = if (raw < 1e12) (raw * 1000.0).toLong() else raw.toLong()
+            if (resetMs > nowMs) return (resetMs - nowMs).coerceAtMost(24 * 60 * 60 * 1000L)
+        }
+        val retryRaw = headers["Retry-After"]?.trim().orEmpty()
+        if (retryRaw.isNotEmpty()) {
+            val sec = retryRaw.toDoubleOrNull()
+            if (sec != null && sec > 0) return (sec * 1000.0).toLong()
+            try {
+                val date = java.time.ZonedDateTime.parse(
+                    retryRaw,
+                    java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME
+                )
+                val delta = date.toInstant().toEpochMilli() - nowMs
+                if (delta > 0) return delta.coerceAtMost(24 * 60 * 60 * 1000L)
+            } catch (_: Exception) {
+            }
         }
         return 0L
     }
 
+    /** Residual provider body hints for a 429 (Gemini/OpenRouter/Groq include retry delay in text). */
+    internal fun retryDelayFromBody(body: String): Long {
+        val patterns = listOf(
+            Regex("\"retryDelay\"\\s*:\\s*\"(\\d+(?:\\.\\d+)?)s\"", RegexOption.IGNORE_CASE),
+            Regex("retry in (\\d+(?:\\.\\d+)?)s", RegexOption.IGNORE_CASE),
+            Regex("\"retry_after\"\\s*:\\s*\"?(\\d+(?:\\.\\d+)?)\"?", RegexOption.IGNORE_CASE)
+        )
+        for (re in patterns) {
+            val m = re.find(body) ?: continue
+            val sec = m.groupValues[1].toDoubleOrNull() ?: continue
+            if (sec > 0) return kotlin.math.round(sec * 1000.0).toLong()
+        }
+        // Groq style: "Please try again in 11m10.0319s." / "2m45.888s" / "1h2m3s".
+        val dur = Regex(
+            "(?:try again|retry) in\\s+(?:(\\d+)\\s*h)?\\s*(?:(\\d+)\\s*m(?:in)?)?\\s*(?:(\\d+(?:\\.\\d+)?)\\s*s)?",
+            RegexOption.IGNORE_CASE
+        ).find(body) ?: return 0L
+        val h = dur.groupValues[1].toDoubleOrNull() ?: 0.0
+        val m = dur.groupValues[2].toDoubleOrNull() ?: 0.0
+        val s = dur.groupValues[3].toDoubleOrNull() ?: 0.0
+        val sec = h * 3600.0 + m * 60.0 + s
+        return if (sec > 0) kotlin.math.round(sec * 1000.0).toLong() else 0L
+    }
+
     /** Pause length when a provider answers 429 without a reset header or body hint. */
-    private fun fallbackRateLimitPauseMs(code: Int, nowMs: Long, providerId: String): Long {
+    internal fun fallbackRateLimitPauseMs(
+        code: Int,
+        nowMs: Long,
+        providerId: String,
+        body: String = ""
+    ): Long {
         if (code == 429) {
-            val next = OwnProviders.nextQuotaResetMs(providerId, nowMs)
-            return if (next != null) next - nowMs else 60_000L
+            val daily = Regex(
+                "free[-_ ]models?[-_ ]per[-_ ]day|per[-_ ]day|daily|requests? per day|quota exceeded",
+                RegexOption.IGNORE_CASE
+            ).containsMatchIn(body)
+            if (daily) {
+                val next = OwnProviders.nextQuotaResetMs(providerId, nowMs)
+                if (next != null) return (next - nowMs).coerceAtMost(24 * 60 * 60 * 1000L)
+            }
+            // Upstream temporary rate limits ("retry shortly") must not park the
+            // model until the daily reset.
+            return 60_000L
         }
         if (code == 402) return 30 * 60 * 1000L
         return 0L
@@ -277,6 +319,11 @@ object AiClient {
                 body.put("max_tokens", maxOf(body.optInt("max_tokens", 0), 4000))
                 if (!body.has("reasoning")) {
                     body.put("reasoning", JSONObject().put("effort", "low"))
+                }
+                // Ask for strict JSON: some free models otherwise write their
+                // whole chain of thought into content and get truncated.
+                if (!body.has("response_format")) {
+                    body.put("response_format", JSONObject().put("type", "json_object"))
                 }
             }
             host.contains("groq.com") -> {
@@ -309,7 +356,7 @@ object AiClient {
                 val pauseUntil = if (retryAfterMs > 0 && (response.code == 429 || response.code == 402)) {
                     (nowMs + retryAfterMs).coerceAtMost(nowMs + 24 * 60 * 60 * 1000L)
                 } else {
-                    nowMs + fallbackRateLimitPauseMs(response.code, nowMs, cfg.id)
+                    nowMs + fallbackRateLimitPauseMs(response.code, nowMs, cfg.id, text)
                 }
                 throw OwnKeyHttpException(response.code, text.take(220), pauseUntil, retryAfterMs)
             }
@@ -493,54 +540,75 @@ object AiClient {
     private fun candidateList(primary: OwnProviderConfig): List<OwnProviderConfig> {
         val out = ArrayList<OwnProviderConfig>()
         val seen = HashSet<String>()
-        fun add(provider: OwnProviderPreset, model: String, baseUrl: String, keys: List<String>) {
-            if (model.isBlank() || keys.isEmpty()) return
+        fun cleanKeys(keys: List<String>): List<String> =
+            keys.map { it.trim() }.filter { it.isNotBlank() }
+        fun addOne(provider: OwnProviderPreset, model: String, baseUrl: String, key: String) {
+            if (out.size >= 60 || model.isBlank() || key.isBlank()) return
             val url = baseUrl.trim().trimEnd('/')
             if (!url.startsWith("https://")) return
-            keys.forEach { rawKey ->
-                val key = rawKey.trim()
-                if (key.isBlank()) return@forEach
-                val id = provider.id + "|" + model + "|" + key
-                if (seen.add(id)) {
-                    out.add(
-                        OwnProviderConfig(
-                            id = provider.id,
-                            label = provider.label,
-                            baseUrl = url,
-                            model = model,
-                            key = key,
-                            providerCode = provider.providerCode,
-                            keys = listOf(key)
-                        )
+            val id = provider.id + "|" + model + "|" + key
+            if (seen.add(id)) {
+                out.add(
+                    OwnProviderConfig(
+                        id = provider.id,
+                        label = provider.label,
+                        baseUrl = url,
+                        model = model,
+                        key = key,
+                        providerCode = provider.providerCode,
+                        keys = listOf(key)
                     )
+                )
+            }
+        }
+        data class Bucket(
+            val provider: OwnProviderPreset,
+            val model: String,
+            val baseUrl: String,
+            val keys: List<String>
+        )
+        val primaryPreset = OwnProviders.byId(primary.id)
+        val primaryKeys = cleanKeys(SettingsStore.ownKeys(primary.id))
+        // 1. Selected provider + selected model: every key first (preferred path).
+        primaryKeys.forEach { key ->
+            addOne(primaryPreset, primary.model, primary.baseUrl, key)
+        }
+        // 2. Fallback models/providers are interleaved round-robin by key index
+        //    so a model/project with many rate-limited keys cannot starve the
+        //    fallback to other models/providers.
+        val buckets = ArrayList<Bucket>()
+        fun addBucket(provider: OwnProviderPreset, model: String, baseUrl: String) {
+            if (model.isBlank()) return
+            val keys = cleanKeys(SettingsStore.ownKeys(provider.id))
+            if (keys.isNotEmpty()) buckets.add(Bucket(provider, model, baseUrl, keys))
+        }
+        if (!OwnProviders.isCustom(primary.id)) {
+            primaryPreset.models.map { it.id }.filter { it != primary.model }.forEach { m ->
+                buckets.add(Bucket(primaryPreset, m, primaryPreset.baseUrl, primaryKeys))
+            }
+        }
+        OwnProviders.presets.filter { it.id != OwnProviders.CUSTOM && it.id != primary.id }.forEach { p ->
+            if (SettingsStore.ownKeys(p.id).isNotEmpty()) {
+                addBucket(p, p.model, p.baseUrl)
+                p.models.map { it.id }.filter { it != p.model }.forEach { m ->
+                    addBucket(p, m, p.baseUrl)
                 }
             }
         }
-        val primaryPreset = OwnProviders.byId(primary.id)
-        val primaryKeys = SettingsStore.ownKeys(primary.id)
-        // 1. Selected provider + selected model (all its keys).
-        add(primaryPreset, primary.model, primary.baseUrl, primaryKeys)
-        // 2. Same provider, other models in catalog order.
-        if (!OwnProviders.isCustom(primary.id)) {
-            primaryPreset.models.map { it.id }.filter { it != primary.model }.forEach { m ->
-                add(primaryPreset, m, primaryPreset.baseUrl, primaryKeys)
-            }
-        }
-        // 3. Other configured providers: their default model first, then the rest.
-        OwnProviders.presets.filter { it.id != OwnProviders.CUSTOM && it.id != primary.id }.forEach { p ->
-            val keys = SettingsStore.ownKeys(p.id)
-            if (keys.isNotEmpty()) {
-                add(p, p.model, p.baseUrl, keys)
-                p.models.map { it.id }.filter { it != p.model }.forEach { m -> add(p, m, p.baseUrl, keys) }
-            }
-        }
-        // 4. Custom provider if the user configured it (and it is not primary).
         if (primary.id != OwnProviders.CUSTOM) {
-            val cKeys = SettingsStore.ownKeys(OwnProviders.CUSTOM)
+            val cKeys = cleanKeys(SettingsStore.ownKeys(OwnProviders.CUSTOM))
             val cModel = SettingsStore.ownModel(OwnProviders.CUSTOM)
             val cBase = SettingsStore.ownBaseUrl(OwnProviders.CUSTOM)
             if (cKeys.isNotEmpty() && cModel.isNotBlank()) {
-                add(OwnProviders.byId(OwnProviders.CUSTOM), cModel, cBase, cKeys)
+                buckets.add(Bucket(OwnProviders.byId(OwnProviders.CUSTOM), cModel, cBase, cKeys))
+            }
+        }
+        val maxKeys = buckets.maxOfOrNull { it.keys.size } ?: 0
+        for (ki in 0 until maxKeys) {
+            for (b in buckets) {
+                b.keys.getOrNull(ki)?.let { key ->
+                    addOne(b.provider, b.model, b.baseUrl, key)
+                }
             }
         }
         return out
@@ -627,21 +695,47 @@ object AiClient {
         )
     }
 
-    private fun extractContent(responseJson: String): String {
+    private fun contentToString(value: Any?): String = when (value) {
+        null -> ""
+        is String -> value
+        is JSONArray -> (0 until value.length()).map { contentToString(value.opt(it)) }
+            .filter { it.isNotBlank() }.joinToString("\n")
+        is JSONObject -> value.optString("text", "").ifBlank { value.optString("content", "") }
+        else -> value.toString()
+    }
+
+    internal fun extractContent(responseJson: String): String {
         val root = JSONObject(responseJson)
         val choices = root.optJSONArray("choices")
-        val message = choices
-            ?.optJSONObject(0)
-            ?.optJSONObject("message")
-        var content = message?.optString("content", "").orEmpty()
-        if (content.isBlank()) {
-            // Some responses carry the text only in reasoning_content.
-            content = message?.optString("reasoning_content", "").orEmpty()
-        }
-        if (content.isBlank()) {
+        val choice = choices?.optJSONObject(0)
+        val message = choice?.optJSONObject("message")
+        val finishReason = choice?.optString("finish_reason", "").orEmpty()
+        val content = contentToString(message?.opt("content")).trim()
+        val reasoning = listOf(
+            contentToString(message?.opt("reasoning_content")),
+            contentToString(message?.opt("reasoning")),
+            contentToString(choice?.opt("text"))
+        ).map { it.trim() }.filter { it.isNotBlank() }
+        if (content.isBlank() && reasoning.isEmpty()) {
             throw AiException("Сервіс повернув порожню відповідь. Натисніть ще раз.")
         }
-        return content
+        // Reasoning cut off by max_tokens is an unreliable draft; let the
+        // fallback chain try the next key/model instead of trusting it.
+        val usableReasoning = if (finishReason == "length" && content.isBlank()) emptyList() else reasoning
+        // Prefer the first field that actually contains a parseable JSON object
+        // (content normally, then Groq/OpenRouter `reasoning` fields). A short
+        // preamble without JSON must not hide the answer in reasoning.
+        val ordered = (if (content.isNotBlank()) listOf(content) else emptyList()) + usableReasoning
+        for (variant in ordered) {
+            if (variant.contains('{') && variant.contains('}') &&
+                jsonObjectCandidates(variant).isNotEmpty()
+            ) {
+                return variant
+            }
+        }
+        if (content.isNotBlank()) return content
+        return usableReasoning.firstOrNull()
+            ?: throw AiException("Сервіс повернув порожню відповідь. Натисніть ще раз.")
     }
 
     /**
@@ -664,7 +758,9 @@ object AiClient {
             "(ignore any floating star/button overlay in a corner) and output ONLY compact JSON, no markdown: " +
             "{\"q\":\"core expression of the question\",\"letter\":\"Б\",\"text\":\"...\",\"confidence\":0.95}. " +
             "q is a short transcription of the core question/expression only. " +
-            "letter is the correct option label (А/Б/В/Г or A/B/C/D by order), " +
+            "letter is the correct visible option label (А/Б/В/Г for Cyrillic labels, A/B/C/D for Latin labels, " +
+            "the visible number \"1\"/\"2\"/\"3\" when options are numbered; order letters if there are no visible labels — " +
+            "never put the option value instead of its label), " +
             "text is the exact correct answer text. The test is in $langName."
 
         val content = JSONArray()
@@ -732,7 +828,7 @@ object AiClient {
             "For Ukrainian language, apply the exact spelling rule and check every word: apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об'єм, подвір'я, в'ялий, бур'як, комп'ютер, черв'як; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути); soft sign ь (більярд, сільський, близько; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик); doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). " +
             "For facts/literature identify the exact work and watch for trap options. " +
             "In a multiple-choice test there is always at least one correct option: never answer that none is correct (still choose the best supported option(s)). " +
-            "letter is the correct option label (Ukrainian labels А/Б/В/Г/Д are Cyrillic; use Latin A/B/C/D only for Latin labels; by order if unlabeled). " +
+            "letter is the correct option label as shown: Ukrainian labels А/Б/В/Г/Д are Cyrillic; Latin A/B/C/D only for Latin labels; if options are numbered (1) 2) 3)...), letter is that visible number; if options have no visible labels, use order letters (A/B/C... or А/Б/В...). NEVER confuse an option VALUE with its label: if option 2 says 4 (e.g. \"2) 4\" or \"2. 4\"), letter is \"2\" and text is the exact option text; if options are bare numbers (\"5\", \"7\", \"9\") with no labels, text is the exact value and letter is the order letter. This also applies when options are plain lines without prefixes, e.g. options \"9\\n11\\n15\\n21\": if 11 is correct, letter is \"Б\" (second option), NEVER \"11\"; text is \"11\". " +
             "If SEVERAL options are correct, list ALL their labels in letter separated by commas (\"А, В\") and ALL texts in text separated by \" • \". " +
             "If the task is MATCHING (connect left items 1, 2, 3... with right options), letter lists every pair like \"1-В, 2-А, 3-Б\" and text lists the pairs like \"1-В. Листя • 2-А. Море\". " +
             "For typed/fill-in answers letter is empty and text is what to type (several blanks joined by \" • \"). " +
@@ -758,27 +854,7 @@ object AiClient {
         )
         val raw = postChain(body.toString())
 
-        fun parsePrep(rawText: String): VideoResult? {
-            val oo = jsonObjectCandidates(rawText).firstOrNull {
-                !it.optString("text", "").trim().isBlank()
-            } ?: return null
-            val tt = oo.optString("text", "").trim()
-            if (tt.isBlank() || tt.equals("null", true)) return null
-            val lettersField = oo.optString("letter", "").trim()
-            val lettersArray = oo.optJSONArray("letters")?.let { arr ->
-                (0 until arr.length()).joinToString(", ") { arr.optString(it, "").trim() }
-                    .trim(',', ' ')
-            }.orEmpty()
-            return VideoResult(
-                letter = lettersField.ifBlank { lettersArray }.take(48),
-                text = tt,
-                confidence = oo.optDouble("confidence", 0.0),
-                question = question,
-                explanation = oo.optString("explanation", "").trim()
-            )
-        }
-
-        parsePrep(raw)?.let { return it }
+        parseTextQuestionResult(raw, question)?.let { return it }
 
         // Some fallback models answer with plain text (e.g. just a number)
         // instead of JSON — accept it, unless it looks like broken JSON.
@@ -796,60 +872,472 @@ object AiClient {
 
         // Unusable answer (null text / broken JSON): retry once via the gateway.
         try {
-            val retry = parsePrep(postChain(body.toString()))
+            val retry = parseTextQuestionResult(postChain(body.toString()), question)
             if (retry != null) return retry
         } catch (_: Exception) {
         }
         throw AiException("Не вдалося розібрати відповідь. Спробуйте ще раз.")
     }
 
+    private val PREP_CYR_TO_LATIN = mapOf(
+        'А' to 'A', 'В' to 'B', 'С' to 'C', 'Е' to 'E', 'Н' to 'H',
+        'І' to 'I', 'К' to 'K', 'М' to 'M', 'О' to 'O', 'Р' to 'P',
+        'Т' to 'T', 'Х' to 'X', 'У' to 'Y'
+    )
+
+    /** Finds visible option labels written in the question text ("A) ...", "1. ..."). */
+    internal fun extractQuestionOptionInfo(question: String): OptionLabelInfo? {
+        val re = Regex(
+            "(?:^|[\\n\\r]|[:;,|]\\s*|[ \\t]{2,})(?:\\(([A-Za-zА-Яа-яІЇЄҐ]|[0-9]{1,2})\\)|([A-Za-zА-Яа-яІЇЄҐ]|[0-9]{1,2})\\s*[\\)\\.:])\\s+\\S"
+        )
+        val letters = mutableListOf<String>()
+        val numbers = mutableListOf<String>()
+        for (m in re.findAll(question)) {
+            val label = m.groupValues[1].ifBlank { m.groupValues[2] }
+            if (label.isBlank()) continue
+            if (label[0].isDigit()) numbers.add(label) else letters.add(label)
+        }
+        fun bestInfo(raw: List<String>): OptionLabelInfo? {
+            if (raw.size < 2) return null
+            var best: OptionLabelInfo? = null
+            for (s in raw.indices) {
+                for (e in (s + 2)..raw.size) {
+                    val slice = raw.subList(s, e)
+                    val synthetic = slice.map { "$it) option" }
+                    val info = OptionResolver.inferOptionLabels(synthetic)
+                    if (info.style != "none" && info.labels.size >= 2 &&
+                        (best == null || info.labels.size > best.labels.size)
+                    ) {
+                        best = info
+                    }
+                }
+            }
+            return best
+        }
+        val bestLetters = bestInfo(letters)
+        val bestNumbers = bestInfo(numbers)
+        return when {
+            bestLetters != null && bestNumbers != null ->
+                if (bestLetters.labels.size >= bestNumbers.labels.size) bestLetters else bestNumbers
+            bestLetters != null -> bestLetters
+            else -> bestNumbers
+        }
+    }
+
+    private fun normalizePrepLetter(raw: String, info: OptionLabelInfo): String {
+        val tokens = raw.split(Regex("[,;\\s]+")).map { it.trim() }.filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return raw
+        val out = mutableListOf<String>()
+        for (tok in tokens) {
+            val clean = tok.trim('(', ')', '.', ',', ':', '"', '\'')
+            if (clean.isEmpty() || clean.contains('-') || clean.contains('–') || clean.contains('—')) {
+                out.add(tok)
+                continue
+            }
+            val upper = clean.uppercase()
+            var idx = -1
+            if (upper.all { it.isDigit() }) {
+                val exact = info.labels.indexOfFirst { it == upper }
+                if (exact >= 0) {
+                    idx = exact
+                } else {
+                    val n = upper.toIntOrNull()
+                    if (n != null && n in 1..info.labels.size) idx = n - 1
+                }
+            } else if (upper.length == 1) {
+                val ch = upper[0]
+                when (info.style) {
+                    "latin" -> {
+                        val li = OptionResolver.LATIN.indexOf(ch.toString())
+                        if (li >= 0) {
+                            idx = li
+                        } else {
+                            val ci = OptionResolver.CYRILLIC.indexOf(ch.toString())
+                            if (ci >= 0 && ci < info.labels.size) {
+                                idx = ci
+                            } else {
+                                val mapped = PREP_CYR_TO_LATIN[ch]
+                                if (mapped != null) idx = OptionResolver.LATIN.indexOf(mapped.toString())
+                            }
+                        }
+                    }
+                    "cyrillic" -> {
+                        val li = OptionResolver.LATIN.indexOf(ch.toString())
+                        if (li >= 0) {
+                            idx = li
+                        } else {
+                            var ci = OptionResolver.CYRILLIC.indexOf(ch.toString())
+                            if (ci < 0 && ch == 'Ґ') ci = 4
+                            idx = ci
+                        }
+                    }
+                    else -> { // numeric labels
+                        val li = OptionResolver.LATIN.indexOf(ch.toString())
+                        if (li >= 0) {
+                            idx = li
+                        } else {
+                            val ci = OptionResolver.CYRILLIC.indexOf(ch.toString())
+                            if (ci >= 0) {
+                                idx = ci
+                            } else {
+                                val mapped = PREP_CYR_TO_LATIN[ch]
+                                if (mapped != null) idx = OptionResolver.LATIN.indexOf(mapped.toString())
+                            }
+                        }
+                    }
+                }
+            }
+            if (idx in info.labels.indices) out.add(info.labels[idx]) else out.add(tok)
+        }
+        return out.distinct().joinToString(", ")
+    }
+
+    /**
+     * Parses the text-mode ("Перевір себе") answer. Choice letters returned in
+     * the wrong alphabet/script are mapped onto the option labels written in
+     * the question (Latin/Ukrainian/numeric), and a model-hallucinated choice
+     * letter for a typed open question is dropped.
+     */
+    internal fun parseTextQuestionResult(rawText: String, question: String): VideoResult? {
+        val labelInfo = extractQuestionOptionInfo(question)
+        val hasChoiceLabels = labelInfo != null
+        val oo = jsonObjectCandidates(rawText).firstOrNull {
+            val t = it.optString("text", "").trim()
+            t.isNotBlank() || it.optString("letter", "").isNotBlank() ||
+                (it.optJSONArray("letters")?.length() ?: 0) > 0
+        } ?: return null
+        var tt = oo.optString("text", "").trim()
+        if (tt.equals("null", true)) tt = ""
+        val lettersField = oo.optString("letter", "").trim()
+        val lettersArray = oo.optJSONArray("letters")?.let { arr ->
+            (0 until arr.length()).joinToString(", ") { arr.optString(it, "").trim() }
+                .trim(',', ' ')
+        }.orEmpty()
+        var letter = lettersField.ifBlank { lettersArray }
+        if (labelInfo != null) {
+            if (letter.isNotBlank()) letter = normalizePrepLetter(letter, labelInfo)
+        } else if (letter.isNotBlank()) {
+            // Bare unlabeled options written as plain lines/tokens in the
+            // question (e.g. "9\n11\n15\n21"): keep a single order letter when
+            // the answer text really is one of those options; otherwise drop
+            // a hallucinated letter on a typed/open question.
+            val textIsOptionToken = tt.isNotBlank() && !letter.equals(tt, true) &&
+                (letter.length == 1 || letter.all { it.isDigit() }) &&
+                Regex("(?:^|[\\s\\n\\r,;])" + Regex.escape(tt) + "(?:$|[\\s\\n\\r,;])")
+                    .containsMatchIn(question)
+            if (!textIsOptionToken) letter = ""
+        }
+        if (tt.isBlank() && letter.isBlank()) return null
+        return VideoResult(
+            letter = letter.take(48),
+            text = tt,
+            confidence = oo.optDouble("confidence", 0.0),
+            question = question,
+            explanation = oo.optString("explanation", "").trim()
+        )
+    }
+
+    private data class RawAnswer(
+        val text: String,
+        val letter: String,
+        val box: BoxNorm?,
+        val isInput: Boolean,
+        val indexes: List<Int>
+    )
+
     fun parseResult(raw: String): AnalysisResult {
         val candidates = jsonObjectCandidates(raw)
         if (candidates.isEmpty()) {
-            throw AiException("Не вдалося розібрати відповідь. Натисніть кружок ще раз.")
-        }
-        // Prefer the candidate that actually carries the answer schema; this
-        // also skips any stray JSON-looking text a provider may surround the
-        // real answer with.
-        val obj = candidates.firstOrNull {
-            it.has("answers") || it.has("correct_answer") || it.has("question")
-        } ?: candidates.first()
-
-        val answers = mutableListOf<CorrectAnswer>()
-        val arr = obj.optJSONArray("answers")
-        if (arr != null) {
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i) ?: continue
-                val text = item.optString("text", "").trim()
-                if (text.isBlank() || text.equals("null", true)) continue
-                val box = if (item.has("x") && item.has("y")) {
-                    BoxNorm(
-                        x = item.optInt("x", 0),
-                        y = item.optInt("y", 0),
-                        w = item.optInt("w", 200),
-                        h = item.optInt("h", 60)
-                    ).clamped()
-                } else null
-                answers.add(
-                    CorrectAnswer(
-                        text = text,
-                        box = box,
-                        isInput = item.optBoolean("input", false),
-                        letter = item.optString("letter", "").trim().take(8)
-                    )
+            // Some custom/fallback models answer with plain text instead of
+            // JSON. Accept a short plain answer instead of failing the solve.
+            val plain = raw.trim().trim('`', '"', '\'')
+            if (plain.isNotBlank() && plain.length <= 200 && !plain.startsWith("{") &&
+                !plain.equals("null", true) && !plain.startsWith("data:")
+            ) {
+                val single = plain.replace(Regex("\\s+"), " ")
+                val letterOnly = if (single.length == 1 && single[0].isLetter()) single else ""
+                return AnalysisResult(
+                    question = "",
+                    answers = listOf(
+                        CorrectAnswer(
+                            text = if (letterOnly.isNotEmpty()) "" else single,
+                            box = null,
+                            isInput = false,
+                            letter = letterOnly
+                        )
+                    ),
+                    explanation = "",
+                    confidence = 0.4
                 )
             }
+            throw AiException("Не вдалося розібрати відповідь. Натисніть кружок ще раз.")
         }
-        if (answers.isEmpty()) {
-            val single = obj.optString("correct_answer", "").trim()
-            if (single.isNotBlank()) answers.add(CorrectAnswer(single, null))
+
+        fun answerScore(o: JSONObject): Int {
+            var score = 0
+            if (o.has("answers")) score += 6
+            if (o.has("options")) score += 5
+            if (o.has("question") || o.has("q")) score += 3
+            if (o.has("indexes") || o.has("index") || o.has("answer_index") ||
+                o.has("correct_index") || o.has("option_index")
+            ) score += 3
+            if (o.has("letter") || o.has("letters")) score += 2
+            if (o.has("text") || o.has("correct_answer") || o.has("answer") || o.has("answer_text")) score += 1
+            return score
+        }
+
+        // Prefer the candidate that carries the answer schema; this also
+        // skips stray JSON-looking text around the real answer.
+        var obj: JSONObject = candidates[0]
+        var bestScore = answerScore(obj)
+        for (i in 1 until candidates.size) {
+            val sc = answerScore(candidates[i])
+            if (sc >= bestScore) {
+                bestScore = sc
+                obj = candidates[i]
+            }
+        }
+
+        fun numOf(v: Any?): Double? = when (v) {
+            null, JSONObject.NULL -> null
+            is Number -> v.toDouble()
+            is String -> v.trim().replace(',', '.').removeSuffix("%").toDoubleOrNull()
+            else -> null
+        }
+
+        fun boxFromNumbers(
+            x: Double, y: Double, w: Double, h: Double
+        ): BoxNorm? {
+            if (!x.isFinite() || !y.isFinite() || !w.isFinite() || !h.isFinite()) return null
+            if (w <= 0 || h <= 0) return null
+            return BoxNorm(
+                x = kotlin.math.round(x).toInt(),
+                y = kotlin.math.round(y).toInt(),
+                w = kotlin.math.round(w).toInt(),
+                h = kotlin.math.round(h).toInt()
+            ).clamped()
+        }
+
+        // Accepts the requested {x,y,w,h} object as well as common vision-model
+        // variants: [x1,y1,x2,y2] corners, [x,y,w,h] arrays, {x1,y1,x2,y2},
+        // {left,top,right,bottom} and nested box/bbox fields.
+        fun parseBoxValue(v: Any?): BoxNorm? {
+            if (v == null || v == JSONObject.NULL) return null
+            if (v is JSONArray) {
+                if (v.length() < 4) return null
+                val a = (0 until 4).map { numOf(v.opt(it)) ?: return null }
+                val x0 = a[0]; val y0 = a[1]; val x1 = a[2]; val y1 = a[3]
+                val cornersValid = x1 > x0 && y1 > y0
+                if (cornersValid) {
+                    val cw = x1 - x0
+                    val ch = y1 - y0
+                    val xywhPlausible = x0 + x1 <= 1050 && y0 + y1 <= 1050
+                    // Very thin "corner height" is usually an [x,y,w,h] array.
+                    val looksLikeXywh = ch < 25 && xywhPlausible && y1 >= 40
+                    if (!looksLikeXywh && cw >= 8 && ch >= 8) {
+                        return boxFromNumbers(x0, y0, cw, ch)
+                    }
+                }
+                val xywhPlausible = x0 + x1 <= 1050 && y0 + y1 <= 1050
+                if (xywhPlausible) return boxFromNumbers(x0, y0, x1, y1)
+                if (cornersValid && x1 - x0 >= 8 && y1 - y0 >= 8) {
+                    return boxFromNumbers(x0, y0, x1 - x0, y1 - y0)
+                }
+                return null
+            }
+            if (v is JSONObject) {
+                for (key in listOf("box", "bbox", "rect", "rectangle")) {
+                    val nested = parseBoxValue(v.opt(key))
+                    if (nested != null) return nested
+                }
+                val x1 = numOf(v.opt("x1") ?: v.opt("left"))
+                val y1 = numOf(v.opt("y1") ?: v.opt("top"))
+                val x2 = numOf(v.opt("x2") ?: v.opt("right") ?: v.opt("xmax"))
+                val y2 = numOf(v.opt("y2") ?: v.opt("bottom") ?: v.opt("ymax"))
+                if (x1 != null && y1 != null && x2 != null && y2 != null && x2 > x1 && y2 > y1) {
+                    return boxFromNumbers(x1, y1, x2 - x1, y2 - y1)
+                }
+                val x = numOf(v.opt("x") ?: v.opt("left") ?: v.opt("xmin"))
+                val y = numOf(v.opt("y") ?: v.opt("top") ?: v.opt("ymin"))
+                val w = numOf(v.opt("w") ?: v.opt("width") ?: v.opt("dx"))
+                val h = numOf(v.opt("h") ?: v.opt("height") ?: v.opt("dy"))
+                if (x != null && y != null && w != null && h != null) {
+                    return boxFromNumbers(x, y, w, h)
+                }
+            }
+            return null
+        }
+
+        fun boxOf(item: JSONObject): BoxNorm? {
+            for (key in listOf("box", "bbox", "rect", "rectangle")) {
+                val b = parseBoxValue(item.opt(key))
+                if (b != null) return b
+            }
+            val xVal = item.opt("x")
+            if (xVal is JSONArray) return parseBoxValue(xVal)
+            if (item.has("x") && item.has("y")) {
+                val direct = parseBoxValue(item)
+                if (direct != null) return direct
+                val x = numOf(item.opt("x"))
+                val y = numOf(item.opt("y"))
+                if (x != null && y != null) {
+                    return boxFromNumbers(x, y, 200.0, 60.0)
+                }
+            }
+            return null
+        }
+
+        fun rawTextOf(v: Any?): String = when (v) {
+            null, JSONObject.NULL -> ""
+            is String -> v.trim()
+            is Number, is Boolean -> v.toString()
+            is JSONArray -> (0 until v.length()).map { rawTextOf(v.opt(it)) }
+                .filter { it.isNotBlank() }.joinToString(" • ")
+            is JSONObject -> {
+                var found = ""
+                for (k in listOf("text", "answer", "correct_answer", "answer_text", "value")) {
+                    val s = rawTextOf(v.opt(k))
+                    if (s.isNotBlank() && !s.equals("null", true)) {
+                        found = s
+                        break
+                    }
+                }
+                found
+            }
+            else -> v.toString().trim()
+        }
+
+        fun firstText(vararg values: Any?): String {
+            for (v in values) {
+                val s = rawTextOf(v)
+                if (s.isNotBlank() && !s.equals("null", true)) return s
+            }
+            return ""
+        }
+
+        fun lettersOf(item: JSONObject): String {
+            val out = mutableListOf<String>()
+            fun addValue(v: Any?) {
+                when (v) {
+                    null, JSONObject.NULL -> {}
+                    is JSONArray -> for (i in 0 until v.length()) addValue(v.opt(i))
+                    is JSONObject -> addValue(v.opt("letter") ?: v.opt("label"))
+                    is String -> {
+                        val t = v.trim()
+                        if (t.isNotBlank() && !t.equals("null", true)) out.add(t)
+                    }
+                    is Number -> out.add(v.toString())
+                    else -> {}
+                }
+            }
+            addValue(item.opt("letters"))
+            if (out.isEmpty()) addValue(item.opt("letter"))
+            return out.distinct().joinToString(", ")
+        }
+
+        fun parseIndexValue(v: Any?): List<Int> {
+            val out = mutableListOf<Int>()
+            fun addOne(x: Any?) {
+                when (x) {
+                    null, JSONObject.NULL -> {}
+                    is Number -> {
+                        val i = x.toInt()
+                        if (i >= 0) out.add(i)
+                    }
+                    is String -> {
+                        val t = x.trim()
+                        if (t.matches(Regex("\\d+"))) {
+                            out.add(t.toInt())
+                        } else if (t.matches(Regex("\\d+(?:\\s*[,;]\\s*\\d+)+"))) {
+                            t.split(Regex("[,;]")).forEach { p ->
+                                p.trim().toIntOrNull()?.let { if (it >= 0) out.add(it) }
+                            }
+                        }
+                    }
+                    is JSONArray -> for (i in 0 until x.length()) addOne(x.opt(i))
+                    else -> {}
+                }
+            }
+            addOne(v)
+            return out
+        }
+
+        fun indexesOf(item: JSONObject): List<Int> {
+            for (key in listOf(
+                "indexes", "index", "answer_index", "correct_index",
+                "option_index", "correctIndex", "optionIndex"
+            )) {
+                val parsed = parseIndexValue(item.opt(key))
+                if (parsed.isNotEmpty()) return parsed
+            }
+            return emptyList()
+        }
+
+        fun textOfItem(item: JSONObject): String = firstText(
+            item.opt("text"), item.opt("answer"), item.opt("answer_text"),
+            item.opt("correct_answer"), item.opt("correct_answers"), item.opt("value")
+        )
+
+        fun rawAnswerFromObject(item: JSONObject): RawAnswer? {
+            val text = textOfItem(item)
+            val letter = lettersOf(item)
+            val indexes = indexesOf(item)
+            val isInput = item.optBoolean("input", false) || item.optBoolean("is_input", false)
+            if (text.isBlank() && letter.isBlank() && indexes.isEmpty()) return null
+            return RawAnswer(
+                text = text,
+                letter = letter,
+                box = boxOf(item),
+                isInput = isInput,
+                indexes = indexes
+            )
+        }
+
+        val rawAnswers = mutableListOf<RawAnswer>()
+        when (val arrVal = obj.opt("answers")) {
+            is JSONArray -> {
+                for (i in 0 until arrVal.length()) {
+                    val item = arrVal.opt(i)
+                    if (item is JSONObject) {
+                        rawAnswerFromObject(item)?.let { rawAnswers.add(it) }
+                    } else {
+                        val single = rawTextOf(item)
+                        if (single.isNotBlank() && !single.equals("null", true)) {
+                            rawAnswers.add(RawAnswer(single, "", null, false, emptyList()))
+                        }
+                    }
+                }
+            }
+            is JSONObject -> rawAnswerFromObject(arrVal)?.let { rawAnswers.add(it) }
+            else -> {}
+        }
+
+        if (rawAnswers.isEmpty()) {
+            val nested = obj.optJSONObject("answer")
+            val text = firstText(
+                nested?.opt("text"), nested?.opt("answer"), nested?.opt("correct_answer"),
+                obj.opt("text"), obj.opt("answer_text"), obj.opt("correct_answer"),
+                obj.opt("correct_answers"),
+                if (obj.opt("answer") !is JSONObject) obj.opt("answer") else null
+            )
+            val letter = if (nested != null) {
+                lettersOf(nested).ifBlank { lettersOf(obj) }
+            } else lettersOf(obj)
+            val indexes = if (nested != null) {
+                indexesOf(nested).ifEmpty { indexesOf(obj) }
+            } else indexesOf(obj)
+            val isInput = (nested?.optBoolean("input", false) ?: false) || obj.optBoolean("input", false)
+            val box = nested?.let { boxOf(it) } ?: boxOf(obj)
+            if (text.isNotBlank() || letter.isNotBlank() || indexes.isNotEmpty()) {
+                rawAnswers.add(RawAnswer(text, letter, box, isInput, indexes))
+            }
         }
 
         // Drop near-duplicate boxes (same spot reported twice).
-        val dedupedAnswers = mutableListOf<CorrectAnswer>()
-        for (a in answers) {
+        val dedupedRaw = mutableListOf<RawAnswer>()
+        for (a in rawAnswers) {
             val b = a.box
-            val duplicate = b != null && dedupedAnswers.any { existing ->
+            val duplicateBox = b != null && dedupedRaw.any { existing ->
                 val eb = existing.box
                 if (eb == null) {
                     false
@@ -861,128 +1349,195 @@ object AiClient {
                     minArea > 0 && inter.toFloat() / minArea.toFloat() > 0.7f
                 }
             }
-            if (!duplicate) dedupedAnswers.add(a)
+            val exactDuplicate = a.box == null && dedupedRaw.any { existing ->
+                existing.box == null && existing.text == a.text &&
+                    existing.letter == a.letter && existing.indexes == a.indexes &&
+                    existing.isInput == a.isInput
+            }
+            if (!duplicateBox && !exactDuplicate) dedupedRaw.add(a)
         }
 
         val allOptions = mutableListOf<String>()
-        obj.optJSONArray("options")?.let { opts ->
-            for (i in 0 until minOf(opts.length(), 12)) {
-                val t = opts.optString(i, "").trim().take(160)
+        fun optionTextOf(v: Any?): String = when (v) {
+            null, JSONObject.NULL -> ""
+            is String -> v.trim()
+            is JSONObject -> firstText(
+                v.opt("text"), v.opt("label"), v.opt("answer"), v.opt("value")
+            )
+            is JSONArray -> (0 until v.length()).map { optionTextOf(v.opt(it)) }
+                .filter { it.isNotBlank() }.joinToString(" ")
+            else -> v.toString().trim()
+        }
+        val optArr = obj.optJSONArray("options")
+        if (optArr != null) {
+            for (i in 0 until minOf(optArr.length(), 40)) {
+                val t = optionTextOf(optArr.opt(i)).take(300)
                 if (t.isNotBlank()) allOptions.add(t)
             }
         }
 
         // Structural normalization before anything reaches the UI:
-        // 1) a single entry that packed several answers into its text is split
-        //    into one entry per matched option (multi-select / matching);
-        // 2) letters are derived from the matched option position (not raw
-        //    model glyphs): Ukrainian labels are А, Б, В, Г... (Cyrillic), so
-        //    Latin lookalikes like B/C/D must not shift the chosen option.
-        val normKey = { s: String ->
-            s.trim().lowercase()
-                .replace(Regex("[“”„‟ʼ’`]"), "'")
-                .replace(Regex("\\s+"), " ")
-        }
-        val cyrillicAlphabet = listOf("А", "Б", "В", "Г", "Д", "Е", "Ж", "З", "Є", "И", "І")
-        val latinAlphabet = listOf("A", "B", "C", "D", "E", "F", "G", "H")
-        fun letterForIndex(idx: Int, cyrillic: Boolean): String {
-            val alphabet = if (cyrillic) cyrillicAlphabet else latinAlphabet
-            return alphabet.getOrElse(idx) { "${idx + 1}" }
-        }
-        fun startsWithLabel(opt: String, labels: String): Boolean {
-            val s = opt.trim()
-            if (s.isEmpty() || labels.indexOf(s[0]) < 0) return false
-            if (s.length == 1) return true
-            val next = s[1]
-            return next.isWhitespace() || next == '.' || next == ')' || next == ':' || next == '—' || next == '-'
-        }
-        val cyrLabels = allOptions.count { startsWithLabel(it, "АБВГДЕЄЖЗ") }
-        val latLabels = allOptions.count { startsWithLabel(it, "ABCDEFGH") }
-        val answerLetters = dedupedAnswers.joinToString(" ") { it.letter }
-        val questionText = obj.optString("question", "")
+        // 1) a single entry that packed several answers into its text or letter
+        //    is split into one entry per matched option (multi-select/matching);
+        // 2) multi indexes[index, ...] are expanded into separate answers;
+        // 3) labels are derived from the option styles actually shown on the
+        //    page (letters Latin/Ukrainian, digits 1..N, or order letters when
+        //    there are no visible labels);
+        // 4) text matching strips visible labels, so "2. Львів" matches both
+        //    "Львів" and "2. Львів" (also for short options like "1. 5").
+        val labelInfo = OptionResolver.inferOptionLabels(allOptions)
+        val answerLetters = dedupedRaw.joinToString(" ") { it.letter }
+        val questionText = obj.optString("question", obj.optString("q", ""))
         val qCyr = questionText.count { it in '\u0400'..'\u04FF' }
         val qLat = questionText.count { (it in 'A'..'Z') || (it in 'a'..'z') }
         val cyrillicContext = when {
-            cyrLabels > latLabels -> true
-            latLabels > cyrLabels -> false
+            labelInfo.style == "cyrillic" -> true
+            labelInfo.style == "latin" || labelInfo.style == "numeric" -> false
             answerLetters.any { it in '\u0400'..'\u04FF' } -> true
             qCyr > 0 -> qCyr >= qLat
             else -> allOptions.any { it.any { c -> c in '\u0400'..'\u04FF' } }
         }
-        fun mapLetterToContext(letter: String): String {
-            val t = letter.trim()
-            if (t.length == 1) {
-                val idx = "ABCDEFGH".indexOf(t.uppercase())
-                if (idx >= 0 && cyrillicContext) return letterForIndex(idx, true)
-            }
-            val pair = Regex("^(\\d+)\\s*[-–—]\\s*([A-Ha-h])$").matchEntire(t)
-            if (pair != null && cyrillicContext) {
-                val idx = "ABCDEFGH".indexOf(pair.groupValues[2].uppercase())
-                if (idx >= 0) return pair.groupValues[1] + "-" + letterForIndex(idx, true)
-            }
-            return t
-        }
-        var finalAnswers: List<CorrectAnswer> = dedupedAnswers
-        if (finalAnswers.size == 1 && allOptions.size >= 2) {
-            val only = finalAnswers[0]
-            val parts = only.text.split(" • ", "; ").map { it.trim() }.filter { it.isNotBlank() }
-            if (parts.size >= 2) {
-                val matched = parts.map { part ->
-                    val nPart = normKey(part)
-                    val exact = allOptions.indexOfFirst { opt -> normKey(opt) == nPart }
-                    if (exact >= 0) exact else allOptions.indexOfFirst { opt ->
-                        val nOpt = normKey(opt)
-                        nOpt.isNotBlank() && (nPart.contains(nOpt) || nOpt.contains(nPart))
+
+        var expanded: List<RawAnswer> = dedupedRaw
+
+        // Split one packed multi-answer ("Київ • Львів", "1-А • 2-Б").
+        if (expanded.size == 1 && allOptions.size >= 2) {
+            val only = expanded[0]
+            if (!only.isInput && only.text.isNotBlank()) {
+                val parts = only.text.split(Regex("\\s*(?:•|;|\\n)\\s*"))
+                    .map { it.trim() }.filter { it.isNotBlank() }
+                if (parts.size >= 2) {
+                    val matched = parts.map { part ->
+                        OptionResolver.matchOptionIndexes(part, allOptions).firstOrNull() ?: -1
+                    }
+                    if (matched.all { it >= 0 } && matched.distinct().size == matched.size) {
+                        expanded = matched.map { idx ->
+                            RawAnswer("", "", only.box, false, listOf(idx))
+                        }
                     }
                 }
-                if (matched.all { it >= 0 } && matched.distinct().size == matched.size) {
-                    finalAnswers = matched.map { idx ->
+            }
+        }
+
+        // Split one packed letter answer ("A, C" / "1, 3").
+        if (expanded.size == 1 && allOptions.size >= 2) {
+            val only = expanded[0]
+            if (!only.isInput && only.text.isBlank() && only.indexes.isEmpty() && only.letter.isNotBlank()) {
+                val tokens = only.letter.split(Regex("[,;\\s]+")).map { it.trim() }.filter { it.isNotBlank() }
+                if (tokens.size >= 2) {
+                    expanded = tokens.map { tok -> RawAnswer("", tok, only.box, false, emptyList()) }
+                }
+            }
+        }
+
+        // Expand multiple 0-based indexes into separate answers.
+        if (expanded.size == 1) {
+            val only = expanded[0]
+            if (!only.isInput && only.indexes.size > 1 && only.text.isBlank() && only.letter.isBlank()) {
+                expanded = only.indexes.filter { it in allOptions.indices }.distinct().map { idx ->
+                    RawAnswer("", "", only.box, false, listOf(idx))
+                }
+            }
+        }
+
+        val finalAnswers = mutableListOf<CorrectAnswer>()
+        for (ans in expanded) {
+            if (ans.isInput) {
+                if (ans.text.isNotBlank()) {
+                    finalAnswers.add(CorrectAnswer(text = ans.text, box = ans.box, isInput = true, letter = ""))
+                }
+                continue
+            }
+            if (ans.text.isBlank() && ans.letter.isBlank() && ans.indexes.isNotEmpty()) {
+                val idx = ans.indexes.firstOrNull { it in allOptions.indices }
+                if (idx != null) {
+                    val label = OptionResolver.labelForIndex(idx, labelInfo, cyrillicContext)
+                    finalAnswers.add(
                         CorrectAnswer(
                             text = allOptions[idx],
-                            box = only.box,
+                            box = ans.box,
                             isInput = false,
-                            letter = letterForIndex(idx, cyrillicContext)
+                            letter = label.take(16)
                         )
-                    }
+                    )
+                } else {
+                    val idxRaw = ans.indexes.first()
+                    val label = OptionResolver.labelForIndex(idxRaw, labelInfo, cyrillicContext)
+                    finalAnswers.add(
+                        CorrectAnswer(text = "", box = ans.box, isInput = false, letter = label.take(16))
+                    )
                 }
+                continue
             }
-        }
-        finalAnswers = finalAnswers.map { ans ->
-            if (ans.isInput) return@map ans
-            val exactIdx = allOptions.indexOfFirst { opt -> normKey(opt) == normKey(ans.text) }
-            val idx = if (exactIdx >= 0) exactIdx else allOptions.indexOfFirst { opt ->
-                val nOpt = normKey(opt)
-                val nAns = normKey(ans.text)
-                nOpt.isNotBlank() && nAns.isNotBlank() &&
-                    ((nAns.length >= 4 && nAns.contains(nOpt)) || (nOpt.length >= 4 && nOpt.contains(nAns)))
-            }
+            val (idx, label) = OptionResolver.resolveAnswer(
+                text = ans.text,
+                rawLetter = ans.letter,
+                options = allOptions,
+                info = labelInfo,
+                cyrillicContext = cyrillicContext
+            )
             if (idx >= 0) {
-                ans.copy(letter = letterForIndex(idx, cyrillicContext))
-            } else if (ans.letter.isNotBlank()) {
-                ans.copy(letter = mapLetterToContext(ans.letter))
+                val isPairLetter = Regex("^\\d+\\s*[-–—]\\s*.+$").matches(ans.letter.trim())
+                val isPairText = Regex("^\\s*\\d+\\s*[-–—]\\s*").containsMatchIn(ans.text.trim())
+                val textOut = if (isPairLetter || isPairText) {
+                    if (ans.text.isNotBlank()) ans.text else allOptions[idx]
+                } else {
+                    allOptions[idx]
+                }
+                finalAnswers.add(
+                    CorrectAnswer(
+                        text = textOut,
+                        box = ans.box,
+                        isInput = false,
+                        letter = label.take(16)
+                    )
+                )
+            } else if (ans.indexes.isNotEmpty()) {
+                val idx2 = ans.indexes.firstOrNull { it in allOptions.indices }
+                if (idx2 != null) {
+                    val label2 = OptionResolver.labelForIndex(idx2, labelInfo, cyrillicContext)
+                    finalAnswers.add(
+                        CorrectAnswer(
+                            text = allOptions[idx2],
+                            box = ans.box,
+                            isInput = false,
+                            letter = label2.take(16)
+                        )
+                    )
+                } else {
+                    finalAnswers.add(
+                        CorrectAnswer(
+                            text = ans.text,
+                            box = ans.box,
+                            isInput = false,
+                            letter = (label.ifBlank { ans.letter }).take(16)
+                        )
+                    )
+                }
             } else {
-                ans
+                finalAnswers.add(
+                    CorrectAnswer(
+                        text = ans.text,
+                        box = ans.box,
+                        isInput = false,
+                        letter = label.take(16)
+                    )
+                )
             }
         }
 
-        val questionBoxObj = obj.optJSONObject("question_box") ?: obj.optJSONObject("questionBox")
-        val questionBox = questionBoxObj?.let { qb ->
-            val qw = qb.optInt("w", 0)
-            val qh = qb.optInt("h", 0)
-            if (qb.has("x") && qb.has("y") && qw > 0 && qh > 0) {
-                BoxNorm(
-                    x = qb.optInt("x", 0),
-                    y = qb.optInt("y", 0),
-                    w = qw,
-                    h = qh
-                ).clamped()
-            } else null
+        val dedupedAnswers = finalAnswers.distinctBy {
+            listOf(it.text, it.letter, it.isInput.toString())
         }
+
+        val questionBox = parseBoxValue(obj.opt("question_box"))
+            ?: parseBoxValue(obj.opt("questionBox"))
+            ?: parseBoxValue(obj.opt("question_rect"))
 
         return AnalysisResult(
-            question = obj.optString("question", "").trim(),
+            question = questionText.trim(),
             questionBox = questionBox,
-            answers = finalAnswers,
+            answers = dedupedAnswers,
             options = allOptions,
             explanation = obj.optString("explanation", "").trim(),
             confidence = obj.optDouble("confidence", 0.0),
@@ -1015,6 +1570,25 @@ object AiClient {
         return root.toString()
     }
 
+    /** True when a '}' is followed by `, "key" :` (a stray early object close). */
+    private fun looksLikeNextKey(s: String, closeIdx: Int): Boolean {
+        var j = closeIdx + 1
+        while (j < s.length && s[j].isWhitespace()) j++
+        if (j >= s.length || s[j] != ',') return false
+        j++
+        while (j < s.length && s[j].isWhitespace()) j++
+        if (j >= s.length || s[j] != '"') return false
+        j++
+        while (j < s.length && s[j] != '"') {
+            if (s[j] == '\\') j++
+            j++
+        }
+        if (j >= s.length) return false
+        j++
+        while (j < s.length && s[j].isWhitespace()) j++
+        return j < s.length && s[j] == ':'
+    }
+
     private fun balancedJsonObject(cleaned: String, start: Int): String? {
         var depth = 0
         var inString = false
@@ -1034,11 +1608,61 @@ object AiClient {
             } else if (c == '{') {
                 depth++
             } else if (c == '}') {
+                // Models sometimes close the top-level object early, e.g.
+                // {"solution":"..."},"question":... — ignore that stray '}'
+                // and keep collecting until the real end of the object.
+                if (depth == 1 && looksLikeNextKey(cleaned, i)) continue
                 depth--
                 if (depth == 0) return cleaned.substring(start, i + 1)
             }
         }
         return null
+    }
+
+    /** Removes stray top-level '}' characters followed by `, "key" :`. */
+    private fun repairStrayBraces(raw: String): String {
+        val s = raw
+        val out = StringBuilder(s.length)
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (inString) {
+                out.append(c)
+                if (escaped) escaped = false
+                else if (c == '\\') escaped = true
+                else if (c == '"') inString = false
+                i++
+                continue
+            }
+            if (c == '"') {
+                inString = true
+                out.append(c)
+                i++
+                continue
+            }
+            if (c == '{') {
+                depth++
+                out.append(c)
+                i++
+                continue
+            }
+            if (c == '}') {
+                if (depth == 1 && looksLikeNextKey(s, i)) {
+                    i++
+                    continue
+                }
+                depth--
+                out.append(c)
+                i++
+                continue
+            }
+            out.append(c)
+            i++
+        }
+        return out.toString()
     }
 
     /**
@@ -1062,6 +1686,28 @@ object AiClient {
             if (c == '"') {
                 out.append(c)
                 inString = false
+                i++
+                continue
+            }
+            // Raw control characters inside strings are invalid JSON but
+            // models emit them often (especially multiline solutions).
+            if (c == '\n') {
+                out.append("\\n")
+                i++
+                continue
+            }
+            if (c == '\r') {
+                out.append("\\r")
+                i++
+                continue
+            }
+            if (c == '\t') {
+                out.append("\\t")
+                i++
+                continue
+            }
+            if (c.code < 0x20) {
+                out.append("\\u").append(String.format("%04x", c.code))
                 i++
                 continue
             }
@@ -1098,6 +1744,120 @@ object AiClient {
         return out.toString()
     }
 
+    /** Removes trailing commas before } or ] (outside strings). */
+    private fun stripTrailingCommas(raw: String): String {
+        val s = raw
+        val out = StringBuilder(s.length)
+        var inString = false
+        var escaped = false
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (inString) {
+                out.append(c)
+                if (escaped) escaped = false
+                else if (c == '\\') escaped = true
+                else if (c == '"') inString = false
+                i++
+                continue
+            }
+            if (c == '"') {
+                inString = true
+                out.append(c)
+                i++
+                continue
+            }
+            if (c == ',') {
+                var j = i + 1
+                while (j < s.length && s[j].isWhitespace()) j++
+                if (j < s.length && (s[j] == '}' || s[j] == ']')) {
+                    i++
+                    continue
+                }
+            }
+            out.append(c)
+            i++
+        }
+        return out.toString()
+    }
+
+    /**
+     * Repairs malformed object syntax models occasionally produce:
+     * unquoted keys (`id: "value"`) and a bogus `"key": "real_key": value`
+     * double-key (seen from Gemini as `id: "search_query": ""`).
+     */
+    private fun repairJsonSyntax(raw: String): String {
+        // Some models forget to close the multiline "solution" string and
+        // write: ...B.\nletter":"Б" -> ...B.\n","letter":"Б"
+        var s = Regex("(\\\\n|\\n)\\s*([A-Za-z_][A-Za-z0-9_]*)\"\\s*:")
+            .replace(raw) { m -> m.groupValues[1] + "\",\"" + m.groupValues[2] + "\":" }
+        val out = StringBuilder(s.length + 16)
+        var inString = false
+        var escaped = false
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (inString) {
+                out.append(c)
+                if (escaped) escaped = false
+                else if (c == '\\') escaped = true
+                else if (c == '"') inString = false
+                i++
+                continue
+            }
+            if (c == '"') {
+                inString = true
+                out.append(c)
+                i++
+                continue
+            }
+            if (c.isLetter() || c == '_') {
+                var prev = out.length - 1
+                while (prev >= 0 && out[prev].isWhitespace()) prev--
+                if (prev < 0 || out[prev] == '{' || out[prev] == ',') {
+                    var k = i + 1
+                    while (k < s.length && (s[k].isLetterOrDigit() || s[k] == '_')) k++
+                    var m = k
+                    while (m < s.length && s[m].isWhitespace()) m++
+                    if (m < s.length && s[m] == ':') {
+                        out.append('"').append(s, i, k).append('"')
+                        i = k
+                        continue
+                    }
+                }
+            }
+            out.append(c)
+            i++
+        }
+        val quoted = out.toString()
+        return Regex("([,{]\\s*)\"[^\"]*\"\\s*:\\s*\"([A-Za-z_][A-Za-z0-9_]*)\"\\s*:")
+            .replace(quoted, "$1\"$2\":")
+    }
+
+    private fun parseJsonObjectLenient(candidate: String): JSONObject? {
+        val escaped = repairJsonEscapes(candidate)
+        val repaired = stripTrailingCommas(repairStrayBraces(escaped))
+        // Try the fully repaired form first: org.json silently accepts trailing
+        // content and would otherwise "parse" a malformed candidate with a
+        // stray early '}' as a truncated object.
+        try {
+            return JSONObject(repaired)
+        } catch (_: Exception) {
+        }
+        val syntaxFixed = repairJsonSyntax(repaired)
+        if (syntaxFixed != repaired) {
+            try {
+                return JSONObject(syntaxFixed)
+            } catch (_: Exception) {
+            }
+        }
+        try {
+            return JSONObject(candidate)
+        } catch (_: Exception) {
+        }
+        return null
+    }
+
     /**
      * All parseable JSON objects in [raw], in order of appearance. Providers
      * occasionally wrap the answer in extra text (or promotional lines), so
@@ -1115,14 +1875,7 @@ object AiClient {
             if (start < 0) break
             val candidate = balancedJsonObject(cleaned, start)
             if (candidate != null) {
-                try {
-                    out.add(JSONObject(candidate))
-                } catch (_: Exception) {
-                    try {
-                        out.add(JSONObject(repairJsonEscapes(candidate)))
-                    } catch (_: Exception) {
-                    }
-                }
+                parseJsonObjectLenient(candidate)?.let { out.add(it) }
             }
             from = start + 1
         }
@@ -1140,16 +1893,26 @@ object AiClient {
             if (start < 0) return null
             val candidate = balancedJsonObject(cleaned, start)
             if (candidate != null) {
+                val repaired = stripTrailingCommas(
+                    repairStrayBraces(repairJsonEscapes(candidate))
+                )
+                try {
+                    JSONObject(repaired)
+                    return repaired
+                } catch (_: Exception) {
+                }
+                val syntaxFixed = repairJsonSyntax(repaired)
+                if (syntaxFixed != repaired) {
+                    try {
+                        JSONObject(syntaxFixed)
+                        return syntaxFixed
+                    } catch (_: Exception) {
+                    }
+                }
                 try {
                     JSONObject(candidate)
                     return candidate
                 } catch (_: Exception) {
-                    try {
-                        val repaired = repairJsonEscapes(candidate)
-                        JSONObject(repaired)
-                        return repaired
-                    } catch (_: Exception) {
-                    }
                 }
             }
             from = start + 1
