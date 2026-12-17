@@ -532,21 +532,24 @@ const KEY_PROVIDERS = {
     endpoint: 'https://api.z.ai/api/paas/v4/chat/completions',
     dailyLimits: {},
     rpmByModel: { 'glm-4.7-flash': 30, 'glm-4.5-flash': 30, 'glm-4.6v-flash': 30 },
-    testModel: 'glm-4.5-flash'
+    testModel: 'glm-4.7-flash'
   },
   cloudflare: {
     label: 'Cloudflare Workers AI', code: 101, hint: 'API token (Workers AI)',
     endpoint: 'https://api.cloudflare.com/client/v4/accounts/9fed7e7fc453e18ee0320979d7f801aa/ai/v1/chat/completions',
     dailyLimits: {},
     rpmByModel: { '@cf/meta/llama-3.3-70b-instruct-fp8-fast': 30 },
-    testModel: '@cf/meta/llama-3.1-8b-instruct'
+    testModel: '@cf/meta/llama-3.3-70b-instruct-fp8-fast'
   },
   requesty: {
     label: 'Requesty (free router)', code: 102, hint: 'Requesty key',
     endpoint: 'https://router.requesty.ai/v1/chat/completions',
-    modelsEndpoint: 'https://router.requesty.ai/v1/models',
     dailyLimits: {},
-    rpmByModel: {}
+    rpmByModel: {
+      'nvidia/nemotron-3.5-lightning-30b-a3b': 20,
+      'google/gemma-4-31b-it': 20
+    },
+    testModel: 'nvidia/nemotron-3.5-lightning-30b-a3b'
   },
   github: {
     label: 'GitHub Models', code: 103, hint: 'fine-grained PAT models:read',
@@ -569,6 +572,7 @@ const VISION_CHAIN = [
   ['openrouter', 'deepseek/deepseek-v4.1-flash-1214'],
   ['zai', 'glm-4.6v-flash'],
   ['github', 'openai/gpt-4o'],
+  ['requesty', 'google/gemma-4-31b-it'],
   ['groq', 'qwen/qwen3.8-27b'],
   ['gemini', 'gemini-3-flash-preview'],
   ['dlnew', 'deepseek/deepseek-v4.1-flash-1017'],
@@ -584,6 +588,7 @@ const TEXT_CHAIN = [
   ['zai', 'glm-4.7-flash'],
   ['github', 'openai/gpt-4o'],
   ['cloudflare', '@cf/meta/llama-3.3-70b-instruct-fp8-fast'],
+  ['requesty', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
   ['groq', 'openai/gpt-oss-120b'],
   ['groq', 'qwen/qwen3.8-27b'],
   ['groq', 'openai/gpt-oss-20b'],
@@ -1698,6 +1703,11 @@ function upstreamBody(provider, model, incoming, hasImage) {
     // disabled (tested on all 3 keys); DeepSeek Flash also accepts this.
     body.reasoning = { effort: 'none' };
     maxTokens = Math.max(maxTokens, hasImage ? 3600 : 3000);
+  } else if (provider === 'zai' || provider === 'cloudflare' || provider === 'github' || provider === 'requesty') {
+    // These OpenAI-compatible providers reject or ignore the legacy
+    // thinking flag; send a plain chat-completions body.
+    delete body.thinking;
+    maxTokens = Math.max(maxTokens, hasImage ? 1800 : 1100);
   }
   body.max_tokens = maxTokens;
   return body;
@@ -1707,6 +1717,7 @@ function attemptTimeoutMs(provider, model) {
   if (provider === 'gemini') return 15000;
   if (provider === 'dlnew') return 20000;
   if (provider === 'nvidia' || provider === 'openrouter') return 22000;
+  if (provider === 'zai' || provider === 'cloudflare' || provider === 'github' || provider === 'requesty') return 20000;
   if (provider === 'groq' && model === 'qwen/qwen3.8-27b') return 12000;
   return 10000;
 }
@@ -3025,7 +3036,7 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
     if (u.country) countryCounts[u.country] = (countryCounts[u.country] || 0) + 1;
   }
 
-  const providerOrder = ['gemini', 'groq', 'nvidia', 'openrouter', 'dlnew', 'vaaya', 'gptoss', 'openrouter_muse', 'kado', 'packet', 'legacy', 'service'];
+  const providerOrder = ['gemini', 'groq', 'nvidia', 'openrouter', 'zai', 'cloudflare', 'requesty', 'github', 'dlnew', 'vaaya', 'gptoss', 'openrouter_muse', 'kado', 'packet', 'legacy', 'service'];
   const keysHealth = Array.from(keyStats.values()).map(ks => {
     let status = 'unknown';
     if (ks.key === 'legacy') status = 'closed';
