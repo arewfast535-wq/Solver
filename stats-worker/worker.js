@@ -470,6 +470,7 @@ async function loadProviderLimits(env) {
 const memoryKeys = [];
 let memoryKeyNextId = 1;
 
+const STRONG_MODEL = 'openai/gpt-6-luna-pro';
 const KEY_PROVIDERS = {
   gemini: {
     label: 'Google Gemini', code: 96, hint: 'AQ....',
@@ -521,6 +522,7 @@ const KEY_PROVIDERS = {
     endpoint: 'https://openrouter.ai/api/v1/chat/completions',
     dailyLimits: {},
     rpmByModel: {
+      [STRONG_MODEL]: 25,
       'qwen/qwen4-35b-a3b': 25,
       'deepseek/deepseek-v4.1-flash-1214': 25
     }
@@ -531,6 +533,7 @@ const KEY_PROVIDERS = {
 // Order tried for a request. Every provider/model passes through its keys
 // before the chain moves to the next entry.
 const VISION_CHAIN = [
+  ['openrouter', STRONG_MODEL],
   ['gemini', 'gemini-3.1-flash-lite'],
   ['gemini', 'gemini-3.5-flash-lite'],
   ['openrouter', 'qwen/qwen4-35b-a3b'],
@@ -542,6 +545,7 @@ const VISION_CHAIN = [
   ['vaaya', 'google/gemma-4-26b-a4b-it:free']
 ];
 const TEXT_CHAIN = [
+  ['openrouter', STRONG_MODEL],
   ['gemini', 'gemini-3.1-flash-lite'],
   ['gemini', 'gemini-3.5-flash-lite'],
   ['openrouter', 'qwen/qwen4-35b-a3b'],
@@ -1174,14 +1178,17 @@ function extractFirstJsonObject(raw) {
 //  - several/all answers returned for a single-choice test.
 const ANDROID_SERVER_RULES = '\n\nCRITICAL SERVER CHECKS (highest priority; apply before answering): ' +
   'A) ACCURACY PROTOCOL: Read the screen carefully and transcribe the question and EVERY option exactly (numbers, signs, exponents, fractions, punctuation, NOT/EXCEPT/only/all words, units). Do not rely on typical textbook patterns — solve the exact question and options shown. Solve from first principles in "solution" with real step-by-step work, then run an independent verification pass: re-read the question, recheck the calculations/grammar/rules, compare EVERY option, and explicitly eliminate wrong distractors. If two options look plausible, re-read the exact wording for restrictions (NOT/EXCEPT/only/at least) and choose the one that satisfies ALL conditions. For math: show the actual computation and verify by substitution/back-check; for Ukrainian language: apply the exact rule to every word in every option; for English: check tense/time markers, agreement and the whole sentence; for facts/literature/history: verify exact names, dates and works; for matching/ordering: verify every pair/position independently. If the first answer fails verification, correct it before returning JSON. Never answer from a quick guess. ' +
-  'B) OPTION LABELS & NO-LABEL TESTS: Look at the visible option labels on the screen. If they are Latin letters A/B/C/D..., every letter field and option label MUST be Latin A/B/C/D (never Cyrillic А/Б/В/Г or lookalikes). If they are Cyrillic letters А/Б/В/Г/Д..., every letter MUST be Cyrillic (never Latin lookalikes). Cyrillic А is visually identical to Latin A and Cyrillic В looks like Latin B — decide the alphabet from the other labels (Б, Г, Д...) and from the language of the question/options, not from the first glyph alone. If options have NO visible letter labels (for example Vseosvita shows only plain answer text without letters), DO NOT invent visible labels: copy the option texts exactly in order, set "labels_visible":false; the server will number the options by order for the app. If labels are visible, set "labels_visible":true and put the label at the start of each options item (e.g. "A. text" or "А. text"). If labels are not visible, use Latin letters for an English test/question and Cyrillic letters for a Ukrainian one. Always add "label_script":"latin" or "label_script":"cyrillic". ' +
+  'B) OPTION LABELS & NO-LABEL TESTS: Look at the visible option labels on the screen. Tests may have MANY options (8, 10, 12 or more), and the list may extend beyond the visible screen/scroll. Transcribe EVERY visible option in order and use the exact labels as shown across the FULL alphabets: Latin A–Z and Cyrillic А, Б, В, Г, Д, Е, Є, Ж, З, И, І, Ї, Й, К, ... — never stop at А–Г or A–D and never invent a letter if the correct option label is cut off or not visible. If options have visible labels: set "labels_visible":true, put the exact visible label at the start of each options item ("A. text" ... "J. text" or "А. text" ...), use the same script everywhere (Latin labels A/B/C... or Cyrillic labels А/Б/В...; Cyrillic А looks like Latin A and Cyrillic В looks like Latin B — decide from the other labels and the language of the question/options, not the first glyph alone), and for an answer whose label cannot be determined set letter to "" and put the exact option text in text — do NOT invent a letter (the app will show the answer text in the card). If options have NO visible letter labels at all (for example Vseosvita shows only plain answer text without letters), DO NOT invent visible labels: copy the option texts exactly in order, set "labels_visible":false; the server will number the options by order for the app (Latin for English tests, Cyrillic for Ukrainian tests). Always add "label_script":"latin" or "label_script":"cyrillic". ' +
   'C) SINGLE CHOICE BY DEFAULT: Unless the task explicitly allows several answers (text like "кілька правильних відповідей", "оберіть усі", "select all", checkboxes/multiple-select), it is single-choice: return EXACTLY ONE answers entry — the single best option, placed FIRST — and set "selection_mode":"single". Never return all options or several alternative answers because several look plausible; pick the single most likely correct option. Use "selection_mode":"multiple" only for an explicitly multiple-answer question, and "selection_mode":"matching" for matching/ordering tasks (one entry per pair/position). ' +
   'D) HONEST CONFIDENCE & SEARCH: Set confidence only after verification: 0.98–1.0 only for a fully verified, unambiguous answer (never 0.90+ for a guess); 0.70–0.85 when there is any doubt, ambiguity or possible trap; 0.50–0.69 when guessing. Web search is available and encouraged for factual questions (literature, history, dates, names, geography, science facts, quotes, current events): if you are not 100% sure from memory, set needs_search:true with a precise short self-contained search_query — do not leave search_query empty (never for pure math/grammar calculations). If web search results are provided in the user message, use them to verify and correct the answer; do not ignore them. ' +
   'E) Keep all requested answer fields; label_script, labels_visible and selection_mode are required metadata fields (the server uses them and removes them before showing the answer).';
 
-const OPTION_LATIN_ALPHABET = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
-// Must mirror AiClient.kt letterForIndex(cyrillic = true) in existing APKs.
-const OPTION_CYRILLIC_ALPHABET = ['А', 'Б', 'В', 'Г', 'Д', 'Е', 'Ж', 'З', 'Є', 'И', 'І'];
+const OPTION_LATIN_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+const OPTION_CYRILLIC_ALPHABET = ['А', 'Б', 'В', 'Г', 'Д', 'Е', 'Є', 'Ж', 'З', 'И', 'І', 'Ї', 'Й', 'К', 'Л', 'М', 'Н', 'О', 'П', 'Р', 'С', 'Т', 'У', 'Ф', 'Х', 'Ц', 'Ч', 'Ш', 'Щ', 'Ь', 'Ю', 'Я'];
+// Alphabets hardcoded in the installed AiClient.kt letterForIndex(); used only
+// to decide whether an old APK can recompute the same letter itself.
+const APK_LATIN_ALPHABET = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+const APK_CYRILLIC_ALPHABET = ['А', 'Б', 'В', 'Г', 'Д', 'Е', 'Ж', 'З', 'Є', 'И', 'І'];
 
 function hasMultipleChoiceCue(text) {
   return /(кілька\s+правильн|декілька\s+правильн|оберіть\s+(усі|всі|кілька)|виберіть\s+(усі|всі|кілька)|усі\s+правильн|всі\s+правильн|select\s+all|choose\s+all|all\s+that\s+apply|multiple\s+(answers?|choice|correct)|more\s+than\s+one|several\s+(correct|answers)|checkbox)/i.test(String(text || ''));
@@ -1199,8 +1206,8 @@ function splitOptionLabel(raw) {
   if (!t) return { label: '', script: '', text: '' };
   const c = t[0];
   let script = '';
-  if (/[A-Ha-h]/.test(c)) script = 'latin';
-  else if (/[АБВГДЕЄЖЗИІ]/.test(c)) script = 'cyrillic';
+  if (/[A-Za-z]/.test(c)) script = 'latin';
+  else if (/[А-Яа-яІіЇїЄєҐґ]/.test(c)) script = 'cyrillic';
   if (!script) return { label: '', script: '', text: t };
   if (t.length > 1 && !/[\s\.\)\:\—\-–]/.test(t[1])) return { label: '', script: '', text: t };
   let rest = t.slice(1);
@@ -1243,12 +1250,12 @@ function optionLabelStats(options) {
     if (!sp.label) continue;
     if (sp.script === 'latin') {
       stats.lat++;
-      // A/B look like Cyrillic А/В; C-H (except E lookalike) are unambiguously Latin.
-      if (/[CDFGH]/.test(sp.label)) stats.latStrong++;
+      // A/B/E/C/H look like Cyrillic letters; these are unambiguously Latin.
+      if (/[DFGJ-NP-Z]/.test(sp.label)) stats.latStrong++;
     } else if (sp.script === 'cyrillic') {
       stats.cyr++;
-      // А/В/Е look like Latin A/B/E; these letters are unambiguously Cyrillic.
-      if (/[БГДЄЖЗИІ]/.test(sp.label)) stats.cyrStrong++;
+      // А/В/Е/К/М/Н/О/Р/С/Т/У/Х look like Latin; these are unambiguously Cyrillic.
+      if (/[БГДЄЖЗИІЇЙЛФЦЧШЩЬЮЯ]/.test(sp.label)) stats.cyrStrong++;
     }
   }
   return stats;
@@ -1290,18 +1297,23 @@ function inferLabelScript(obj, options) {
   return '';
 }
 
+function labelMatchesExpected(sp, expected, script) {
+  if (!sp || !sp.label || !expected) return false;
+  return sp.label === expected || convertLabelToken(sp.label, script) === expected;
+}
+
 function convertLabelToken(ch, target) {
   if (!target) return ch;
   if (target === 'latin') {
     const idx = OPTION_CYRILLIC_ALPHABET.indexOf(ch.toUpperCase());
     if (idx >= 0 && idx < OPTION_LATIN_ALPHABET.length) return OPTION_LATIN_ALPHABET[idx];
-    if (/[A-Ha-h]/.test(ch)) return ch.toUpperCase();
+    if (/[A-Za-z]/.test(ch)) return ch.toUpperCase();
     return ch;
   }
   if (target === 'cyrillic') {
     const idx = OPTION_LATIN_ALPHABET.indexOf(ch.toUpperCase());
     if (idx >= 0 && idx < OPTION_CYRILLIC_ALPHABET.length) return OPTION_CYRILLIC_ALPHABET[idx];
-    if (/[АБВГДЕЄЖЗИІ]/.test(ch.toUpperCase())) return ch.toUpperCase();
+    if (/[А-Яа-яІіЇїЄєҐґ]/.test(ch)) return ch.toUpperCase();
     return ch;
   }
   return ch;
@@ -1310,7 +1322,7 @@ function convertLabelToken(ch, target) {
 function convertLetterField(value, target) {
   if (Array.isArray(value)) return value.map(v => convertLetterField(v, target));
   if (typeof value !== 'string' || !target) return value;
-  return value.replace(/[A-Ha-hАБВГДЕЄЖЗИІ]/g, ch => convertLabelToken(ch, target));
+  return value.replace(/[A-Za-zА-Яа-яІіЇїЄєҐґ]/g, ch => convertLabelToken(ch, target));
 }
 
 function normAnswerText(s) {
@@ -1389,10 +1401,11 @@ function normalizeAndroidLlmContent(rawContent) {
 
   const alphabet = script === 'latin' ? OPTION_LATIN_ALPHABET : (script === 'cyrillic' ? OPTION_CYRILLIC_ALPHABET : []);
   const stripOptionLabels = labelsVisible || !!seqScript || (metaLabels === false && allOptionsLookLabeled);
+  const rawOptionParts = rawOptions.map(o => splitOptionLabel(o));
   const cleanOptions = rawOptions.map((o, i) => {
-    const sp = splitOptionLabel(o);
+    const sp = rawOptionParts[i];
     const expected = alphabet[i] || '';
-    if (sp.label && (stripOptionLabels || (expected && sp.label === expected && sp.script === script))) return sp.text;
+    if (sp.label && expected && labelMatchesExpected(sp, expected, script) && (stripOptionLabels || labelsVisible)) return sp.text;
     return o;
   });
   if (rawOptions.length && script && labelsVisible && !isMatching && mode !== 'input') {
@@ -1419,41 +1432,55 @@ function normalizeAndroidLlmContent(rawContent) {
       const a = { ...ans };
       const idx = rawOptions.length ? findOptionIndexForText(a.text, cleanOptions) : -1;
       const rawLetter = typeof a.letter === 'string' ? a.letter.trim() : '';
-      if (script) {
-        const pairMatch = rawLetter.match(/^(\d+)\s*[-–—]\s*([A-Za-zА-Яа-яІіЄє])$/);
-        if (pairMatch) {
-          a.letter = pairMatch[1] + '-' + convertLabelToken(pairMatch[2], script);
-        } else if (idx >= 0 && alphabet[idx]) {
-          // Also fills an empty model letter: Vseosvita has no visible labels,
-          // so models often leave "letter" blank even when the option is found.
-          const baseLetter = alphabet[idx];
-          if (annotateOrder) {
-            a.letter = baseLetter + ' (' + (idx + 1) + '-й)';
+      const pairMatch = script ? rawLetter.match(/^(\d+)\s*[-–—]\s*([A-Za-zА-Яа-яІіЇїЄєҐґ])$/) : null;
+      if (script && pairMatch) {
+        a.letter = pairMatch[1] + '-' + convertLabelToken(pairMatch[2], script);
+      } else if (script && annotateOrder && idx >= 0 && alphabet[idx]) {
+        // Vseosvita/no-label tests: keep order-based letter and option number.
+        a.letter = alphabet[idx] + ' (' + (idx + 1) + '-й)';
+        a.input = true;
+      } else if (script && labelsVisible && idx >= 0) {
+        if (!rawLetter) {
+          // Labeled test, but the model could not read the chosen option's
+          // label (e.g. clipped/off-screen): show the answer text in the card
+          // instead of inventing a letter.
+          a.letter = '';
+          a.input = true;
+        } else {
+          const desired = alphabet[idx] || convertLetterField(rawLetter, script);
+          const apkCap = script === 'latin' ? APK_LATIN_ALPHABET : APK_CYRILLIC_ALPHABET;
+          const apkOk = apkCap[idx] === desired;
+          a.letter = desired;
+          // Old APK only knows A-H / its 11 Cyrillic letters and would
+          // recompute a wrong/numeric letter for 8+ options.
+          a.input = !apkOk;
+        }
+      } else if (script && rawLetter) {
+        const conv = convertLetterField(rawLetter, script);
+        if (annotateOrder && conv.length === 1) {
+          const li = alphabet.indexOf(conv.toUpperCase());
+          if (li >= 0) {
+            a.letter = conv.toUpperCase() + ' (' + (li + 1) + '-й)';
             a.input = true;
-          } else {
-            a.letter = baseLetter;
-            if (a.input === true) a.input = false;
-          }
-        } else if (rawLetter) {
-          const conv = convertLetterField(rawLetter, script);
-          if (annotateOrder && conv.length === 1) {
-            const li = alphabet.indexOf(conv.toUpperCase());
-            if (li >= 0) {
-              a.letter = conv.toUpperCase() + ' (' + (li + 1) + '-й)';
-              a.input = true;
-            } else {
-              a.letter = conv;
-            }
           } else {
             a.letter = conv;
           }
+        } else {
+          a.letter = conv;
+          if (labelsVisible) a.input = true;
         }
+      } else if (labelsVisible && !rawLetter) {
+        a.letter = '';
+        a.input = true;
       }
       // Strip a redundant visible label prefix from the displayed answer text
       // ("C. Are you going to" -> "Are you going to").
       if (idx >= 0 && cleanOptions[idx]) {
         const spText = splitOptionLabel(String(a.text == null ? '' : a.text));
-        if (spText.label && spText.text && normAnswerText(spText.text) === normAnswerText(cleanOptions[idx])) {
+        const expectedLetter = alphabet[idx] || '';
+        if (spText.label && spText.text && expectedLetter &&
+            labelMatchesExpected(spText, expectedLetter, script) &&
+            normAnswerText(spText.text) === normAnswerText(cleanOptions[idx])) {
           a.text = cleanOptions[idx];
         }
       }
@@ -4496,7 +4523,7 @@ export default {
         if (found.error) return json({ error: found.error, results: [] }, 200);
         return json(found.data || { results: [] });
       }
-      const options = Array.isArray(body && body.options) ? body.options.map(o => String(o).slice(0, 300)).slice(0, 12) : [];
+      const options = Array.isArray(body && body.options) ? body.options.map(o => String(o).slice(0, 300)).slice(0, 26) : [];
       const question = str(body && body.question, 4000);
       const pageText = str(body && body.text, 4000);
       const searchText = str(body && body.searchText, 2500);
@@ -4509,7 +4536,7 @@ export default {
           : '';
       const system =
         'You are an expert Ukrainian school tutor and a precise quiz solver. The user sends a question extracted from a test web page, ' +
-        'plus all visible options in order. Reply with ONE valid JSON object only, no markdown, no text outside JSON. Put "solution" FIRST: ' +
+        'plus all visible options in order (there may be MANY options: 8, 10, 12 or more — use indexes up to the full list and letters A–Z for positions 0..25; never stop at A–H or А–Г). Reply with ONE valid JSON object only, no markdown, no text outside JSON. Put "solution" FIRST: ' +
         '{"solution":"step-by-step solution","index":0,"indexes":[0],"letters":["A"],"letter":"A","text":"exact correct answer text","confidence":0.9,"needs_search":false,"search_query":"","explanation":"one short sentence in Ukrainian"}. ' +
         'STEP 1 — Read the question and EVERY option carefully, including signs, exponents, fractions, parentheses, negative numbers, decimal commas and Ukrainian letters. ' +
         'STEP 2 — Write a real solution in "solution" (2–6 short numbered steps; in Ukrainian if the test is Ukrainian; never guess).' + stepHint + ' ' +
@@ -4551,7 +4578,7 @@ export default {
       const cands = extractJsonCandidates(rawContent);
       const answer = cands.find(o => o && (o.indexes !== undefined || o.index !== undefined || o.text || o.letter)) || cands[0];
       if (!answer) return json({ error: 'Не вдалося розібрати відповідь. Спробуйте ще раз.' }, 502);
-      const letterList = 'ABCDEFGH';
+      const letterList = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
       const normOpt = s => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
       let indexes = [];
       if (Array.isArray(answer.indexes)) {
