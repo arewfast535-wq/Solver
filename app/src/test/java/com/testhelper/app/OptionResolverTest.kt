@@ -508,6 +508,9 @@ class OptionResolverTest {
             "google/gemma-4-31b-it:free",
             OwnProviders.migrateModelId("custom", "google/gemma-4-31b-it:free")
         )
+        val nemotron = OwnProviders.presetModels("openrouter")
+            .first { it.id == "nvidia/nemotron-3.5-super-vl:free" }
+        assertTrue(nemotron.note.contains("10–25"))
     }
 
     @Test
