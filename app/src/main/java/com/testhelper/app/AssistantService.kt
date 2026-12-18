@@ -668,7 +668,11 @@ class AssistantService : Service() {
                 // before and all its answer texts are among current options,
                 // reuse the cached letters and skip the expensive passes.
                 var fromCache = false
-                run {
+                // On pages without visible labels the letter is only an order
+                // position. Generic instructions repeat across questions while
+                // the options can stay identical (true/false "Так/Ні"), so a
+                // cache hit there can replay the first answer on every item.
+                if (result.labelsVisible) run {
                     val cachedItems = SettingsStore.cacheGet(
                         PresetAnswers.normalize(result.question)
                     )
@@ -749,7 +753,7 @@ class AssistantService : Service() {
                     }
                 }
 
-                if (!fromCache && result.question.isNotBlank() &&
+                if (!fromCache && result.labelsVisible && result.question.isNotBlank() &&
                     result.confidence >= 0.7 && result.answers.isNotEmpty()
                 ) {
                     SettingsStore.cachePut(
