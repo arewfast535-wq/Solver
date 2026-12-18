@@ -14,6 +14,12 @@
 
 ---
 
+### 2026-12-18 — Детальна інструкція для всіх провайдерів
+
+- **Що:** додано `PROVIDERS-INSTRUCTION.md` — єдина детальна інструкція для користувачів Android і iOS: створення ключів Google AI Studio / Groq Console / OpenRouter, підключення custom OpenAI-сумісного API (HTTPS, суфікс `/chat/completions`, CORS на iOS), актуальні моделі (Gemini 3.5/3.1 Flash-Lite; Groq Qwen 3.8 27B, GPT-OSS 120B/20B; OpenRouter Free Router і Nemotron 3.5 Super VL ~10–25 с), ліміти й скидання за Києвом, кілька ключів і тихий fallback, картка «Ліміти й залишок», дозволи Android (restricted settings для оверлею), автооновлення/блок 2.0.0, помилки, приватність, діагностика поганих відповідей і коротка версія для Telegram. Посилання додано в `README.md`, `userscript/README.md`, `userscript/IOS-INSTRUCTION.md`; там же актуалізовано версію скрипта 0.9.1 і виправлено опис приватності.
+- **Чому:** користувачі мають самостійно створювати безкоштовні ключі й розуміти, який провайдер/модель вибрати та що робити при лімітах чи помилках; раніше ця інформація була розкидана по README, iOS-інструкції й підказках у застосунку.
+- **Де:** `PROVIDERS-INSTRUCTION.md`, `README.md`, `userscript/README.md`, `userscript/IOS-INSTRUCTION.md`, `docs/STATE.md`. **Нюанс:** Play Protect/блокування 2.0.0 і безкоштовний веб-пошук описані чесно: пошук Gemini на безкоштовному тарифі недоступний (0 RPD для Gemini 3+), OpenRouter `:online` платний і нестабільний, тому в Solver не вмикається.
+
 ### 2026-12-18 — Сайт статистики v2: новий SPA, архів старих даних, роздача APK із D1, керовані обмеження
 
 - **Що:** `stats-worker/worker.js` переписано під новий `/admin` (огляд, користувачі, відповіді/події, оновлення, обмеження, архів) і нові API `/api/admin/*`; публічні `/api/llm`, `/api/search`, `/api/gateway/*` лишились `410`. Додано `GET /api/update` + `GET /api/update/apk/:id`, таблиці `releases`, `release_apk_chunks`, `presets`, `archive_snapshots`, `archive_chunks`, `archived_llm_keys`, `archived_control`, `archived_user_access`, `admin_actions`. `schema.sql` оновлено, для існуючих баз додано `migration5.sql` (нічого не видаляє, копіює старі ключі/доступ у `archived_*`). Старий дашборд керування ключами прибрано; історія токенів/запитів старого пулу показується без провайдерів. Android `UpdateChecker` питає `/api/update` першим, GitHub — fallback; `UpdateDialog` використовує серверні title/notes/перемикачі, `UpdateInstaller` перевіряє SHA-256, `GateChecker`/`MainActivity` — нові поля блокувань. iOS-скрипт читає `title`/`showTelegram`/`allowLater`.
