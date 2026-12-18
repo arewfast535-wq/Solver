@@ -487,6 +487,30 @@ class OptionResolverTest {
     }
 
     @Test
+    fun migratesRetiredOpenRouterGemmaModelsAndDropsThemFromPresets() {
+        val ids = OwnProviders.presetModels("openrouter").map { it.id }
+        assertEquals(listOf("openrouter/free", "nvidia/nemotron-3.5-super-vl:free"), ids)
+        assertEquals("openrouter/free", OwnProviders.defaultModel("openrouter"))
+        assertTrue(
+            ids.none {
+                it == "google/gemma-4-31b-it:free" || it == "google/gemma-4-26b-a4b-it:free"
+            }
+        )
+        assertEquals(
+            "openrouter/free",
+            OwnProviders.migrateModelId("openrouter", "google/gemma-4-31b-it:free")
+        )
+        assertEquals(
+            "openrouter/free",
+            OwnProviders.migrateModelId("openrouter", "google/gemma-4-26b-a4b-it:free")
+        )
+        assertEquals(
+            "google/gemma-4-31b-it:free",
+            OwnProviders.migrateModelId("custom", "google/gemma-4-31b-it:free")
+        )
+    }
+
+    @Test
     fun normalizesCustomProviderBaseUrlsWithFullChatEndpoint() {
         assertEquals(
             "https://api.example.com/v1",

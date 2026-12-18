@@ -156,17 +156,17 @@ object OwnProviders {
             id = "openrouter",
             label = "OpenRouter",
             baseUrl = "https://openrouter.ai/api/v1",
-            model = "google/gemma-4-31b-it:free",
+            model = "openrouter/free",
             keyUrl = "https://openrouter.ai/keys",
             providerCode = 72,
             models = listOf(
                 OwnModel(
-                    id = "google/gemma-4-31b-it:free",
-                    label = "Gemma 4 31B (free)",
-                    note = "Безкоштовна · бачить скріншоти",
-                    details = "Відкрита модель Google Gemma 4 (31B) через OpenRouter. Підтримує зображення, тож читає скріншоти тестів і добре працює з українською мовою. Ділить спільний ліміт безкоштовних моделей OpenRouter: 50 запитів на день і 20 на хвилину (1000/день, якщо на балансі є $10). Найзбалансованіший безкоштовний варіант OpenRouter для щоденного використання.",
+                    id = "openrouter/free",
+                    label = "OpenRouter Free Router",
+                    note = "Основна · автовибір безкоштовної моделі",
+                    details = "Службовий маршрутизатор OpenRouter: сам обирає безкоштовну модель під ваш запит (ураховує, чи є зображення). Зручно, коли не хочете думати про вибір, але якість відповіді менш передбачувана, ніж у конкретної моделі. Спільний ліміт 50/день.",
                     vision = true,
-                    speed = "Середня (~3–8 с)",
+                    speed = "Залежить від моделі",
                     dailyLimit = 50,
                     limitLabel = OR_FREE_LIMIT
                 ),
@@ -177,26 +177,6 @@ object OwnProviders {
                     details = "Велика мультимодальна модель NVIDIA Nemotron 3.5 Super VL (120B, 12B активних). Добре розуміє скріншоти, документи й таблиці, має контекст до 1 млн токенів і сильне міркування. Мінус — повільна: складний скріншот може обробляти 10–25 с. Входить у той самий спільний ліміт 50 запитів/день. Беріть для складних завдань, коли час не критичний.",
                     vision = true,
                     speed = "Повільна (~10–25 с)",
-                    dailyLimit = 50,
-                    limitLabel = OR_FREE_LIMIT
-                ),
-                OwnModel(
-                    id = "google/gemma-4-26b-a4b-it:free",
-                    label = "Gemma 4 26B A4B (free)",
-                    note = "Безкоштовна · легша й швидша",
-                    details = "Полегшена Gemma 4 (26B, MoE з ~4B активних). Швидша за 31B, бачить зображення, добре підходить для простих тестів і коротких питань. Той самий спільний ліміт 50/день.",
-                    vision = true,
-                    speed = "Середня (~2–5 с)",
-                    dailyLimit = 50,
-                    limitLabel = OR_FREE_LIMIT
-                ),
-                OwnModel(
-                    id = "openrouter/free",
-                    label = "OpenRouter Free Router",
-                    note = "Автовибір безкоштовної моделі",
-                    details = "Службовий маршрутизатор OpenRouter: сам обирає безкоштовну модель під ваш запит (ураховує, чи є зображення). Зручно, коли не хочете думати про вибір, але якість відповіді менш передбачувана, ніж у конкретної моделі. Спільний ліміт 50/день.",
-                    vision = true,
-                    speed = "Залежить від моделі",
                     dailyLimit = 50,
                     limitLabel = OR_FREE_LIMIT
                 )
@@ -225,8 +205,9 @@ object OwnProviders {
 
     /**
      * Google retired gemini-2.5-* for new API keys (404 "no longer available"),
-     * and Gemini 3.8/3.6 Flash hang or return 503 for 20+ seconds. Users who
-     * had any of them selected are moved to the current Flash-Lite model.
+     * and Gemini 3.8/3.6 Flash hang or return 503 for 20+ seconds. OpenRouter's
+     * Gemma 4 31B/26B free models are upstream rate-limited (429). Users who
+     * had any of them selected are moved to a working default model.
      */
     fun migrateModelId(providerId: String, model: String): String {
         val m = model.trim()
@@ -234,6 +215,11 @@ object OwnProviders {
             (m == "gemini-2.5-flash-lite" || m == "gemini-3.8-flash" || m == "gemini-3.6-flash")
         ) {
             return "gemini-3.5-flash-lite"
+        }
+        if (providerId == "openrouter" &&
+            (m == "google/gemma-4-31b-it:free" || m == "google/gemma-4-26b-a4b-it:free")
+        ) {
+            return "openrouter/free"
         }
         return m
     }

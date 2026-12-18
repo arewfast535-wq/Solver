@@ -647,17 +647,17 @@
     },
     openrouter: {
       url: 'https://openrouter.ai/api/v1',
-      model: 'google/gemma-4-31b-it:free',
+      model: 'openrouter/free',
       label: 'Ключ OpenRouter',
       keyUrl: 'https://openrouter.ai/keys',
       resetTz: 'UTC',
       quotaNote: 'Усі безкоштовні моделі OpenRouter ділять один денний ліміт на акаунт. Залишок можна перевірити тут у застосунку — OpenRouter повертає його через API.',
       models: [
         {
-          id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (free)',
-          note: 'Безкоштовна · бачить скріншоти',
-          details: 'Відкрита модель Google Gemma 4 (31B) через OpenRouter. Підтримує зображення, тож читає скріншоти тестів і добре працює з українською мовою. Ділить спільний ліміт безкоштовних моделей OpenRouter: 50 запитів на день і 20 на хвилину (1000/день, якщо на балансі є $10). Найзбалансованіший безкоштовний варіант OpenRouter для щоденного використання.',
-          vision: true, speed: 'Середня (~3–8 с)', dailyLimit: 50,
+          id: 'openrouter/free', label: 'OpenRouter Free Router',
+          note: 'Основна · автовибір безкоштовної моделі',
+          details: 'Службовий маршрутизатор OpenRouter: сам обирає безкоштовну модель під ваш запит (ураховує, чи є зображення). Зручно, коли не хочете думати про вибір, але якість відповіді менш передбачувана, ніж у конкретної моделі. Спільний ліміт 50/день.',
+          vision: true, speed: 'Залежить від моделі', dailyLimit: 50,
           limitLabel: '≈ 50 питань/день (1000 після $10 на балансі)'
         },
         {
@@ -665,20 +665,6 @@
           note: 'Безкоштовна vision · розумна, але повільна',
           details: 'Велика мультимодальна модель NVIDIA Nemotron 3.5 Super VL (120B, 12B активних). Добре розуміє скріншоти, документи й таблиці, має контекст до 1 млн токенів і сильне міркування. Мінус — повільна: складний скріншот може обробляти 10–25 с. Входить у той самий спільний ліміт 50 запитів/день. Беріть для складних завдань, коли час не критичний.',
           vision: true, speed: 'Повільна (~10–25 с)', dailyLimit: 50,
-          limitLabel: '≈ 50 питань/день (1000 після $10 на балансі)'
-        },
-        {
-          id: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B A4B (free)',
-          note: 'Безкоштовна · легша й швидша',
-          details: 'Полегшена Gemma 4 (26B, MoE з ~4B активних). Швидша за 31B, бачить зображення, добре підходить для простих тестів і коротких питань. Той самий спільний ліміт 50/день.',
-          vision: true, speed: 'Середня (~2–5 с)', dailyLimit: 50,
-          limitLabel: '≈ 50 питань/день (1000 після $10 на балансі)'
-        },
-        {
-          id: 'openrouter/free', label: 'OpenRouter Free Router',
-          note: 'Автовибір безкоштовної моделі',
-          details: 'Службовий маршрутизатор OpenRouter: сам обирає безкоштовну модель під ваш запит (ураховує, чи є зображення). Зручно, коли не хочете думати про вибір, але якість відповіді менш передбачувана, ніж у конкретної моделі. Спільний ліміт 50/день.',
-          vision: true, speed: 'Залежить від моделі', dailyLimit: 50,
           limitLabel: '≈ 50 питань/день (1000 після $10 на балансі)'
         }
       ]
@@ -830,10 +816,16 @@
       saved = all[prov] || {};
     } catch (e) {}
     var model = saved.model || preset.model;
-    // Google retired gemini-2.5-*, and Gemini 3.8/3.6 Flash hang or return 503;
-    // migrate saved selection to the current Flash-Lite model.
+    // Retired presets: Google retired gemini-2.5-*; Gemini 3.8/3.6 Flash hang or
+    // return 503; OpenRouter Gemma 4 31B/26B free are upstream rate-limited.
+    var retired = '';
     if (prov === 'gemini' && (model === 'gemini-2.5-flash-lite' || model === 'gemini-3.8-flash' || model === 'gemini-3.6-flash')) {
-      model = 'gemini-3.5-flash-lite';
+      retired = 'gemini-3.5-flash-lite';
+    } else if (prov === 'openrouter' && (model === 'google/gemma-4-31b-it:free' || model === 'google/gemma-4-26b-a4b-it:free')) {
+      retired = 'openrouter/free';
+    }
+    if (retired) {
+      model = retired;
       try {
         var fields = JSON.parse(localStorage.getItem('solver_preset_fields') || '{}') || {};
         fields[prov] = fields[prov] || {};
