@@ -12,6 +12,8 @@ app/build/
 *.iml
 .idea/
 .wrangler/
+# Local database exports can contain user data and secrets — never commit them
+/stats-worker/backups/
 
 # Screenshots / design previews / marketing assets (not part of the code)
 /android-design/

@@ -401,15 +401,17 @@
   // script version). Unlike showToast it never truncates the message to two
   // lines, so the user sees the server's text completely. "Потім" hides the
   // notice for an hour so it does not cover the test page.
-  function showBlockedNotice(msg, code) {
+  function showBlockedNotice(msg, code, opts) {
     hideBlockedNotice();
+    opts = opts || {};
+    var allowLater = opts.allowLater !== false;
     var box = document.createElement('div');
     box.id = 'solver-blocked-notice';
     box.className = 'solver-ui';
     box.setAttribute('role', 'alert');
-    var title = (code === 'version_blocked' || code === 'outdated')
+    var title = opts.title || ((code === 'version_blocked' || code === 'outdated')
       ? 'Потрібне оновлення'
-      : (code === 'kill_switch' ? 'Сервіс зупинено' : 'Доступ обмежено');
+      : (code === 'kill_switch' ? 'Сервіс зупинено' : 'Доступ обмежено'));
     var head = document.createElement('div');
     head.className = 'solver-blocked-head';
     var ico = document.createElement('span');
@@ -429,26 +431,39 @@
     var text = document.createElement('div');
     text.className = 'solver-blocked-text';
     text.textContent = msg;
-    var later = document.createElement('button');
-    later.type = 'button';
-    later.className = 'solver-blocked-later';
-    later.textContent = 'Потім';
-    later.addEventListener('click', function (e) {
-      e.stopPropagation();
-      snoozeBlockedNotice();
-    });
-    var hint = document.createElement('div');
-    hint.className = 'solver-blocked-hint';
-    hint.textContent = 'Нагадаю через 1 годину';
     box.appendChild(head);
     box.appendChild(text);
-    box.appendChild(later);
-    box.appendChild(hint);
+    if (opts.showTelegram !== false && opts.tgChannelUrl) {
+      var tgBtn = document.createElement('button');
+      tgBtn.type = 'button';
+      tgBtn.className = 'solver-blocked-later';
+      tgBtn.textContent = 'Telegram-канал';
+      tgBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        try { window.open(opts.tgChannelUrl, '_blank', 'noopener'); } catch (err) {}
+      });
+      box.appendChild(tgBtn);
+    }
+    if (allowLater) {
+      var later = document.createElement('button');
+      later.type = 'button';
+      later.className = 'solver-blocked-later';
+      later.textContent = 'Потім';
+      later.addEventListener('click', function (e) {
+        e.stopPropagation();
+        snoozeBlockedNotice();
+      });
+      var hint = document.createElement('div');
+      hint.className = 'solver-blocked-hint';
+      hint.textContent = 'Нагадаю через 1 годину';
+      box.appendChild(later);
+      box.appendChild(hint);
+    }
     ['pointerdown', 'mousedown', 'touchstart', 'click'].forEach(function (ev) {
       box.addEventListener(ev, function (e) { e.stopPropagation(); }, { passive: true });
     });
     document.body.appendChild(box);
-    blockedNoticeTimer = setTimeout(hideBlockedNotice, 12000);
+    if (allowLater) blockedNoticeTimer = setTimeout(hideBlockedNotice, 12000);
   }
 
   // Show the answer inside the floating control. `letter` is the answer
@@ -2111,9 +2126,17 @@
     gatePromise = fetch(url, opts).then(function (r) {
       return r.json().catch(function () { return {}; });
     }).then(function (j) {
-      return { blocked: !!(j && j.blocked), code: (j && j.code) || '', message: (j && j.message) || '' };
+      return {
+        blocked: !!(j && j.blocked),
+        code: (j && j.code) || '',
+        message: (j && j.message) || '',
+        title: (j && j.title) || '',
+        showTelegram: !(j && j.showTelegram === false),
+        allowLater: !(j && j.allowLater === false),
+        tgChannelUrl: (j && j.tgChannelUrl) || ''
+      };
     }).catch(function () {
-      return { blocked: false, code: '', message: '' };
+      return { blocked: false, code: '', message: '', title: '', showTelegram: true, allowLater: true, tgChannelUrl: '' };
     });
     setTimeout(function () { gatePromise = null; }, 60000);
     return gatePromise;
@@ -2126,7 +2149,7 @@
       gateBusy = false;
       if (g.blocked) {
         clearAnswerCache();
-        if (!isBlockNoticeSnoozed()) showBlockedNotice(g.message || 'Доступ обмежено', g.code);
+        if (!isBlockNoticeSnoozed() || g.allowLater === false) showBlockedNotice(g.message || 'Доступ обмежено', g.code, g);
         return;
       }
       solveNow();

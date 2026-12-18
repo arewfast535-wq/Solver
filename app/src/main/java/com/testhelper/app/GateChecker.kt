@@ -26,7 +26,10 @@ object GateChecker {
         val message: String = "",
         val reason: String = "",
         val dailyLimit: Int = 0,
-        val tgChannelUrl: String = ""
+        val tgChannelUrl: String = "",
+        val title: String = "",
+        val showTelegram: Boolean = true,
+        val allowLater: Boolean = false
     )
 
     private const val PREFS = "gate_checker"
@@ -42,7 +45,9 @@ object GateChecker {
             decision.copy(
                 blocked = true,
                 code = "daily_limit",
-                message = "Вичерпано денний ліміт відповідей (${decision.dailyLimit}). Ліміт оновиться завтра."
+                title = "",
+                message = "Вичерпано денний ліміт відповідей (${decision.dailyLimit}). Ліміт оновиться завтра.",
+                allowLater = true
             )
         } else {
             decision
@@ -60,7 +65,10 @@ object GateChecker {
                     message = prefs.getString("message", "") ?: "",
                     reason = prefs.getString("reason", "") ?: "",
                     dailyLimit = prefs.getInt("daily_limit", 0),
-                    tgChannelUrl = prefs.getString("tg_channel_url", "") ?: ""
+                    tgChannelUrl = prefs.getString("tg_channel_url", "") ?: "",
+                    title = prefs.getString("title", "") ?: "",
+                    showTelegram = prefs.getBoolean("show_telegram", true),
+                    allowLater = prefs.getBoolean("allow_later", false)
                 )
             )
         } catch (_: Exception) {
@@ -107,7 +115,10 @@ object GateChecker {
                             message = root.optString("message", ""),
                             reason = root.optString("reason", ""),
                             dailyLimit = root.optInt("dailyLimit", 0),
-                            tgChannelUrl = root.optString("tgChannelUrl", "")
+                            tgChannelUrl = root.optString("tgChannelUrl", ""),
+                            title = root.optString("title", ""),
+                            showTelegram = root.optBoolean("showTelegram", true),
+                            allowLater = root.optBoolean("allowLater", false)
                         )
                     }
                 }
@@ -124,6 +135,9 @@ object GateChecker {
                         .putString("reason", result.reason)
                         .putInt("daily_limit", result.dailyLimit)
                         .putString("tg_channel_url", result.tgChannelUrl)
+                        .putString("title", result.title)
+                        .putBoolean("show_telegram", result.showTelegram)
+                        .putBoolean("allow_later", result.allowLater)
                         .putLong("checked_at_ms", System.currentTimeMillis())
                         .apply()
                 } catch (_: Exception) {

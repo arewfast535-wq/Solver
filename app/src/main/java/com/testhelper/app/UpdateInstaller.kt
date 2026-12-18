@@ -13,6 +13,7 @@ import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 /**
@@ -65,7 +66,12 @@ object UpdateInstaller {
      * Blocking download. Call from a background thread; [onProgress] receives
      * 0..100 on the same background thread.
      */
-    fun download(context: Context, url: String, onProgress: (Int) -> Unit): Result {
+    fun download(
+        context: Context,
+        url: String,
+        expectedSha256: String = "",
+        onProgress: (Int) -> Unit
+    ): Result {
         if (url.isBlank()) {
             return Result.Failed("Немає посилання на APK. Відкрийте Telegram-канал.")
         }
@@ -73,6 +79,8 @@ object UpdateInstaller {
         dir.listFiles()?.forEach { runCatching { it.delete() } }
         val part = File(dir, "solver-update.apk.part")
         val target = File(dir, "solver-update.apk")
+        val wantSha = expectedSha256.trim().lowercase()
+        val digest = if (wantSha.isNotEmpty()) MessageDigest.getInstance("SHA-256") else null
         var call: Call? = null
         return try {
             val request = Request.Builder()
@@ -105,6 +113,7 @@ object UpdateInstaller {
                                 return Result.Failed("Файл оновлення завеликий. Відкрийте Telegram-канал.")
                             }
                             output.write(buffer, 0, read)
+                            digest?.update(buffer, 0, read)
                             if (total > 0) {
                                 val percent = ((written * 100) / total).toInt().coerceIn(0, 100)
                                 if (percent != lastPercent) {
@@ -118,6 +127,13 @@ object UpdateInstaller {
                 if (written < 1024 * 1024) {
                     runCatching { part.delete() }
                     return Result.Failed("Завантажений файл пошкоджено. Спробуйте ще раз.")
+                }
+                if (digest != null) {
+                    val got = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (got != wantSha) {
+                        runCatching { part.delete() }
+                        return Result.Failed("Завантажений файл пошкоджено. Спробуйте ще раз.")
+                    }
                 }
                 if (!part.renameTo(target)) {
                     part.copyTo(target, overwrite = true)

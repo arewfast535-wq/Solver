@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -85,13 +86,16 @@ fun UpdateDialog(
 
     fun startDownload() {
         if (apkUrl.isBlank()) {
-            state = InstallState.Error("Немає посилання на APK. Відкрийте Telegram-канал.")
+            state = InstallState.Error(
+                if (info.showTelegram) "Немає посилання на APK. Відкрийте Telegram-канал."
+                else "Немає посилання на APK. Спробуйте пізніше."
+            )
             return
         }
         state = InstallState.Downloading(0)
         scope.launch {
             val result = withContext(Dispatchers.IO) {
-                UpdateInstaller.download(context, apkUrl) { percent ->
+                UpdateInstaller.download(context, apkUrl, info.sha256) { percent ->
                     mainHandler.post {
                         if (!disposed.get() && state is InstallState.Downloading) {
                             state = InstallState.Downloading(percent)
@@ -147,8 +151,16 @@ fun UpdateDialog(
     }
 
     AlertDialog(
-        onDismissRequest = { dismiss() },
-        title = { Text("Є нова версія Solver ${info.version}") },
+        onDismissRequest = { if (info.showLater) dismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = info.showLater,
+            dismissOnClickOutside = info.showLater
+        ),
+        title = {
+            Text(
+                info.title.ifBlank { "Доступне оновлення Solver ${info.version}" }
+            )
+        },
         // The M3 dialog surface comes from the dark scheme here while onSurface
         // is the light-theme ink, so the title needs an explicit color.
         titleContentColor = Color.White,
@@ -218,11 +230,13 @@ fun UpdateDialog(
                     }
                     InstallState.Idle -> Unit
                 }
-                TextButton(
-                    onClick = onOpenTelegram,
-                    contentPadding = PaddingValues(0.dp)
-                ) {
-                    Text("Деталі в Telegram", fontSize = 13.sp)
+                if (info.showTelegram) {
+                    TextButton(
+                        onClick = onOpenTelegram,
+                        contentPadding = PaddingValues(0.dp)
+                    ) {
+                        Text("Деталі в Telegram", fontSize = 13.sp)
+                    }
                 }
             }
         },
@@ -240,35 +254,57 @@ fun UpdateDialog(
                 is InstallState.Error -> {
                     val canRetryInstall = current.retry == UpdateInstaller.RetryAction.Install &&
                         current.file != null
-                    val openTelegram = current.retry == UpdateInstaller.RetryAction.Telegram ||
-                        (!canRetryInstall && apkUrl.isBlank())
+                    val openTelegram = info.showTelegram && (
+                        current.retry == UpdateInstaller.RetryAction.Telegram ||
+                            (!canRetryInstall && apkUrl.isBlank())
+                        )
                     TextButton(
                         onClick = {
                             when {
-                                current.retry == UpdateInstaller.RetryAction.Telegram ->
+                                current.retry == UpdateInstaller.RetryAction.Telegram && info.showTelegram ->
                                     onOpenTelegram()
                                 canRetryInstall -> startInstall(current.file!!)
-                                apkUrl.isBlank() -> onOpenTelegram()
-                                else -> startDownload()
+                                apkUrl.isNotBlank() -> startDownload()
+                                info.showTelegram -> onOpenTelegram()
+                                info.showLater -> dismiss()
                             }
                         }
                     ) {
-                        Text(if (openTelegram) "Відкрити Telegram" else "Спробувати ще")
+                        Text(
+                            when {
+                                openTelegram -> "Відкрити Telegram"
+                                canRetryInstall -> "Встановити"
+                                apkUrl.isNotBlank() -> "Спробувати ще"
+                                else -> "Закрити"
+                            }
+                        )
                     }
                 }
                 InstallState.Idle -> {
                     TextButton(
                         onClick = {
-                            if (apkUrl.isBlank()) onOpenTelegram() else startDownload()
+                            when {
+                                apkUrl.isNotBlank() -> startDownload()
+                                info.showTelegram -> onOpenTelegram()
+                                info.showLater -> dismiss()
+                            }
                         }
                     ) {
-                        Text(if (apkUrl.isBlank()) "Відкрити Telegram" else "Оновити")
+                        Text(
+                            when {
+                                apkUrl.isNotBlank() -> "Оновити"
+                                info.showTelegram -> "Відкрити Telegram"
+                                else -> "Закрити"
+                            }
+                        )
                     }
                 }
             }
         },
-        dismissButton = {
-            TextButton(onClick = { dismiss() }) { Text("Пізніше") }
-        }
+        dismissButton = if (info.showLater) {
+            {
+                TextButton(onClick = { dismiss() }) { Text("Пізніше") }
+            }
+        } else null
     )
 }

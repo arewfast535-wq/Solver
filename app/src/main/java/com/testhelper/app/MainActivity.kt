@@ -642,8 +642,8 @@ private fun HelperScreen() {
         }
     }
 
-    fun openUpdateChannel() {
-        val url = BuildConfig.TG_CHANNEL_URL.ifBlank { "https://t.me/qrewsolver" }
+    fun openUpdateChannel(overrideUrl: String = "") {
+        val url = overrideUrl.ifBlank { BuildConfig.TG_CHANNEL_URL }.ifBlank { "https://t.me/qrewsolver" }
         try {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         } catch (_: Exception) {
@@ -668,26 +668,29 @@ private fun HelperScreen() {
                 updateAutoStart = false
                 updateBanner = UpdateChecker.bannerInfo(context)
             },
-            onOpenTelegram = { openUpdateChannel() }
+            onOpenTelegram = { openUpdateChannel(info.telegramUrl) }
         )
     }
 
     gateDecision?.takeIf { it.blocked }?.let { decision ->
         val fatal = decision.code != "daily_limit"
+        val canDismissGate = !fatal || decision.allowLater
         AlertDialog(
-            onDismissRequest = { if (!fatal) gateDecision = null },
+            onDismissRequest = { if (canDismissGate) gateDecision = null },
             properties = androidx.compose.ui.window.DialogProperties(
-                dismissOnBackPress = !fatal,
-                dismissOnClickOutside = !fatal
+                dismissOnBackPress = canDismissGate,
+                dismissOnClickOutside = canDismissGate
             ),
             title = {
                 Text(
-                    when (decision.code) {
-                        "banned" -> "Доступ заблоковано"
-                        "outdated" -> "Потрібне оновлення"
-                        "version_blocked" -> "Версію заблоковано"
-                        "daily_limit" -> "Ліміт на сьогодні вичерпано"
-                        else -> "Сервіс тимчасово зупинено"
+                    decision.title.ifBlank {
+                        when (decision.code) {
+                            "banned" -> "Доступ заблоковано"
+                            "outdated" -> "Потрібне оновлення"
+                            "version_blocked" -> "Версію заблоковано"
+                            "daily_limit" -> "Ліміт на сьогодні вичерпано"
+                            else -> "Сервіс тимчасово зупинено"
+                        }
                     }
                 )
             },
@@ -713,17 +716,19 @@ private fun HelperScreen() {
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    if (!fatal) gateDecision = null
-                    val url = decision.tgChannelUrl.ifBlank { BuildConfig.TG_CHANNEL_URL }
-                        .ifBlank { "https://t.me/qrewsolver" }
-                    try {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                    } catch (_: Exception) {
-                    }
-                }) { Text("Наш Telegram-канал") }
+                if (decision.showTelegram) {
+                    TextButton(onClick = {
+                        if (canDismissGate) gateDecision = null
+                        val url = decision.tgChannelUrl.ifBlank { BuildConfig.TG_CHANNEL_URL }
+                            .ifBlank { "https://t.me/qrewsolver" }
+                        try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        } catch (_: Exception) {
+                        }
+                    }) { Text("Наш Telegram-канал") }
+                }
             },
-            dismissButton = if (!fatal) {
+            dismissButton = if (canDismissGate) {
                 {
                     TextButton(onClick = { gateDecision = null }) { Text("Пізніше") }
                 }

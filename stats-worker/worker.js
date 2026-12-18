@@ -1,62 +1,151 @@
-// Solver statistics backend (Cloudflare Worker + D1, free tier).
-// Deploy: create a Worker, paste this file, bind a D1 database as DB,
-// run schema.sql (fresh) or migration.sql (existing DB) in the D1 console,
-// set secrets:
-//   ADMIN_TOKEN   - password for the dashboard (?token=...)
-//   STATS_TOKEN   - optional shared token the Android app must send (X-Stats-Token)
-//   TG_BOT_TOKEN / TG_CHAT_ID - optional, daily digest + install alerts
+// Solver backend v2 (Cloudflare Worker + D1, free tier).
 //
 // Routes:
-//   POST /event        collect one analytics event from the app
-//   GET  /admin?token= dashboard HTML
-//   GET  /api/summary?token=  dashboard data as JSON
-//   GET  /api/export?token=&type=answers|events|settings&format=json|csv&days=7
+//   POST /event                    collect one analytics event from the app
+//   GET  /api/config               gate decision (kill switch, bans, version blocks)
+//   GET  /api/update               in-app update check (latest active APK release)
+//   GET  /api/update/apk/:id       APK download for the in-app installer
+//   GET  /admin                    owner dashboard (new SPA)
+//   GET  /api/summary              dashboard JSON (alias: /api/admin/overview)
+//   GET  /api/export               answers/events/settings export (json/csv)
+//   GET  /api/admin/*              dashboard data + owner actions
 //   GET  /health
+//   POST /api/llm, /api/search, /api/gateway/* -> 410 (BYOK-only)
 //
+// Deploy: paste this file into a Cloudflare Worker, bind D1 as DB,
+// run schema.sql (fresh) or migration.sql..migration5.sql (existing DB).
+// Secrets: ADMIN_TOKEN, STATS_TOKEN, SITE_PASSWORD (optional),
+//          TG_BOT_TOKEN / TG_CHAT_ID (optional), GITHUB_TOKEN (optional mirror).
 // Without a DB binding it falls back to in-memory storage (local testing only).
 
-const memoryEvents = [];
 const ALLOWED_EVENTS = new Set([
   'install', 'app_open', 'overlay_allowed', 'assistant_started',
   'answer_success', 'answer_error', 'prep_used', 'icon_changed',
   'bubble_color_changed', 'stealth_changed',
   'setting_change', 'settings_snapshot'
 ]);
+const PUBLIC_MODEL_ENDPOINTS = false;
+const OWN_KEY_REQUIRED_MESSAGE = 'Solver працює лише на власному API-ключі користувача. Додайте ключ у Налаштуваннях.';
+const MAX_APK_BYTES = 80 * 1024 * 1024;
+const APK_CHUNK_BYTES = 512 * 1024;
+const ARCHIVE_CHUNK_CHARS = 400 * 1024;
+const SUMMARY_EVENT_LIMIT = 300000;
 
 function json(obj, status, extraHeaders) {
   return new Response(JSON.stringify(obj), {
     status: status || 200,
-    headers: Object.assign({ 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }, extraHeaders || {})
+    headers: Object.assign({ 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' }, extraHeaders || {})
+  });
+}
+
+function htmlResponse(body, status, extraHeaders) {
+  return new Response(body, {
+    status: status || 200,
+    headers: Object.assign({
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer'
+    }, extraHeaders || {})
   });
 }
 
 function str(v, max) {
   return String(v == null ? '' : v).slice(0, max || 120);
 }
-
 function num(v) {
   return typeof v === 'number' && isFinite(v) ? v : 0;
 }
-
+function boolParam(v, def) {
+  if (v === undefined || v === null || v === '') return def;
+  if (typeof v === 'boolean') return v;
+  const s = String(v).trim().toLowerCase();
+  if (['0', 'false', 'off', 'no'].includes(s)) return false;
+  if (['1', 'true', 'on', 'yes'].includes(s)) return true;
+  return def;
+}
 function sanitizeOptions(v) {
   if (!Array.isArray(v)) return '';
   const cleaned = v.slice(0, 12).map(o => String(o == null ? '' : o).slice(0, 160)).filter(s => s.trim());
   try { return JSON.stringify(cleaned).slice(0, 2000); } catch { return ''; }
 }
-
 function parseOptions(e) {
   try {
     const parsed = JSON.parse(e.options_json || '[]');
     return Array.isArray(parsed) ? parsed.map(String) : [];
   } catch { return []; }
 }
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
 
+// ---------- binary helpers (APK chunks, archive snapshots) ----------
+function bytesToBase64(bytes) {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    const sub = bytes.subarray(i, Math.min(bytes.length, i + step));
+    binary += String.fromCharCode.apply(null, sub);
+  }
+  return btoa(binary);
+}
+function base64ToBytes(b64) {
+  const bin = atob(String(b64 || ''));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+async function sha256Hex(bytes) {
+  const data = typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes;
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// ---------- in-memory storage (no DB binding: local tests only) ----------
+function defaultPresets() {
+  const t = 1766000000000;
+  return [
+    { id: 1, kind: 'release', name: 'Що нового', title: 'Solver {version} — що нового', body: 'Що нового у версії {version}:\n• \n\nОновлення вже доступне в застосунку.', builtin: 1, createdAt: t, updatedAt: t },
+    { id: 2, kind: 'release', name: 'Багфікс', title: 'Solver {version} — виправлення', body: 'Виправлено:\n• \n\nРекомендуємо оновитися до нової версії.', builtin: 1, createdAt: t, updatedAt: t },
+    { id: 3, kind: 'release', name: 'Критичне оновлення', title: 'Важливе оновлення Solver {version}', body: 'Потрібно оновити застосунок:\n• \n\nПісля оновлення Solver працюватиме стабільно.', builtin: 1, createdAt: t, updatedAt: t },
+    { id: 4, kind: 'release', name: 'Тільки зміни', title: '', body: '• ', builtin: 1, createdAt: t, updatedAt: t },
+    { id: 5, kind: 'block', name: 'Застаріла версія', title: 'Потрібне оновлення', body: 'Ця версія Solver ({version}) застаріла й більше не підтримується. Оновіть застосунок до актуальної версії.', builtin: 1, createdAt: t, updatedAt: t },
+    { id: 6, kind: 'block', name: 'Версію заблоковано', title: 'Версію заблоковано', body: 'Версія Solver {version} заблокована адміністратором. Оновіть застосунок, щоб продовжити користуватися.', builtin: 1, createdAt: t, updatedAt: t },
+    { id: 7, kind: 'block', name: 'Критична помилка', title: 'Потрібне оновлення', body: 'У версії {version} знайдено критичну помилку. Будь ласка, оновіться до останньої версії.', builtin: 1, createdAt: t, updatedAt: t },
+    { id: 8, kind: 'block', name: 'Перехід на нову версію', title: 'Доступне оновлення', body: 'Вийшла нова версія Solver. Оновіть застосунок, щоб отримати виправлення й покращення.', builtin: 1, createdAt: t, updatedAt: t },
+    { id: 9, kind: 'gate', name: 'Технічні роботи', title: 'Сервіс тимчасово недоступний', body: 'На Solver зараз проводяться технічні роботи. Спробуйте пізніше.', builtin: 1, createdAt: t, updatedAt: t },
+    { id: 10, kind: 'gate', name: 'Сервіс зупинено', title: 'Сервіс тимчасово зупинено', body: 'Сервіс тимчасово зупинено власником. Спробуйте пізніше або слідкуйте за Telegram-каналом.', builtin: 1, createdAt: t, updatedAt: t },
+    { id: 11, kind: 'gate', name: 'Застаріла версія', title: 'Потрібне оновлення', body: 'Ви користуєтеся застарілою версією Solver. Оновіть застосунок, щоб продовжити користуватися.', builtin: 1, createdAt: t, updatedAt: t },
+    { id: 12, kind: 'ban', name: 'Порушення правил', title: '', body: 'Порушення правил використання Solver.', builtin: 1, createdAt: t, updatedAt: t },
+    { id: 13, kind: 'ban', name: 'Підозріла активність', title: '', body: 'Підозріла активність. Зверніться до власника.', builtin: 1, createdAt: t, updatedAt: t }
+  ];
+}
+
+const memoryStore = {
+  events: [],
+  control: {
+    minVersionCode: 1, killSwitch: false, message: '', killMessage: '', outdatedMessage: '',
+    gateTitle: '', showTg: true, allowOutdatedLater: false,
+    tgChannelUrl: 'https://t.me/qrewsolver', sitePassword: '', blockedVersions: []
+  },
+  bans: new Map(),
+  presets: defaultPresets(),
+  nextPresetId: 100,
+  releases: [],
+  releaseChunks: new Map(),
+  nextReleaseId: 1,
+  archiveSnapshots: [],
+  archiveChunks: new Map(),
+  nextSnapshotId: 1,
+  audit: [],
+  nextAuditId: 1
+};
+
+// ---------- event ingestion (buffered batch writes) ----------
 const EVENT_COLUMNS = 'install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,key_index,question,answer_text,tokens,prompt_tokens,completion_tokens,options_count,options_json,answer_letter,explanation,setting_key,setting_value';
 const EVENT_LEGACY_COLUMNS = 'install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,key_index,question,answer_text,tokens,prompt_tokens,completion_tokens,options_count';
-
-// Events are buffered per isolate and written to D1 in batches. A single
-// /event request therefore never waits for D1, and a burst of answers becomes
-// one batch transaction instead of hundreds of individual round-trips.
 const eventQueue = [];
 const eventFlushState = { inFlight: null, timer: null, lastAt: 0, dirty: false };
 const EVENT_FLUSH_DELAY_MS = 600;
@@ -74,7 +163,6 @@ function eventBaseBinds(e) {
     e.completion_tokens || 0, e.options_count || 0
   ];
 }
-
 function eventStatements(env, items, legacy) {
   const marks = legacy ? '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)' : '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)';
   const colList = legacy ? EVENT_LEGACY_COLUMNS : EVENT_COLUMNS;
@@ -87,9 +175,8 @@ function eventStatements(env, items, legacy) {
     return env.DB.prepare('INSERT INTO events (' + colList + ') VALUES ' + marks).bind(...binds);
   });
 }
-
 async function insertEvent(env, e) {
-  if (!env.DB) { memoryEvents.push(e); return; }
+  if (!env.DB) { memoryStore.events.push(e); return; }
   try {
     await env.DB.prepare(
       'INSERT INTO events (' + EVENT_COLUMNS + ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
@@ -97,19 +184,14 @@ async function insertEvent(env, e) {
       e.options_json || '', e.answer_letter || '', e.explanation || '',
       e.setting_key || '', e.setting_value || '').run();
   } catch (_) {
-    // DB not migrated yet (migration2.sql): fall back to legacy columns.
     await env.DB.prepare(
       'INSERT INTO events (' + EVENT_LEGACY_COLUMNS + ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
     ).bind(...eventBaseBinds(e)).run();
   }
 }
-
 function scheduleEventFlush(env, ctx) {
   if (!env.DB || !eventQueue.length) return;
-  if (eventFlushState.inFlight) {
-    eventFlushState.dirty = true;
-    return;
-  }
+  if (eventFlushState.inFlight) { eventFlushState.dirty = true; return; }
   const now = Date.now();
   if (eventQueue.length >= EVENT_FLUSH_THRESHOLD || now - eventFlushState.lastAt >= EVENT_FLUSH_DELAY_MS) {
     const p = flushEventQueue(env);
@@ -128,7 +210,6 @@ function scheduleEventFlush(env, ctx) {
   if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(wait);
   else wait.catch(() => {});
 }
-
 function flushEventQueue(env) {
   if (eventFlushState.inFlight) return eventFlushState.inFlight;
   const task = (async () => {
@@ -149,60 +230,52 @@ function flushEventQueue(env) {
           if (typeof env.DB.batch === 'function') await env.DB.batch(legacy);
           else for (const st of legacy) await st.run();
           ok = true;
-        } catch (_) {
-          ok = false;
-        }
+        } catch (_) { ok = false; }
       }
       if (!ok) {
-        // Put events back (bounded) so a transient D1 hiccup does not lose
-        // telemetry; keep the queue from growing without limit.
         const requeue = items.concat(eventQueue);
         eventQueue.length = 0;
         for (const e of requeue.slice(-EVENT_QUEUE_MAX)) eventQueue.push(e);
         break;
       }
-      if (eventQueue.length > EVENT_QUEUE_MAX) {
-        eventQueue.splice(0, eventQueue.length - EVENT_QUEUE_MAX);
-      }
+      if (eventQueue.length > EVENT_QUEUE_MAX) eventQueue.splice(0, eventQueue.length - EVENT_QUEUE_MAX);
     }
     eventFlushState.lastAt = Date.now();
-  })().finally(() => {
-    if (eventFlushState.inFlight === task) eventFlushState.inFlight = null;
-  });
+  })().finally(() => { if (eventFlushState.inFlight === task) eventFlushState.inFlight = null; });
   eventFlushState.inFlight = task;
   return task;
 }
-
 function queueEvent(env, e, ctx) {
-  if (!env.DB) { memoryEvents.push(e); return; }
+  if (!env.DB) { memoryStore.events.push(e); if (memoryStore.events.length > 200000) memoryStore.events.splice(0, memoryStore.events.length - 200000); return; }
   eventQueue.push(e);
   if (eventQueue.length > EVENT_QUEUE_MAX) eventQueue.splice(0, eventQueue.length - EVENT_QUEUE_MAX);
   scheduleEventFlush(env, ctx);
 }
 
-async function loadEvents(env) {
+async function loadSummaryEvents(env) {
   if (env.DB) {
     for (let i = 0; i < 3 && (eventQueue.length || eventFlushState.inFlight); i++) {
       if (eventFlushState.inFlight) await eventFlushState.inFlight.catch(() => {});
       if (eventQueue.length) await flushEventQueue(env).catch(() => {});
     }
+    const cols = 'install_id,event,ts,country,manufacturer,model,android,app_version,mode,duration_ms,confidence,search_used,error,tokens,prompt_tokens,completion_tokens,options_count,setting_key,setting_value';
     const { results } = await env.DB.prepare(
-      'SELECT * FROM events ORDER BY ts DESC LIMIT 200000'
+      'SELECT ' + cols + ' FROM events ORDER BY ts DESC LIMIT ' + SUMMARY_EVENT_LIMIT
     ).all();
     return results || [];
   }
-  return memoryEvents.slice();
+  return memoryStore.events.slice();
 }
 
-// ---------- Access control (bans, limits, force-update, kill switch) ----------
-const memoryAccess = {
-  control: {
-    minVersionCode: 1, killSwitch: false, message: '', tgChannelUrl: 'https://t.me/qrewsolver',
-    sitePassword: '', blockedVersions: []
-  },
-  bans: new Map()
-};
+async function loadEventsForExport(env) {
+  if (env.DB) {
+    const { results } = await env.DB.prepare('SELECT * FROM events ORDER BY ts DESC LIMIT 200000').all();
+    return results || [];
+  }
+  return memoryStore.events.slice();
+}
 
+// ---------- access control (bans, limits, kill switch, blocked versions) ----------
 function normalizeBlockPlatform(p) {
   const s = String(p || '').trim().toLowerCase();
   return s === 'ios' ? 'ios' : (s === 'android' ? 'android' : '');
@@ -221,50 +294,73 @@ function iosVersionDisplay(version) {
   const v = String(version || '').trim().replace(/^ios-/i, '');
   return v === 'script' ? '' : v;
 }
-
 function parseBlockedVersions(raw) {
   try {
     const arr = JSON.parse(raw || '[]');
     if (!Array.isArray(arr)) return [];
-    return arr.map(x => ({
-      version: str(x && (x.version || x.v), 30),
-      platform: normalizeBlockPlatform(x && (x.platform || x.os)),
-      reason: str(x && (x.reason || x.message), 500),
-      blockedAt: num(x && x.blockedAt) || 0
-    })).filter(x => x.version);
+    return arr.map(x => {
+      const version = str(x && (x.version || x.v), 30).trim();
+      const platform = normalizeBlockPlatform(x && (x.platform || x.os)) || (isIosVersionValue(version) ? 'ios' : 'android');
+      const hasAllow = x && Object.prototype.hasOwnProperty.call(x, 'allowLater');
+      const blockedAt = num(x && x.blockedAt) || 0;
+      return {
+        version,
+        platform,
+        reason: str(x && (x.reason || x.message), 1000),
+        title: str(x && x.title, 120),
+        showTelegram: x && x.showTelegram === undefined ? true : !!(x && x.showTelegram),
+        allowLater: hasAllow ? !!x.allowLater : (platform === 'ios'),
+        telegramUrl: str(x && x.telegramUrl, 300),
+        enabled: x && x.enabled === undefined ? true : !!(x && x.enabled),
+        blockedAt,
+        updatedAt: num(x && x.updatedAt) || blockedAt
+      };
+    }).filter(x => x.version);
   } catch { return []; }
 }
-
+function serializeBlockedVersion(b) {
+  return {
+    version: b.version,
+    platform: b.platform,
+    reason: b.reason || '',
+    title: b.title || '',
+    showTelegram: b.showTelegram !== false,
+    allowLater: !!b.allowLater,
+    telegramUrl: b.telegramUrl || '',
+    enabled: b.enabled !== false,
+    blockedAt: b.blockedAt || 0,
+    updatedAt: b.updatedAt || b.blockedAt || 0
+  };
+}
 function controlFromRows(rows) {
   const ctl = {
-    minVersionCode: 1, killSwitch: false, message: '', tgChannelUrl: 'https://t.me/qrewsolver',
-    blockedVersions: []
+    minVersionCode: 1, killSwitch: false, message: '', killMessage: '', outdatedMessage: '',
+    gateTitle: '', showTg: true, allowOutdatedLater: false,
+    tgChannelUrl: 'https://t.me/qrewsolver', blockedVersions: []
   };
   for (const r of rows || []) {
     if (r.key === 'min_version_code') ctl.minVersionCode = parseInt(r.value || '1', 10) || 1;
     if (r.key === 'kill_switch') ctl.killSwitch = r.value === '1';
     if (r.key === 'gate_message') ctl.message = r.value || '';
+    if (r.key === 'kill_message') ctl.killMessage = r.value || '';
+    if (r.key === 'outdated_message') ctl.outdatedMessage = r.value || '';
+    if (r.key === 'gate_title') ctl.gateTitle = r.value || '';
+    if (r.key === 'gate_show_tg') ctl.showTg = r.value !== '0';
+    if (r.key === 'gate_allow_later') ctl.allowOutdatedLater = r.value === '1';
     if (r.key === 'tg_channel_url') ctl.tgChannelUrl = r.value || ctl.tgChannelUrl;
     if (r.key === 'blocked_versions') ctl.blockedVersions = parseBlockedVersions(r.value);
   }
   return ctl;
 }
-
 let accessCache = { at: 0, value: null };
-
-function invalidateAccessCache() {
-  accessCache = { at: 0, value: null };
-}
-
+function invalidateAccessCache() { accessCache = { at: 0, value: null }; }
 async function loadAccessControl(env, force) {
-  if (!force && accessCache.value && Date.now() - accessCache.at < 5000) {
-    return accessCache.value;
-  }
+  if (!force && accessCache.value && Date.now() - accessCache.at < 5000) return accessCache.value;
   if (env.DB) {
     try {
       const ctlRows = await env.DB.prepare('SELECT key, value FROM control').all();
       const bans = await env.DB.prepare(
-        'SELECT install_id, banned, reason, daily_limit, updated_at FROM user_access ORDER BY updated_at DESC LIMIT 500'
+        'SELECT install_id, banned, reason, daily_limit, updated_at FROM user_access ORDER BY updated_at DESC LIMIT 2000'
       ).all();
       const value = {
         control: controlFromRows(ctlRows.results || []),
@@ -275,18 +371,20 @@ async function loadAccessControl(env, force) {
       };
       accessCache = { at: Date.now(), value };
       return value;
-    } catch { /* tables may not exist yet (migration3 not run) */ }
+    } catch { /* tables may not exist yet */ }
   }
-  const ctl = { ...memoryAccess.control, blockedVersions: (memoryAccess.control.blockedVersions || []).slice() };
+  const ctl = {
+    ...memoryStore.control,
+    blockedVersions: (memoryStore.control.blockedVersions || []).map(b => ({ ...b }))
+  };
   delete ctl.sitePassword;
   const value = {
     control: ctl,
-    bans: Array.from(memoryAccess.bans.values()).sort((a, b) => b.updatedAt - a.updatedAt)
+    bans: Array.from(memoryStore.bans.values()).sort((a, b) => b.updatedAt - a.updatedAt)
   };
   accessCache = { at: Date.now(), value };
   return value;
 }
-
 async function setControlValue(env, key, value) {
   invalidateAccessCache();
   if (env.DB) {
@@ -297,17 +395,18 @@ async function setControlValue(env, key, value) {
       return;
     } catch { /* fall through to memory */ }
   }
-  if (key === 'min_version_code') memoryAccess.control.minVersionCode = parseInt(value, 10) || 1;
-  if (key === 'kill_switch') memoryAccess.control.killSwitch = value === '1';
-  if (key === 'gate_message') memoryAccess.control.message = value;
-  if (key === 'tg_channel_url') memoryAccess.control.tgChannelUrl = value;
-  if (key === 'site_password') memoryAccess.control.sitePassword = value;
-  if (key === 'blocked_versions') memoryAccess.control.blockedVersions = parseBlockedVersions(value);
+  if (key === 'min_version_code') memoryStore.control.minVersionCode = parseInt(value, 10) || 1;
+  if (key === 'kill_switch') memoryStore.control.killSwitch = value === '1';
+  if (key === 'gate_message') memoryStore.control.message = value;
+  if (key === 'kill_message') memoryStore.control.killMessage = value;
+  if (key === 'outdated_message') memoryStore.control.outdatedMessage = value;
+  if (key === 'gate_title') memoryStore.control.gateTitle = value;
+  if (key === 'gate_show_tg') memoryStore.control.showTg = value !== '0';
+  if (key === 'gate_allow_later') memoryStore.control.allowOutdatedLater = value === '1';
+  if (key === 'tg_channel_url') memoryStore.control.tgChannelUrl = value;
+  if (key === 'site_password') memoryStore.control.sitePassword = value;
+  if (key === 'blocked_versions') memoryStore.control.blockedVersions = parseBlockedVersions(value);
 }
-
-// Site password lives in D1 control.site_password (editable from the dashboard)
-// or in the optional SITE_PASSWORD secret. Empty = login falls back to
-// ADMIN_TOKEN only. Never included in /api/summary or the dashboard HTML.
 async function getSitePassword(env) {
   const fromEnv = (env.SITE_PASSWORD || '').trim();
   if (fromEnv) return fromEnv;
@@ -315,11 +414,10 @@ async function getSitePassword(env) {
     try {
       const row = await env.DB.prepare("SELECT value FROM control WHERE key = 'site_password'").first();
       if (row && row.value) return String(row.value).trim();
-    } catch { /* table may not exist yet */ }
+    } catch { /* ignore */ }
   }
-  return String(memoryAccess.control.sitePassword || '').trim();
+  return String(memoryStore.control.sitePassword || '').trim();
 }
-
 async function upsertUserAccess(env, installId, patch) {
   invalidateAccessCache();
   const now = Date.now();
@@ -329,18 +427,18 @@ async function upsertUserAccess(env, installId, patch) {
         'SELECT banned, reason, daily_limit FROM user_access WHERE install_id = ?'
       ).bind(installId).first();
       const row = {
-        banned: patch.banned != null ? patch.banned : (existing?.banned || 0),
-        reason: patch.reason != null ? patch.reason : (existing?.reason || ''),
-        dailyLimit: patch.dailyLimit != null ? patch.dailyLimit : (existing?.daily_limit || 0)
+        banned: patch.banned != null ? patch.banned : !!(existing && existing.banned),
+        reason: patch.reason != null ? patch.reason : ((existing && existing.reason) || ''),
+        dailyLimit: patch.dailyLimit != null ? patch.dailyLimit : ((existing && existing.daily_limit) || 0)
       };
       await env.DB.prepare(
         'INSERT INTO user_access (install_id, banned, reason, daily_limit, updated_at) VALUES (?, ?, ?, ?, ?) ' +
         'ON CONFLICT(install_id) DO UPDATE SET banned = excluded.banned, reason = excluded.reason, daily_limit = excluded.daily_limit, updated_at = excluded.updated_at'
       ).bind(installId, row.banned ? 1 : 0, row.reason, row.dailyLimit, now).run();
       return row;
-    } catch { /* fall through to memory */ }
+    } catch { /* fall through */ }
   }
-  const prev = memoryAccess.bans.get(installId) || { installId, banned: false, reason: '', dailyLimit: 0, updatedAt: 0 };
+  const prev = memoryStore.bans.get(installId) || { installId, banned: false, reason: '', dailyLimit: 0, updatedAt: 0 };
   const row = {
     installId,
     banned: patch.banned != null ? patch.banned : prev.banned,
@@ -348,1968 +446,157 @@ async function upsertUserAccess(env, installId, patch) {
     dailyLimit: patch.dailyLimit != null ? patch.dailyLimit : prev.dailyLimit,
     updatedAt: now
   };
-  memoryAccess.bans.set(installId, row);
+  memoryStore.bans.set(installId, row);
   return row;
 }
-
 async function deleteUserAccess(env, installId) {
   invalidateAccessCache();
-  memoryAccess.bans.delete(installId);
+  memoryStore.bans.delete(installId);
   if (env.DB) {
-    try {
-      await env.DB.prepare('DELETE FROM user_access WHERE install_id = ?').bind(installId).run();
-    } catch { /* best effort */ }
+    try { await env.DB.prepare('DELETE FROM user_access WHERE install_id = ?').bind(installId).run(); } catch { /* ignore */ }
   }
 }
-
-// Reinstalls keep the same stable install id; merge any older random id that
-// the app reports once via migrateFrom so history/bans do not duplicate.
 async function migrateInstallId(env, oldId, newId) {
   if (!oldId || !newId || oldId === newId || oldId.length < 6 || newId.length < 6) return;
   if (env.DB) {
     try {
       await env.DB.prepare('UPDATE events SET install_id = ? WHERE install_id = ?').bind(newId, oldId).run();
-      const oldRow = await env.DB.prepare(
-        'SELECT banned, reason, daily_limit FROM user_access WHERE install_id = ?'
-      ).bind(oldId).first();
+      const oldRow = await env.DB.prepare('SELECT banned, reason, daily_limit FROM user_access WHERE install_id = ?').bind(oldId).first();
       if (oldRow) {
-        const newRow = await env.DB.prepare(
-          'SELECT banned, reason, daily_limit FROM user_access WHERE install_id = ?'
-        ).bind(newId).first();
+        const newRow = await env.DB.prepare('SELECT banned, reason, daily_limit FROM user_access WHERE install_id = ?').bind(newId).first();
         if (newRow) {
-          await env.DB.prepare(
-            'UPDATE user_access SET banned = ?, reason = ?, daily_limit = ?, updated_at = ? WHERE install_id = ?'
-          ).bind(
-            (oldRow.banned || newRow.banned) ? 1 : 0,
-            newRow.reason || oldRow.reason || '',
-            newRow.daily_limit || oldRow.daily_limit || 0,
-            Date.now(), newId
-          ).run();
+          await env.DB.prepare('UPDATE user_access SET banned = ?, reason = ?, daily_limit = ?, updated_at = ? WHERE install_id = ?')
+            .bind((oldRow.banned || newRow.banned) ? 1 : 0, newRow.reason || oldRow.reason || '', newRow.daily_limit || oldRow.daily_limit || 0, Date.now(), newId).run();
           await env.DB.prepare('DELETE FROM user_access WHERE install_id = ?').bind(oldId).run();
         } else {
           await env.DB.prepare('UPDATE user_access SET install_id = ? WHERE install_id = ?').bind(newId, oldId).run();
         }
       }
-    } catch { /* migration is best effort; event still records under new id */ }
+    } catch { /* best effort */ }
   } else {
-    for (const e of memoryEvents) if (e.install_id === oldId) e.install_id = newId;
-    const oldRow = memoryAccess.bans.get(oldId);
+    for (const e of memoryStore.events) if (e.install_id === oldId) e.install_id = newId;
+    const oldRow = memoryStore.bans.get(oldId);
     if (oldRow) {
-      if (!memoryAccess.bans.has(newId)) memoryAccess.bans.set(newId, { ...oldRow, installId: newId });
-      memoryAccess.bans.delete(oldId);
+      if (!memoryStore.bans.has(newId)) memoryStore.bans.set(newId, { ...oldRow, installId: newId });
+      memoryStore.bans.delete(oldId);
     }
   }
 }
-
 async function resolveInstallId(env, token) {
   const wanted = String(token || '').trim();
   if (!wanted) return '';
   if (env.DB) {
     try {
-      const exact = await env.DB.prepare('SELECT install_id FROM user_access WHERE install_id = ?')
-        .bind(wanted).first();
+      const exact = await env.DB.prepare('SELECT install_id FROM user_access WHERE install_id = ?').bind(wanted).first();
       if (exact) return wanted;
-      const rows = await env.DB.prepare(
-        'SELECT DISTINCT install_id FROM events WHERE install_id LIKE ? LIMIT 3'
-      ).bind(wanted + '%').all();
+      const rows = await env.DB.prepare('SELECT DISTINCT install_id FROM events WHERE install_id LIKE ? LIMIT 3').bind(wanted + '%').all();
       const found = (rows.results || []).map(r => r.install_id);
       if (found.length === 1) return found[0];
       if (found.length > 1) return '';
       return wanted.length >= 36 ? wanted : '';
     } catch { /* fall through */ }
   }
-  for (const id of memoryAccess.bans.keys()) if (id === wanted) return wanted;
-  const fromEvents = [...new Set(memoryEvents.map(e => e.install_id).filter(id => id && id.startsWith(wanted)))];
+  if (memoryStore.bans.has(wanted)) return wanted;
+  const fromEvents = [...new Set(memoryStore.events.map(e => e.install_id).filter(id => id && id.startsWith(wanted)))];
   if (fromEvents.length === 1) return fromEvents[0];
   return wanted.length >= 36 ? wanted : '';
 }
 
-let orUsageCache = { at: 0, value: null };
-
-async function loadProviderLimits(env) {
-  const out = {};
-  const key = (env.OPENROUTER_API_KEY || '').trim();
-  if (!key) return out;
-  if (orUsageCache.value && Date.now() - orUsageCache.at < 60000) {
-    out.openrouter = orUsageCache.value;
-    return out;
-  }
-  try {
-    const resp = await fetch('https://openrouter.ai/api/v1/auth/key', {
-      headers: { Authorization: 'Bearer ' + key, 'User-Agent': 'Solver Stats' }
-    });
-    if (resp.ok) {
-      const j = await resp.json();
-      const d = (j && j.data) || {};
-      const value = {
-        usageDaily: typeof d.usage_daily === 'number' ? d.usage_daily : 0,
-        limitRemaining: d.limit_remaining == null ? null : d.limit_remaining
-      };
-      orUsageCache = { at: Date.now(), value };
-      out.openrouter = value;
-    }
-  } catch { /* limits are best-effort */ }
-  return out;
-}
-
-// ---------- Server-side LLM key pool + gateway (/api/llm, /api/search) ----------
-// Keys live in D1 `llm_keys` and are managed from the /admin dashboard; the
-// apps never bundle provider keys. Requests rotate across keys transparently:
-// a key that is disabled, cooling down (quota/auth), or over its daily limit
-// is skipped and the next key/provider answers without surfacing an error.
-//
-// High-load design:
-// - the key list is cached in the isolate for a few seconds (single-flight),
-//   so a burst of requests does not run SELECT * FROM llm_keys every time;
-// - daily usage, cooldowns, RPM windows and in-flight reservations are kept in
-//   memory and updated immediately, so parallel requests spread over keys and
-//   never hammer a key that is already known to be exhausted;
-// - usage/stat counters are flushed to D1 in small batches with atomic
-//   increments instead of one UPDATE per model call.
-
-const memoryKeys = [];
-let memoryKeyNextId = 1;
-
-const STRONG_MODEL = 'openai/gpt-6-luna-pro';
-const KEY_PROVIDERS = {
-  gemini: {
-    label: 'Google Gemini', code: 96, hint: 'AQ....',
-    endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
-    dailyLimits: {
-      'gemini-3.8-flash': 500,
-      'gemini-3.6-flash': 500,
-      'gemini-3.5-flash-lite': 500,
-      'gemini-3.1-flash-lite': 500,
-      'gemini-3-flash-preview': 20
-    },
-    rpmByModel: {
-      'gemini-3.8-flash': 14,
-      'gemini-3.6-flash': 14,
-      'gemini-3.5-flash-lite': 14,
-      'gemini-3.1-flash-lite': 14,
-      'gemini-3-flash-preview': 5
-    },
-    quotaTz: 'America/Los_Angeles'
-  },
-  groq: {
-    label: 'Groq', code: 97, hint: 'gsk_...',
-    endpoint: 'https://api.groq.com/openai/v1/chat/completions',
-    dailyLimits: { 'qwen/qwen3.8-27b': 80, 'openai/gpt-oss-120b': 100, 'openai/gpt-oss-20b': 100 },
-    rpmByModel: { 'qwen/qwen3.8-27b': 25, 'openai/gpt-oss-120b': 25, 'openai/gpt-oss-20b': 25 }
-  },
-  dlnew: {
-    label: 'DL.new', code: 95, hint: 'dl.new key',
-    endpoint: 'https://api.dl.new/v1/chat/completions',
-    dailyLimits: {},
-    rpmByModel: { 'deepseek/deepseek-v4.1-flash-1017': 30 }
-  },
-  vaaya: {
-    label: 'Vaaya', code: 91, hint: 'vaaya key',
-    endpoint: 'https://vaaya.ai/api/llm/v1/chat/completions',
-    dailyLimits: {},
-    rpmByModel: {
-      'google/gemma-4-26b-a4b-it:free': 15,
-      'deepseek/deepseek-v4-flash:free': 15,
-      'openai/gpt-oss-120b:free': 15
-    }
-  },
-  nvidia: {
-    label: 'NVIDIA NIM', code: 98, hint: 'nvapi-...',
-    endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
-    dailyLimits: {},
-    rpmByModel: {
-      'qwen/qwen4-35b-a3b': 25
-    }
-  },
-  openrouter: {
-    label: 'OpenRouter', code: 99, hint: 'sk-or-v1-...',
-    endpoint: 'https://openrouter.ai/api/v1/chat/completions',
-    dailyLimits: {},
-    rpmByModel: {
-      [STRONG_MODEL]: 25,
-      'qwen/qwen4-35b-a3b': 25,
-      'deepseek/deepseek-v4.1-flash-1214': 25
-    }
-  },
-  zai: {
-    label: 'Z.ai (GLM Flash)', code: 100, hint: 'z.ai key',
-    endpoint: 'https://api.z.ai/api/paas/v4/chat/completions',
-    dailyLimits: {},
-    rpmByModel: { 'glm-4.7-flash': 30, 'glm-4.5-flash': 30, 'glm-4.6v-flash': 30 },
-    testModel: 'glm-4.7-flash'
-  },
-  cloudflare: {
-    label: 'Cloudflare Workers AI', code: 101, hint: 'API token (Workers AI)',
-    endpoint: 'https://api.cloudflare.com/client/v4/accounts/9fed7e7fc453e18ee0320979d7f801aa/ai/v1/chat/completions',
-    dailyLimits: {},
-    rpmByModel: { '@cf/meta/llama-3.3-70b-instruct-fp8-fast': 30 },
-    testModel: '@cf/meta/llama-3.3-70b-instruct-fp8-fast'
-  },
-  requesty: {
-    label: 'Requesty (free router)', code: 102, hint: 'Requesty key',
-    endpoint: 'https://router.requesty.ai/v1/chat/completions',
-    dailyLimits: {},
-    rpmByModel: {
-      'nvidia/nemotron-3.5-lightning-30b-a3b': 20,
-      'google/gemma-4-31b-it': 20
-    },
-    testModel: 'nvidia/nemotron-3.5-lightning-30b-a3b'
-  },
-  github: {
-    label: 'GitHub Models', code: 103, hint: 'fine-grained PAT models:read',
-    endpoint: 'https://models.github.ai/inference/chat/completions',
-    dailyLimits: {},
-    rpmByModel: { 'openai/gpt-4o': 10, 'openai/gpt-4.1': 10 },
-    testModel: 'openai/gpt-4o'
-  },
-  exa: { label: 'Exa (веб-пошук)', code: 0, searchOnly: true, hint: 'exa key' }
-};
-
-// Order tried for a request. Every provider/model passes through its keys
-// before the chain moves to the next entry.
-const VISION_CHAIN = [
-  ['openrouter', STRONG_MODEL],
-  ['gemini', 'gemini-3.8-flash'],
-  ['gemini', 'gemini-3.6-flash'],
-  ['gemini', 'gemini-3.1-flash-lite'],
-  ['gemini', 'gemini-3.5-flash-lite'],
-  ['openrouter', 'qwen/qwen4-35b-a3b'],
-  ['nvidia', 'qwen/qwen4-35b-a3b'],
-  ['openrouter', 'deepseek/deepseek-v4.1-flash-1214'],
-  ['zai', 'glm-4.6v-flash'],
-  ['github', 'openai/gpt-4o'],
-  ['requesty', 'google/gemma-4-31b-it'],
-  ['groq', 'qwen/qwen3.8-27b'],
-  ['gemini', 'gemini-3-flash-preview'],
-  ['dlnew', 'deepseek/deepseek-v4.1-flash-1017'],
-  ['vaaya', 'google/gemma-4-26b-a4b-it:free']
-];
-const TEXT_CHAIN = [
-  ['openrouter', STRONG_MODEL],
-  ['gemini', 'gemini-3.8-flash'],
-  ['gemini', 'gemini-3.6-flash'],
-  ['gemini', 'gemini-3.1-flash-lite'],
-  ['gemini', 'gemini-3.5-flash-lite'],
-  ['openrouter', 'qwen/qwen4-35b-a3b'],
-  ['nvidia', 'qwen/qwen4-35b-a3b'],
-  ['openrouter', 'deepseek/deepseek-v4.1-flash-1214'],
-  ['zai', 'glm-4.7-flash'],
-  ['github', 'openai/gpt-4o'],
-  ['cloudflare', '@cf/meta/llama-3.3-70b-instruct-fp8-fast'],
-  ['requesty', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
-  ['groq', 'openai/gpt-oss-120b'],
-  ['groq', 'qwen/qwen3.8-27b'],
-  ['groq', 'openai/gpt-oss-20b'],
-  ['dlnew', 'deepseek/deepseek-v4.1-flash-1017'],
-  ['vaaya', 'deepseek/deepseek-v4-flash:free'],
-  ['gemini', 'gemini-3-flash-preview']
-];
-const MAX_GATEWAY_ATTEMPTS = 40;
-const MAX_MODEL_ATTEMPTS = 4;
-const GATEWAY_DEADLINE_MS = 32000;
-
-// Solver is BYOK-only: the shared key pool must not be reachable through any
-// public endpoint. Keys stay in D1 for the owner (admin panel), but the app
-// and the iOS userscript answer with the user's own provider key. Flip this
-// to true only for a deliberate, temporary server-side pool experiment.
-const PUBLIC_MODEL_ENDPOINTS = false;
-const OWN_KEY_REQUIRED_MESSAGE = 'Solver працює лише на власному API-ключі користувача. Додайте ключ у Налаштуваннях.';
-
-const POOL_CACHE_TTL_MS = 6000;
-const POOL_FLUSH_DELAY_MS = 700;
-
-function todayUtcKey() { return new Date().toISOString().slice(0, 10); }
-
-function quotaDayKey(provider) {
-  const cfg = provider && KEY_PROVIDERS[provider];
-  const tz = cfg && cfg.quotaTz;
-  if (!tz) return todayUtcKey();
-  try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit'
-    }).formatToParts(new Date());
-    const val = t => (parts.find(p => p.type === t) || {}).value || '';
-    return val('year') + '-' + val('month') + '-' + val('day');
-  } catch { return todayUtcKey(); }
-}
-
-function maskKey(k) {
-  const s = String(k || '');
-  if (s.length <= 12) return s.slice(0, 3) + '…' + s.slice(-2);
-  return s.slice(0, 7) + '…' + s.slice(-4);
-}
-
-function parseModelUsage(json, provider) {
-  try {
-    const o = JSON.parse(json || '{}');
-    const day = quotaDayKey(provider || '');
-    if (o && o.date === day && o.models && typeof o.models === 'object') return o.models;
-  } catch { /* ignore */ }
-  return {};
-}
-
-function modelUsageJson(entry, models, provider) {
-  return JSON.stringify({ date: quotaDayKey(provider || (entry && entry.provider) || ''), models: models || {} });
-}
-
-// In-memory runtime state per key id. It survives cache refreshes and holds
-// counters not yet written to D1 plus reservations/RPM windows.
-const keyRuntime = new Map();
-const poolCache = { rows: [], loadedAt: 0, loading: null };
-const poolFlushState = { inFlight: null, timer: null, lastAt: 0, dirty: false };
-
-function newPending(provider) {
+// ---------- presets ----------
+function mapPresetRow(r) {
   return {
-    provider: provider || '',
-    ok: 0, err: 0, tokensIn: 0, tokensOut: 0,
-    lastUsedTs: 0, lastOkTs: 0, lastErrorTs: 0, lastError: '',
-    cooldownUntil: 0, cooldownReason: '',
-    day: '', usage: 0, models: {}
+    id: r.id, kind: r.kind, name: r.name, title: r.title || '', body: r.body || '',
+    builtin: !!r.builtin, createdAt: r.created_at || 0, updatedAt: r.updated_at || 0
   };
 }
-
-function getKeyRuntime(id) {
-  let rt = keyRuntime.get(id);
-  if (!rt) {
-    rt = { pending: newPending(), inflight: 0, inflightModels: {}, windows: new Map() };
-    keyRuntime.set(id, rt);
-  }
-  return rt;
-}
-
-function hasPending(rt) {
-  const p = rt && rt.pending;
-  if (!p) return false;
-  return !!(p.ok || p.err || p.tokensIn || p.tokensOut || p.usage ||
-    Object.keys(p.models || {}).length || p.cooldownUntil || p.lastOkTs || p.lastErrorTs || p.lastUsedTs);
-}
-
-function hasAnyPoolPending() {
-  for (const rt of keyRuntime.values()) if (hasPending(rt)) return true;
-  return false;
-}
-
-function ensurePendingDay(p, provider) {
-  const day = quotaDayKey(provider);
-  if (p.day !== day) {
-    p.day = day;
-    p.usage = 0;
-    p.models = {};
-  }
-  if (!p.provider) p.provider = provider || '';
-  return day;
-}
-
-function mergeModels(base, extra) {
-  const out = Object.assign({}, base || {});
-  for (const [m, c] of Object.entries(extra || {})) {
-    if (!c) continue;
-    out[m] = (out[m] || 0) + c;
-  }
-  return out;
-}
-
-function pendingModelsForDay(rt, provider) {
-  const p = rt && rt.pending;
-  if (!p || p.day !== quotaDayKey(provider)) return {};
-  return p.models || {};
-}
-
-function rowModelCounts(row, provider) {
-  const day = quotaDayKey(provider);
-  const base = row.usage_date === day ? parseModelUsage(row.model_usage, provider) : {};
-  const rt = keyRuntime.get(row.id);
-  return mergeModels(base, pendingModelsForDay(rt, provider));
-}
-
-function rowUsageToday(row, provider) {
-  const day = quotaDayKey(provider);
-  const base = row.usage_date === day ? (row.usage_count || 0) : 0;
-  const rt = keyRuntime.get(row.id);
-  const pending = rt && rt.pending && rt.pending.day === day ? (rt.pending.usage || 0) : 0;
-  return base + pending;
-}
-
-function rowCooldown(row) {
-  let base = row.cooldown_until || 0;
-  // Old worker versions treated a bare 403 Forbidden as a 24h auth failure,
-  // which paused healthy keys for a whole day. Ignore that legacy marker;
-  // the new route code retries such keys (with a short cooldown on failure).
-  if (base > 0 && row.cooldown_reason === 'auth' &&
-      /forbidden/i.test(row.last_error || '') &&
-      !/invalid|revoked|api.?key|unauthor|permission|suspend|deactivat/i.test(row.last_error || '')) {
-    base = 0;
-  }
-  const rt = keyRuntime.get(row.id);
-  return Math.max(base, rt && rt.pending ? (rt.pending.cooldownUntil || 0) : 0);
-}
-
-function rowCooldownReason(row) {
-  const rt = keyRuntime.get(row.id);
-  if (rt && rt.pending && rt.pending.cooldownUntil >= (row.cooldown_until || 0) && rt.pending.cooldownReason) {
-    return rt.pending.cooldownReason;
-  }
-  return row.cooldown_reason || '';
-}
-
-async function loadPoolRows(env, force) {
-  const now = Date.now();
-  if (!force && poolCache.rows.length && now - poolCache.loadedAt < POOL_CACHE_TTL_MS) {
-    return poolCache.rows;
-  }
-  if (!force && poolCache.loading) return poolCache.loading;
-  const task = (async () => {
-    let rows = [];
-    if (env.DB) {
-      try {
-        const { results } = await env.DB.prepare('SELECT * FROM llm_keys ORDER BY id').all();
-        rows = results || [];
-        poolCache.rows = rows;
-        poolCache.loadedAt = Date.now();
-        return rows;
-      } catch {
-        // Keep stale rows if we have them; retry soon.
-        if (poolCache.rows.length) {
-          poolCache.loadedAt = Date.now() - POOL_CACHE_TTL_MS + 1500;
-          return poolCache.rows;
-        }
-        poolCache.loadedAt = Date.now() - POOL_CACHE_TTL_MS + 1500;
-        return [];
-      }
-    }
-    rows = memoryKeys.slice();
-    poolCache.rows = rows;
-    poolCache.loadedAt = Date.now();
-    return rows;
-  })();
-  poolCache.loading = task;
-  try { return await task; } finally { if (poolCache.loading === task) poolCache.loading = null; }
-}
-
-async function loadAllKeys(env) {
-  return loadPoolRows(env);
-}
-
-function invalidatePoolCache() {
-  poolCache.loadedAt = 0;
-}
-
-async function addKeyRow(env, provider, label, apiKey) {
-  const now = Date.now();
-  const cleanLabel = str(label, 60);
+async function loadPresets(env, kind) {
   if (env.DB) {
-    await env.DB.prepare(
-      'INSERT INTO llm_keys (provider, label, api_key, enabled, created_at) VALUES (?, ?, ?, 1, ?) ' +
-      'ON CONFLICT(provider, api_key) DO UPDATE SET enabled = 1, label = excluded.label'
-    ).bind(provider, cleanLabel, apiKey, now).run();
-    invalidatePoolCache();
-    return;
-  }
-  const existing = memoryKeys.find(k => k.provider === provider && k.api_key === apiKey);
-  if (existing) { existing.enabled = 1; existing.label = cleanLabel; invalidatePoolCache(); return; }
-  memoryKeys.push({
-    id: memoryKeyNextId++, provider, label: cleanLabel, api_key: apiKey, enabled: 1, created_at: now,
-    cooldown_until: 0, cooldown_reason: '', last_used_ts: 0, last_ok_ts: 0, last_error_ts: 0,
-    last_error: '', success_count: 0, error_count: 0, usage_date: '', usage_count: 0,
-    model_usage: '', tokens_in: 0, tokens_out: 0
-  });
-  invalidatePoolCache();
-}
-
-async function deleteKeyRow(env, id) {
-  if (env.DB) {
-    await env.DB.prepare('DELETE FROM llm_keys WHERE id = ?').bind(id).run();
-  } else {
-    const i = memoryKeys.findIndex(k => k.id === id);
-    if (i >= 0) memoryKeys.splice(i, 1);
-  }
-  keyRuntime.delete(id);
-  invalidatePoolCache();
-}
-
-async function patchKeyRow(env, id, patch) {
-  if (env.DB) {
-    const cols = Object.keys(patch);
-    if (!cols.length) return;
-    const sql = 'UPDATE llm_keys SET ' + cols.map(c => c + ' = ?').join(', ') + ' WHERE id = ?';
-    await env.DB.prepare(sql).bind(...cols.map(c => patch[c]), id).run();
-  } else {
-    const row = memoryKeys.find(k => k.id === id);
-    if (row) Object.assign(row, patch);
-  }
-  const cached = poolCache.rows.find(k => k.id === id);
-  if (cached) Object.assign(cached, patch);
-  invalidatePoolCache();
-}
-
-function resetKeyRuntime(id) {
-  const rt = keyRuntime.get(id);
-  if (!rt) return;
-  rt.pending.cooldownUntil = 0;
-  rt.pending.cooldownReason = '';
-  const cached = poolCache.rows.find(k => k.id === id);
-  if (cached) { cached.cooldown_until = 0; cached.cooldown_reason = ''; }
-}
-
-function recordKeySuccess(env, row, durationMs, usage, inputLen, model, ctx) {
-  const now = Date.now();
-  const rt = getKeyRuntime(row.id);
-  const p = rt.pending;
-  ensurePendingDay(p, row.provider);
-  p.ok++;
-  p.tokensIn += (usage && usage.prompt_tokens) || 0;
-  p.tokensOut += (usage && usage.completion_tokens) || 0;
-  p.lastUsedTs = Math.max(p.lastUsedTs, now);
-  p.lastOkTs = Math.max(p.lastOkTs, now);
-  p.usage++;
-  if (model) p.models[model] = (p.models[model] || 0) + 1;
-  schedulePoolFlush(env, ctx, false);
-}
-
-function recordKeyFailure(env, row, reason, cooldownMs, errorText, model, ctx) {
-  const now = Date.now();
-  const rt = getKeyRuntime(row.id);
-  const p = rt.pending;
-  ensurePendingDay(p, row.provider);
-  p.err++;
-  p.lastUsedTs = Math.max(p.lastUsedTs, now);
-  p.lastErrorTs = now;
-  p.lastError = str(errorText, 240);
-  if (cooldownMs > 0) {
-    const until = now + Math.max(0, cooldownMs);
-    if (until > p.cooldownUntil) {
-      p.cooldownUntil = until;
-      p.cooldownReason = str(reason, 40);
-    }
-  }
-  schedulePoolFlush(env, ctx, true);
-}
-
-function mergePendingInto(target, snap) {
-  target.ok += snap.ok || 0;
-  target.err += snap.err || 0;
-  target.tokensIn += snap.tokensIn || 0;
-  target.tokensOut += snap.tokensOut || 0;
-  target.lastUsedTs = Math.max(target.lastUsedTs || 0, snap.lastUsedTs || 0);
-  target.lastOkTs = Math.max(target.lastOkTs || 0, snap.lastOkTs || 0);
-  if ((snap.lastErrorTs || 0) >= (target.lastErrorTs || 0)) {
-    target.lastErrorTs = Math.max(target.lastErrorTs || 0, snap.lastErrorTs || 0);
-    if (snap.lastError) target.lastError = snap.lastError;
-  }
-  if ((snap.cooldownUntil || 0) > (target.cooldownUntil || 0)) {
-    target.cooldownUntil = snap.cooldownUntil;
-    target.cooldownReason = snap.cooldownReason || '';
-  }
-  if (snap.day) {
-    if (!target.day || target.day < snap.day) {
-      target.day = snap.day;
-      target.usage = snap.usage || 0;
-      target.models = Object.assign({}, snap.models || {});
-    } else if (target.day === snap.day) {
-      target.usage += snap.usage || 0;
-      target.models = mergeModels(target.models, snap.models || {});
-    }
-  }
-}
-
-function applySnapshotToRow(row, snap) {
-  if (!row || !snap) return;
-  row.success_count = (row.success_count || 0) + (snap.ok || 0);
-  row.error_count = (row.error_count || 0) + (snap.err || 0);
-  row.tokens_in = (row.tokens_in || 0) + (snap.tokensIn || 0);
-  row.tokens_out = (row.tokens_out || 0) + (snap.tokensOut || 0);
-  row.last_used_ts = Math.max(row.last_used_ts || 0, snap.lastUsedTs || 0);
-  row.last_ok_ts = Math.max(row.last_ok_ts || 0, snap.lastOkTs || 0);
-  const errLatest = (snap.err || 0) > 0 && (snap.lastErrorTs || 0) >= (snap.lastOkTs || 0);
-  const okLatest = (snap.ok || 0) > 0 && (snap.lastOkTs || 0) >= (snap.lastErrorTs || 0);
-  if (errLatest && (snap.lastErrorTs || 0) >= (row.last_error_ts || 0)) {
-    row.last_error_ts = Math.max(row.last_error_ts || 0, snap.lastErrorTs || 0);
-    row.last_error = snap.lastError || row.last_error || '';
-  } else if (okLatest) {
-    row.last_error = '';
-  }
-  if (snap.day) {
-    const provider = row.provider;
-    const baseModels = row.usage_date === snap.day ? parseModelUsage(row.model_usage, provider) : {};
-    const baseCount = row.usage_date === snap.day ? (row.usage_count || 0) : 0;
-    row.usage_date = snap.day;
-    row.usage_count = baseCount + (snap.usage || 0);
-    row.model_usage = JSON.stringify({ date: snap.day, models: mergeModels(baseModels, snap.models || {}) });
-  }
-  if ((snap.cooldownUntil || 0) > (row.cooldown_until || 0)) {
-    row.cooldown_until = snap.cooldownUntil;
-    row.cooldown_reason = snap.cooldownReason || row.cooldown_reason || '';
-  }
-}
-
-function buildKeyUpdateStatement(env, id, snap, baseRow) {
-  const cols = [
-    'success_count = success_count + ?',
-    'error_count = error_count + ?',
-    'tokens_in = tokens_in + ?',
-    'tokens_out = tokens_out + ?',
-    'last_used_ts = MAX(last_used_ts, ?)',
-    'last_ok_ts = MAX(last_ok_ts, ?)',
-    'last_error_ts = MAX(last_error_ts, ?)',
-    "last_error = CASE WHEN ? = 1 THEN ? WHEN ? = 1 THEN '' ELSE last_error END",
-    'cooldown_reason = CASE WHEN ? > cooldown_until THEN ? ELSE cooldown_reason END',
-    'cooldown_until = CASE WHEN ? > cooldown_until THEN ? ELSE cooldown_until END'
-  ];
-  const errLatest = (snap.err || 0) > 0 && (snap.lastErrorTs || 0) >= (snap.lastOkTs || 0);
-  const okLatest = (snap.ok || 0) > 0 && (snap.lastOkTs || 0) >= (snap.lastErrorTs || 0);
-  const binds = [
-    snap.ok || 0, snap.err || 0, snap.tokensIn || 0, snap.tokensOut || 0,
-    snap.lastUsedTs || 0, snap.lastOkTs || 0, snap.lastErrorTs || 0,
-    errLatest ? 1 : 0, snap.lastError || '', okLatest ? 1 : 0,
-    snap.cooldownUntil || 0, snap.cooldownReason || '',
-    snap.cooldownUntil || 0, snap.cooldownUntil || 0
-  ];
-  if (snap.day) {
-    const provider = baseRow ? baseRow.provider : (snap.provider || '');
-    const baseModels = baseRow && baseRow.usage_date === snap.day
-      ? parseModelUsage(baseRow.model_usage, provider) : {};
-    const modelsJson = JSON.stringify({ date: snap.day, models: mergeModels(baseModels, snap.models || {}) });
-    cols.push('usage_date = ?');
-    cols.push('usage_count = CASE WHEN usage_date = ? THEN usage_count + ? ELSE ? END');
-    cols.push('model_usage = ?');
-    binds.push(snap.day, snap.day, snap.usage || 0, snap.usage || 0, modelsJson);
-  }
-  binds.push(id);
-  return env.DB.prepare('UPDATE llm_keys SET ' + cols.join(', ') + ' WHERE id = ?').bind(...binds);
-}
-
-async function doFlushPoolStats(env) {
-  const items = [];
-  for (const [id, rt] of keyRuntime.entries()) {
-    if (!hasPending(rt)) continue;
-    const snap = rt.pending;
-    rt.pending = newPending(rt.pending.provider);
-    items.push({ id, rt, snap });
-  }
-  if (!items.length) return true;
-  if (!env.DB) {
-    for (const { id, snap } of items) {
-      const row = memoryKeys.find(k => k.id === id);
-      if (row) applySnapshotToRow(row, snap);
-    }
-    return true;
-  }
-  const cachedRows = poolCache.rows || [];
-  let ok = false;
-  try {
-    const stmts = items.map(({ id, snap }) => {
-      const baseRow = cachedRows.find(r => r.id === id) || memoryKeys.find(r => r.id === id) || null;
-      return buildKeyUpdateStatement(env, id, snap, baseRow);
-    });
-    if (typeof env.DB.batch === 'function') {
-      await env.DB.batch(stmts);
-    } else {
-      for (const st of stmts) await st.run();
-    }
-    ok = true;
-  } catch (_) {
-    ok = false;
-  }
-  if (ok) {
-    for (const { id, snap } of items) {
-      const row = poolCache.rows.find(r => r.id === id) || memoryKeys.find(r => r.id === id);
-      if (row) applySnapshotToRow(row, snap);
-    }
-  } else {
-    // Keep the deltas for the next flush; merge with anything new.
-    for (const { id, snap } of items) {
-      const rt = getKeyRuntime(id);
-      mergePendingInto(rt.pending, snap);
-    }
-  }
-  return ok;
-}
-
-function flushPoolStats(env) {
-  if (poolFlushState.inFlight) return poolFlushState.inFlight;
-  const task = (async () => {
     try {
-      for (let i = 0; i < 4; i++) {
-        poolFlushState.dirty = false;
-        if (!hasAnyPoolPending() && !poolFlushState.dirty) break;
-        const ok = await doFlushPoolStats(env);
-        if (!ok) break;
-        if (!hasAnyPoolPending() && !poolFlushState.dirty) break;
+      const sql = kind
+        ? 'SELECT * FROM presets WHERE kind = ? ORDER BY builtin DESC, name COLLATE NOCASE'
+        : 'SELECT * FROM presets ORDER BY kind, builtin DESC, name COLLATE NOCASE';
+      const stmt = kind ? env.DB.prepare(sql).bind(kind) : env.DB.prepare(sql);
+      const { results } = await stmt.all();
+      if (results && results.length) return results.map(mapPresetRow);
+      if (results && results.length === 0) {
+        // Table exists but was emptied: keep the dashboard usable with built-ins.
+        const defs = defaultPresets();
+        return kind ? defs.filter(p => p.kind === kind) : defs;
       }
-    } catch { /* best effort */ }
-    poolFlushState.lastAt = Date.now();
-  })().finally(() => {
-    if (poolFlushState.inFlight === task) poolFlushState.inFlight = null;
-  });
-  poolFlushState.inFlight = task;
-  return task;
-}
-
-function schedulePoolFlush(env, ctx, urgent) {
-  if (!hasAnyPoolPending()) return;
-  if (poolFlushState.inFlight) {
-    poolFlushState.dirty = true;
-    return;
+    } catch { /* table not migrated yet */ }
   }
+  let list = memoryStore.presets.slice();
+  if (kind) list = list.filter(p => p.kind === kind);
+  return list.slice().sort((a, b) => (b.builtin ? 1 : 0) - (a.builtin ? 1 : 0) || a.name.localeCompare(b.name, 'uk'));
+}
+async function savePreset(env, input) {
+  const kind = str(input.kind, 20);
+  if (!['release', 'block', 'gate', 'ban'].includes(kind)) return { error: 'invalid preset kind' };
+  const name = str(input.name, 80).trim();
+  if (!name) return { error: 'preset name required' };
+  const title = str(input.title, 200);
+  const body = str(input.body, 4000);
   const now = Date.now();
-  const due = urgent || (now - poolFlushState.lastAt >= POOL_FLUSH_DELAY_MS);
-  if (due) {
-    const p = flushPoolStats(env);
-    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p.catch(() => {}));
-    else p.catch(() => {});
-    return;
-  }
-  if (poolFlushState.timer) return;
-  const delay = Math.max(50, POOL_FLUSH_DELAY_MS - (now - poolFlushState.lastAt));
-  const wait = new Promise(resolve => {
-    poolFlushState.timer = setTimeout(() => {
-      poolFlushState.timer = null;
-      flushPoolStats(env).catch(() => {}).finally(resolve);
-    }, delay);
-  });
-  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(wait);
-  else wait.catch(() => {});
-}
-
-function parseRetryDelayMs(text, headers) {
-  try {
-    if (headers) {
-      const ra = headers.get('retry-after') || headers.get('Retry-After');
-      if (ra) {
-        const n = parseFloat(ra);
-        if (isFinite(n)) return n * 1000;
-        const m = String(ra).match(/^[A-Za-z]{3}, (\d{2}) ([A-Za-z]{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/);
-        if (m) {
-          const t = Date.parse(ra);
-          if (isFinite(t)) return Math.max(0, t - Date.now());
-        }
-      }
-    }
-  } catch { /* ignore */ }
-  const s = String(text || '');
-  // Gemini details: "retryDelay": "67131s"
-  let m = s.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/);
-  if (m) return Math.round(parseFloat(m[1]) * 1000);
-  // Gemini text: "Please retry in 18h38m51.44s"
-  m = s.match(/retry in ([0-9dhms.]+)/i) || s.match(/try again in ([0-9dhms.]+)/i);
-  if (m) {
-    let ms = 0, matchedAny = false;
-    for (const part of m[1].matchAll(/(\d+(?:\.\d+)?)(d|h|m|s)/gi)) {
-      matchedAny = true;
-      const v = parseFloat(part[1]);
-      const unit = part[2].toLowerCase();
-      ms += v * (unit === 'd' ? 86400000 : unit === 'h' ? 3600000 : unit === 'm' ? 60000 : 1000);
-    }
-    if (matchedAny && ms > 0) return Math.round(ms);
-  }
-  return 0;
-}
-
-function nextUtcMidnightMs() {
-  const d = new Date();
-  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
-}
-
-function nextQuotaResetMs(provider) {
-  const cfg = provider && KEY_PROVIDERS[provider];
-  if (cfg && cfg.quotaTz === 'America/Los_Angeles') {
-    // Midnight Pacific is 08:00 UTC (PST) / 07:00 UTC (PDT); use 08:00 UTC
-    // conservatively so we never wake up before the reset.
-    const d = new Date();
-    const today8 = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 8, 0, 0);
-    return Date.now() < today8 ? today8 : today8 + 24 * 3600 * 1000;
-  }
-  return nextUtcMidnightMs();
-}
-
-// Models (especially Gemini writing LaTeX like \cdot, \frac, \left) sometimes
-// put a single backslash into a JSON string, which makes JSON.parse reject an
-// otherwise correct answer. Double only invalid escapes (valid JSON escapes
-// are preserved), then parse again.
-function repairJsonEscapes(raw) {
-  const s = String(raw || '');
-  let out = '';
-  let inString = false;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (!inString) {
-      out += c;
-      if (c === '"') inString = true;
-      continue;
-    }
-    if (c === '"') { out += c; inString = false; continue; }
-    if (c === '\\') {
-      const next = s[i + 1];
-      if (next === undefined) { out += '\\\\'; continue; }
-      if (next === '"' || next === '\\' || next === '/' || next === 'b' || next === 'f' || next === 'n' || next === 'r' || next === 't') {
-        out += c + next;
-        i++;
-        continue;
-      }
-      if (next === 'u' && /^[0-9a-fA-F]{4}$/.test(s.slice(i + 2, i + 6))) {
-        out += '\\u';
-        i++;
-        continue;
-      }
-      out += '\\\\';
-      continue;
-    }
-    out += c;
-  }
-  return out;
-}
-
-function extractJsonCandidates(raw) {
-  const cleaned = String(raw || '').replace(/```json/gi, '').replace(/```/g, '').trim();
-  const out = [];
-  let from = 0;
-  while (true) {
-    const start = cleaned.indexOf('{', from);
-    if (start < 0) break;
-    let depth = 0, inString = false, escaped = false;
-    for (let i = start; i < cleaned.length; i++) {
-      const c = cleaned[i];
-      if (inString) {
-        if (escaped) escaped = false;
-        else if (c === '\\') escaped = true;
-        else if (c === '"') inString = false;
-      } else if (c === '"') inString = true;
-      else if (c === '{') depth++;
-      else if (c === '}') {
-        depth--;
-        if (depth === 0) {
-          const candidate = cleaned.slice(start, i + 1);
-          try { out.push(JSON.parse(candidate)); } catch {
-            try { out.push(JSON.parse(repairJsonEscapes(candidate))); } catch { /* keep scanning */ }
-          }
-          break;
-        }
-      }
-    }
-    from = start + 1;
-  }
-  return out;
-}
-
-function extractFirstJsonObject(raw) {
-  const cleaned = String(raw || '').replace(/```json/gi, '').replace(/```/g, '').trim();
-  let from = 0;
-  while (true) {
-    const start = cleaned.indexOf('{', from);
-    if (start < 0) return null;
-    let depth = 0, inString = false, escaped = false;
-    for (let i = start; i < cleaned.length; i++) {
-      const c = cleaned[i];
-      if (inString) {
-        if (escaped) escaped = false;
-        else if (c === '\\') escaped = true;
-        else if (c === '"') inString = false;
-      } else if (c === '"') inString = true;
-      else if (c === '{') depth++;
-      else if (c === '}') {
-        depth--;
-        if (depth === 0) {
-          const candidate = cleaned.slice(start, i + 1);
-          try { JSON.parse(candidate); return candidate; } catch {
-            const repaired = repairJsonEscapes(candidate);
-            try { JSON.parse(repaired); return repaired; } catch { /* keep scanning */ }
-          }
-          break;
-        }
-      }
-    }
-    from = start + 1;
-  }
-}
-
-// ---------- Android /api/llm answer-safety rules ----------
-// The Android app owns its local prompt and post-processes letters by option
-// position (AiClient.parseResult). Old installed APKs cannot be edited, so the
-// server injects label-alphabet + single-choice rules into the prompt and
-// normalizes the model JSON before returning it. This fixes:
-//  - Latin option labels (A/B/C) being turned into Cyrillic (А/Б/В);
-//  - several/all answers returned for a single-choice test.
-const ANDROID_SERVER_RULES = '\n\nCRITICAL SERVER CHECKS (highest priority; apply before answering): ' +
-  'A) ACCURACY PROTOCOL: Read the screen carefully and transcribe the question and EVERY option exactly (numbers, signs, exponents, fractions, punctuation, NOT/EXCEPT/only/all words, units). Do not rely on typical textbook patterns — solve the exact question and options shown. Solve from first principles in "solution" with real step-by-step work, then run an independent verification pass: re-read the question, recheck the calculations/grammar/rules, compare EVERY option, and explicitly eliminate wrong distractors. If two options look plausible, re-read the exact wording for restrictions (NOT/EXCEPT/only/at least) and choose the one that satisfies ALL conditions. For math: show the actual computation and verify by substitution/back-check; for Ukrainian language: apply the exact rule to every word in every option; for English: check tense/time markers, agreement and the whole sentence; for facts/literature/history: verify exact names, dates and works; for matching/ordering: verify every pair/position independently. If the first answer fails verification, correct it before returning JSON. Never answer from a quick guess. ' +
-  'B) OPTION LABELS & NO-LABEL TESTS: Look at the visible option labels on the screen. Tests may have MANY options (8, 10, 12 or more), and the list may extend beyond the visible screen/scroll. Transcribe EVERY visible option in order and use the exact labels as shown across the FULL alphabets: Latin A–Z and Cyrillic А, Б, В, Г, Д, Е, Є, Ж, З, И, І, Ї, Й, К, ... — never stop at А–Г or A–D and never invent a letter if the correct option label is cut off or not visible. If options have visible labels: set "labels_visible":true, put the exact visible label at the start of each options item ("A. text" ... "J. text" or "А. text" ...), use the same script everywhere (Latin labels A/B/C... or Cyrillic labels А/Б/В...; Cyrillic А looks like Latin A and Cyrillic В looks like Latin B — decide from the other labels and the language of the question/options, not the first glyph alone), and for an answer whose label cannot be determined set letter to "" and put the exact option text in text — do NOT invent a letter (the app will show the answer text in the card). If options have NO visible letter labels at all (for example Vseosvita shows only plain answer text without letters), DO NOT invent visible labels: copy the option texts exactly in order, set "labels_visible":false; the server will number the options by order for the app (Latin for English tests, Cyrillic for Ukrainian tests). Always add "label_script":"latin" or "label_script":"cyrillic". ' +
-  'C) SINGLE CHOICE BY DEFAULT: Unless the task explicitly allows several answers (text like "кілька правильних відповідей", "оберіть усі", "select all", checkboxes/multiple-select), it is single-choice: return EXACTLY ONE answers entry — the single best option, placed FIRST — and set "selection_mode":"single". Never return all options or several alternative answers because several look plausible; pick the single most likely correct option. Use "selection_mode":"multiple" only for an explicitly multiple-answer question, and "selection_mode":"matching" for matching/ordering tasks (one entry per pair/position). ' +
-  'D) HONEST CONFIDENCE & SEARCH: Set confidence only after verification: 0.98–1.0 only for a fully verified, unambiguous answer (never 0.90+ for a guess); 0.70–0.85 when there is any doubt, ambiguity or possible trap; 0.50–0.69 when guessing. Web search is available and encouraged for factual questions (literature, history, dates, names, geography, science facts, quotes, current events): if you are not 100% sure from memory, set needs_search:true with a precise short self-contained search_query — do not leave search_query empty (never for pure math/grammar calculations). If web search results are provided in the user message, use them to verify and correct the answer; do not ignore them. ' +
-  'E) Keep all requested answer fields; label_script, labels_visible and selection_mode are required metadata fields (the server uses them and removes them before showing the answer).';
-
-const OPTION_LATIN_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
-const OPTION_CYRILLIC_ALPHABET = ['А', 'Б', 'В', 'Г', 'Д', 'Е', 'Є', 'Ж', 'З', 'И', 'І', 'Ї', 'Й', 'К', 'Л', 'М', 'Н', 'О', 'П', 'Р', 'С', 'Т', 'У', 'Ф', 'Х', 'Ц', 'Ч', 'Ш', 'Щ', 'Ь', 'Ю', 'Я'];
-// Alphabets hardcoded in the installed AiClient.kt letterForIndex(); used only
-// to decide whether an old APK can recompute the same letter itself.
-const APK_LATIN_ALPHABET = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
-const APK_CYRILLIC_ALPHABET = ['А', 'Б', 'В', 'Г', 'Д', 'Е', 'Ж', 'З', 'Є', 'И', 'І'];
-
-function hasMultipleChoiceCue(text) {
-  return /(кілька\s+правильн|декілька\s+правильн|оберіть\s+(усі|всі|кілька)|виберіть\s+(усі|всі|кілька)|усі\s+правильн|всі\s+правильн|select\s+all|choose\s+all|all\s+that\s+apply|multiple\s+(answers?|choice|correct)|more\s+than\s+one|several\s+(correct|answers)|checkbox)/i.test(String(text || ''));
-}
-
-function normalizeScriptName(raw) {
-  const s = String(raw || '').trim().toLowerCase();
-  if (/^(lat|latin|english|en\b)/.test(s)) return 'latin';
-  if (/^(cyr|cyrillic|ukr|ukrainian|uk\b|ua\b)/.test(s)) return 'cyrillic';
-  return '';
-}
-
-function splitOptionLabel(raw) {
-  const t = String(raw == null ? '' : raw).trim();
-  if (!t) return { label: '', script: '', text: '' };
-  const c = t[0];
-  let script = '';
-  if (/[A-Za-z]/.test(c)) script = 'latin';
-  else if (/[А-Яа-яІіЇїЄєҐґ]/.test(c)) script = 'cyrillic';
-  if (!script) return { label: '', script: '', text: t };
-  if (t.length > 1 && !/[\s\.\)\:\—\-–]/.test(t[1])) return { label: '', script: '', text: t };
-  let rest = t.slice(1);
-  if (rest) rest = rest.replace(/^[\s\.\)\:\—\-–]+/, '');
-  return { label: c.toUpperCase(), script, text: rest.trim() };
-}
-
-function detectSequentialLabelScript(options) {
-  if (!Array.isArray(options) || options.length < 2) return '';
-  for (const script of ['latin', 'cyrillic']) {
-    const alphabet = script === 'latin' ? OPTION_LATIN_ALPHABET : OPTION_CYRILLIC_ALPHABET;
-    let matched = 0;
-    let labeled = 0;
-    let anyWrong = false;
-    for (let i = 0; i < options.length; i++) {
-      const sp = splitOptionLabel(options[i]);
-      if (!sp.label) continue;
-      labeled++;
-      if (sp.script === script && sp.label === alphabet[i]) matched++;
-      else anyWrong = true;
-    }
-    if (labeled >= 2 && matched >= 2 && !anyWrong) return script;
-  }
-  return '';
-}
-
-function countLettersInValue(value, out) {
-  if (Array.isArray(value)) { value.forEach(v => countLettersInValue(v, out)); return; }
-  if (typeof value !== 'string') return;
-  for (const ch of value) {
-    if (ch >= '\u0400' && ch <= '\u04FF') out.cyr++;
-    else if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) out.lat++;
-  }
-}
-
-function optionLabelStats(options) {
-  const stats = { lat: 0, cyr: 0, latStrong: 0, cyrStrong: 0 };
-  for (const o of (options || [])) {
-    const sp = splitOptionLabel(o);
-    if (!sp.label) continue;
-    if (sp.script === 'latin') {
-      stats.lat++;
-      // A/B/E/C/H look like Cyrillic letters; these are unambiguously Latin.
-      if (/[DFGJ-NP-Z]/.test(sp.label)) stats.latStrong++;
-    } else if (sp.script === 'cyrillic') {
-      stats.cyr++;
-      // А/В/Е/К/М/Н/О/Р/С/Т/У/Х look like Latin; these are unambiguously Cyrillic.
-      if (/[БГДЄЖЗИІЇЙЛФЦЧШЩЬЮЯ]/.test(sp.label)) stats.cyrStrong++;
-    }
-  }
-  return stats;
-}
-
-function inferLabelScript(obj, options) {
-  const meta = normalizeScriptName(obj && obj.label_script);
-  const seq = detectSequentialLabelScript(options);
-  if (seq) return seq;
-  const stats = optionLabelStats(options);
-  // Clear glyph evidence from the visible labels beats a wrong model guess
-  // (models often transcribe Cyrillic "А" as Latin "A" because they look identical).
-  if (stats.cyrStrong > 0 && stats.latStrong === 0) return 'cyrillic';
-  if (stats.latStrong > 0 && stats.cyrStrong === 0) return 'latin';
-  const metaLabelsRaw = obj && obj.labels_visible;
-  const metaSaysNoLabels = metaLabelsRaw === false || metaLabelsRaw === 'false';
-  const textCounts = { cyr: 0, lat: 0 };
-  countLettersInValue(obj && obj.question, textCounts);
-  countLettersInValue(options || [], textCounts);
-  // When options have NO visible labels, the script follows the test language
-  // (Vseosvita plain-text options): Ukrainian test -> Cyrillic, English -> Latin.
-  if (metaSaysNoLabels && textCounts.cyr !== textCounts.lat && (textCounts.cyr > 0 || textCounts.lat > 0)) {
-    return textCounts.cyr > textCounts.lat ? 'cyrillic' : 'latin';
-  }
-  if (meta) return meta;
-  if (textCounts.cyr !== textCounts.lat && (textCounts.cyr > 0 || textCounts.lat > 0)) {
-    return textCounts.cyr > textCounts.lat ? 'cyrillic' : 'latin';
-  }
-  const letterCounts = { cyr: 0, lat: 0 };
-  countLettersInValue(obj && obj.letter, letterCounts);
-  countLettersInValue(obj && obj.letters, letterCounts);
-  if (Array.isArray(obj && obj.answers)) {
-    for (const a of obj.answers) if (a) countLettersInValue(a.letter, letterCounts);
-  }
-  if (letterCounts.cyr > letterCounts.lat && letterCounts.cyr > 0) return 'cyrillic';
-  if (letterCounts.lat > letterCounts.cyr && letterCounts.lat > 0) return 'latin';
-  if (stats.cyr > stats.lat) return 'cyrillic';
-  if (stats.lat > stats.cyr) return 'latin';
-  return '';
-}
-
-function labelMatchesExpected(sp, expected, script) {
-  if (!sp || !sp.label || !expected) return false;
-  return sp.label === expected || convertLabelToken(sp.label, script) === expected;
-}
-
-function convertLabelToken(ch, target) {
-  if (!target) return ch;
-  if (target === 'latin') {
-    const idx = OPTION_CYRILLIC_ALPHABET.indexOf(ch.toUpperCase());
-    if (idx >= 0 && idx < OPTION_LATIN_ALPHABET.length) return OPTION_LATIN_ALPHABET[idx];
-    if (/[A-Za-z]/.test(ch)) return ch.toUpperCase();
-    return ch;
-  }
-  if (target === 'cyrillic') {
-    const idx = OPTION_LATIN_ALPHABET.indexOf(ch.toUpperCase());
-    if (idx >= 0 && idx < OPTION_CYRILLIC_ALPHABET.length) return OPTION_CYRILLIC_ALPHABET[idx];
-    if (/[А-Яа-яІіЇїЄєҐґ]/.test(ch)) return ch.toUpperCase();
-    return ch;
-  }
-  return ch;
-}
-
-function convertLetterField(value, target) {
-  if (Array.isArray(value)) return value.map(v => convertLetterField(v, target));
-  if (typeof value !== 'string' || !target) return value;
-  return value.replace(/[A-Za-zА-Яа-яІіЇїЄєҐґ]/g, ch => convertLabelToken(ch, target));
-}
-
-function normalizeCompareText(s) {
-  const SUP = '⁰¹²³⁴⁵⁶⁷⁸⁹';
-  const SUB = '₀₁₂₃₄₅₆₇₈₉';
-  let t = String(s == null ? '' : s);
-  t = t.replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]/g, c => String(SUP.indexOf(c)));
-  t = t.replace(/[₀₁₂₃₄₅₆₇₈₉]/g, c => String(SUB.indexOf(c)));
-  return t.replace(/[−–—]/g, '-').replace(/ /g, ' ').trim().toLowerCase().replace(/\s+/g, ' ');
-}
-
-function compactCompareText(s) {
-  return normalizeCompareText(s).replace(/\s+/g, '');
-}
-
-function normAnswerText(s) {
-  return normalizeCompareText(s).replace(/[“”„‟ʼ’`]/g, "'");
-}
-
-function findOptionIndexForText(text, cleanOptions) {
-  if (!Array.isArray(cleanOptions) || !cleanOptions.length) return -1;
-  const n = normAnswerText(text);
-  if (!n) return -1;
-  let idx = cleanOptions.findIndex(t => normAnswerText(t) === n);
-  if (idx >= 0) return idx;
-  const nc = compactCompareText(text);
-  if (nc) {
-    idx = cleanOptions.findIndex(t => compactCompareText(t) === nc);
-    if (idx >= 0) return idx;
-  }
-  const sp = splitOptionLabel(String(text == null ? '' : text));
-  if (sp.text) {
-    const n2 = normAnswerText(sp.text);
-    idx = cleanOptions.findIndex(t => normAnswerText(t) === n2);
-    if (idx >= 0) return idx;
-  }
-  return cleanOptions.findIndex(t => {
-    const nt = normAnswerText(t);
-    if (!nt) return false;
-    return (n.length >= 4 && n.includes(nt)) || (nt.length >= 4 && nt.includes(n));
-  });
-}
-
-function stripLeadingOptionLabelText(s) {
-  const sp = splitOptionLabel(String(s == null ? '' : s).trim());
-  return sp.label && sp.text ? sp.text : '';
-}
-
-function matchOptionIndexesByText(text, options) {
-  const parts = String(text == null ? '' : text).split(/\s*•\s*/).map(x => x.trim()).filter(Boolean);
-  if (!parts.length || !Array.isArray(options) || !options.length) return [];
-  const out = [];
-  for (const part of parts) {
-    const variants = [part];
-    const stripped = stripLeadingOptionLabelText(part);
-    if (stripped) variants.push(stripped);
-    let found = -1;
-    for (const v of variants) {
-      const n = normalizeCompareText(v);
-      const c = compactCompareText(v);
-      if (!n) continue;
-      found = options.findIndex(o => normalizeCompareText(o) === n);
-      if (found < 0) found = options.findIndex(o => compactCompareText(o) === c);
-      if (found >= 0) break;
-    }
-    if (found < 0) return [];
-    out.push(found);
-  }
-  return [...new Set(out)].sort((a, b) => a - b);
-}
-
-function optionLabelMatchesSequence(sp, idx) {
-  if (!sp || !sp.label) return false;
-  const lat = OPTION_LATIN_ALPHABET[idx] || '';
-  const cyr = OPTION_CYRILLIC_ALPHABET[idx] || '';
-  return sp.label === lat || sp.label === cyr;
-}
-
-function cleanGatewayOptions(options) {
-  const list = Array.isArray(options) ? options.map(o => String(o == null ? '' : o).trim()) : [];
-  const parsed = list.map(o => splitOptionLabel(o));
-  let matching = 0;
-  for (let i = 0; i < list.length; i++) {
-    if (optionLabelMatchesSequence(parsed[i], i)) matching++;
-  }
-  const shouldStrip = matching >= 2 || (list.length === 1 && matching === 1);
-  return list.map((o, i) => {
-    const sp = parsed[i];
-    if (shouldStrip && sp.label && sp.text && optionLabelMatchesSequence(sp, i)) return sp.text;
-    return o;
-  });
-}
-
-// iOS userscripts send the visible answer buttons verbatim, so an option may
-// start with its on-page label ("A 24"). When junk entries from the page HUD
-// shift the list (e.g. ["Дислексія", "Завершити", "A 24", "B 5"]), the letter
-// by index no longer matches what the student sees. Count labels once and
-// prefer the label printed in the chosen option; fall back to the position.
-function gatewayLabeledOptions(options) {
-  return (options || []).reduce((n, o) => n + (splitOptionLabel(o).label ? 1 : 0), 0);
-}
-
-function gatewayLettersForIndexes(options, indexes, labeledCount) {
-  return (indexes || []).map(i => {
-    if (labeledCount >= 2 && options && options[i]) {
-      const sp = splitOptionLabel(options[i]);
-      if (sp.label) return sp.label;
-    }
-    return OPTION_LATIN_ALPHABET[i] || '';
-  }).filter(Boolean);
-}
-
-// The iOS client's fallback extractor can send page chrome and letter badges
-// together with the real options: Naurok's runner has "Дислексія",
-// "Завершити" and "50 : 50" buttons, and older scripts also sent the whole
-// answers container. Clean the list the model sees while remembering original
-// positions, so the client can still highlight the right element.
-function gatewayPromptOptions(rawOptions) {
-  const raw = Array.isArray(rawOptions) ? rawOptions : [];
-  const identity = { map: raw.map((_, i) => i) };
-  if (raw.length < 3) return identity;
-  const normalized = raw.map(o => normalizeCompareText(o));
-  const keep = [];
-  for (let i = 0; i < raw.length; i++) {
-    const text = String(raw[i] || '').trim();
-    if (!text) continue;
-    const n = normalized[i];
-    if (!n || n.length > 300) continue;
-    if (/^(дислексія|завершити|перевірити|далі|назад|toggle navigation|проверить|завершить|далее)$/.test(n)) continue;
-    if (/^50\s*[:\-]\s*50(?:\s*\d+)?$/.test(n)) continue;
-    if (/^[a-zа-яєіїґ]$/i.test(text)) continue;
-    // Drop a container that holds several lettered options ("A 40… B 60…").
-    const prefixes = (text.match(/(?:^|[\s;,.])[A-Za-zА-Яа-яЄєІіЇїҐ]\s*[.)]?\s+/g) || []);
-    let contained = 0;
-    if (prefixes.length >= 2) {
-      for (let j = 0; j < raw.length; j++) {
-        if (j === i) continue;
-        const other = stripLeadingOptionLabelText(raw[j]) || String(raw[j] || '').trim();
-        const on = normalizeCompareText(other);
-        if (on.length >= 2 && n.includes(on)) contained++;
-      }
-    }
-    if (contained >= 2) continue;
-    keep.push(i);
-  }
-  if (keep.length < 2) return identity;
-  return { map: keep };
-}
-
-function appendAndroidServerRules(body) {
-  if (!body || !Array.isArray(body.messages) || !body.messages.length) return body;
-  const messages = body.messages.map(m => (m && typeof m === 'object' ? { ...m } : m));
-  const idx = messages.findIndex(m => m && m.role === 'system' && typeof m.content === 'string');
-  if (idx >= 0) {
-    if (!messages[idx].content.includes('CRITICAL SERVER CHECKS')) messages[idx].content += ANDROID_SERVER_RULES;
-  } else {
-    messages.unshift({ role: 'system', content: ANDROID_SERVER_RULES.trim() });
-  }
-  return { ...body, messages };
-}
-
-function normalizeAndroidLlmContent(rawContent) {
-  if (typeof rawContent !== 'string' || rawContent.indexOf('{') < 0) return rawContent;
-  let candidates;
-  try { candidates = extractJsonCandidates(rawContent); } catch { return rawContent; }
-  if (!candidates || !candidates.length) return rawContent;
-  const obj = candidates.find(o => o && typeof o === 'object' && (
-    Array.isArray(o.answers) || Array.isArray(o.options) || typeof o.letter === 'string' ||
-    Array.isArray(o.letters) || typeof o.index === 'number' || typeof o.indexes !== 'undefined'
-  )) || candidates[0];
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return rawContent;
-
-  const modeRaw = String(obj.selection_mode || '').trim().toLowerCase();
-  let mode = '';
-  if (/^(single|one|radio)/.test(modeRaw)) mode = 'single';
-  else if (/^(multi|multiple|several|checkbox)/.test(modeRaw)) mode = 'multiple';
-  else if (/^(match|matching|order|ordering|pairs)/.test(modeRaw)) mode = 'matching';
-  else if (/^(input|text|short|open)/.test(modeRaw)) mode = 'input';
-
-  const rawOptions = Array.isArray(obj.options)
-    ? obj.options.map(o => String(o == null ? '' : o).trim()).filter(Boolean)
-    : [];
-  const seqScript = detectSequentialLabelScript(rawOptions);
-  const metaLabelsRaw = obj.labels_visible;
-  const metaLabels = (metaLabelsRaw === true || metaLabelsRaw === 'true') ? true
-    : ((metaLabelsRaw === false || metaLabelsRaw === 'false') ? false : null);
-  const rawLabelStats = optionLabelStats(rawOptions);
-  const allOptionsLookLabeled = rawOptions.length >= 2 &&
-    (rawLabelStats.lat + rawLabelStats.cyr) >= rawOptions.length;
-  const labelsVisible = metaLabels !== null ? metaLabels : (!!seqScript || allOptionsLookLabeled);
-  const script = inferLabelScript(obj, rawOptions);
-  const answersIn = Array.isArray(obj.answers)
-    ? obj.answers.filter(a => a && typeof a === 'object')
-    : [];
-  const answersMatching = answersIn.some(a => /(^|\s)\d+\s*[-–—]\s*[A-Za-zА-Яа-яІіЄє]/.test(String(a.letter || ''))) ||
-    (typeof obj.letter === 'string' && /\d+\s*[-–—]/.test(obj.letter));
-  const isMatching = mode === 'matching' || answersMatching;
-
-  const alphabet = script === 'latin' ? OPTION_LATIN_ALPHABET : (script === 'cyrillic' ? OPTION_CYRILLIC_ALPHABET : []);
-  const stripOptionLabels = labelsVisible || !!seqScript || (metaLabels === false && allOptionsLookLabeled);
-  const rawOptionParts = rawOptions.map(o => splitOptionLabel(o));
-  const cleanOptions = rawOptions.map((o, i) => {
-    const sp = rawOptionParts[i];
-    const expected = alphabet[i] || '';
-    if (sp.label && expected && labelMatchesExpected(sp, expected, script) && (stripOptionLabels || labelsVisible)) return sp.text;
-    return o;
-  });
-  if (rawOptions.length && script && labelsVisible && !isMatching && mode !== 'input') {
-    obj.options = rawOptions.map((o, i) => {
-      const label = alphabet[i];
-      if (!label) return cleanOptions[i];
-      return label + '. ' + cleanOptions[i];
-    });
-  } else if (rawOptions.length && !labelsVisible) {
-    obj.options = cleanOptions;
-  }
-
-  if (answersIn.length) {
-    const multiCue = hasMultipleChoiceCue(obj.question) || hasMultipleChoiceCue(obj.explanation);
-    const allInput = answersIn.every(a => a.input === true);
-    let kept = answersIn;
-    if (kept.length > 1 && rawOptions.length >= 2 && !allInput && !multiCue && !answersMatching &&
-        mode !== 'matching' && mode !== 'multiple' && mode !== 'input') {
-      const allSelected = kept.length >= rawOptions.length;
-      if (mode === 'single' || allSelected) kept = [kept[0]];
-    }
-    const annotateOrder = !labelsVisible && rawOptions.length >= 2 && !isMatching;
-    obj.answers = kept.map(ans => {
-      const a = { ...ans };
-      const idx = rawOptions.length ? findOptionIndexForText(a.text, cleanOptions) : -1;
-      const rawLetter = typeof a.letter === 'string' ? a.letter.trim() : '';
-      const pairMatch = script ? rawLetter.match(/^(\d+)\s*[-–—]\s*([A-Za-zА-Яа-яІіЇїЄєҐґ])$/) : null;
-      if (script && pairMatch) {
-        a.letter = pairMatch[1] + '-' + convertLabelToken(pairMatch[2], script);
-      } else if (script && annotateOrder && idx >= 0 && alphabet[idx]) {
-        // Vseosvita/no-label tests: keep order-based letter and option number.
-        a.letter = alphabet[idx] + ' (' + (idx + 1) + '-й)';
-        a.input = true;
-      } else if (script && labelsVisible && idx >= 0) {
-        if (!rawLetter) {
-          // Labeled test, but the model could not read the chosen option's
-          // label (e.g. clipped/off-screen): show the answer text in the card
-          // instead of inventing a letter.
-          a.letter = '';
-          a.input = true;
-        } else {
-          const desired = alphabet[idx] || convertLetterField(rawLetter, script);
-          const apkCap = script === 'latin' ? APK_LATIN_ALPHABET : APK_CYRILLIC_ALPHABET;
-          const apkOk = apkCap[idx] === desired;
-          a.letter = desired;
-          // Old APK only knows A-H / its 11 Cyrillic letters and would
-          // recompute a wrong/numeric letter for 8+ options.
-          a.input = !apkOk;
-        }
-      } else if (script && rawLetter) {
-        const conv = convertLetterField(rawLetter, script);
-        if (annotateOrder && conv.length === 1) {
-          const li = alphabet.indexOf(conv.toUpperCase());
-          if (li >= 0) {
-            a.letter = conv.toUpperCase() + ' (' + (li + 1) + '-й)';
-            a.input = true;
-          } else {
-            a.letter = conv;
-          }
-        } else {
-          a.letter = conv;
-          if (labelsVisible) a.input = true;
-        }
-      } else if (labelsVisible && !rawLetter) {
-        a.letter = '';
-        a.input = true;
-      }
-      // Strip a redundant visible label prefix from the displayed answer text
-      // ("C. Are you going to" -> "Are you going to").
-      if (idx >= 0 && cleanOptions[idx]) {
-        const spText = splitOptionLabel(String(a.text == null ? '' : a.text));
-        const expectedLetter = alphabet[idx] || '';
-        if (spText.label && spText.text && expectedLetter &&
-            labelMatchesExpected(spText, expectedLetter, script) &&
-            normAnswerText(spText.text) === normAnswerText(cleanOptions[idx])) {
-          a.text = cleanOptions[idx];
-        }
-      }
-      return a;
-    });
-  }
-
-  if (script) {
-    if (typeof obj.letter === 'string') obj.letter = convertLetterField(obj.letter, script);
-    if (Array.isArray(obj.letters)) obj.letters = obj.letters.map(v => convertLetterField(v, script));
-  }
-  delete obj.label_script;
-  delete obj.labels_visible;
-  delete obj.selection_mode;
-  try { return JSON.stringify(obj); } catch { return rawContent; }
-}
-
-function upstreamBody(provider, model, incoming, hasImage) {
-  const body = {
-    model,
-    messages: incoming.messages,
-    stream: false,
-    temperature: typeof incoming.temperature === 'number' ? incoming.temperature : 0.1
-  };
-  let maxTokens = parseInt(incoming.max_tokens, 10) || 0;
-  body.thinking = { type: 'disabled' };
-  if (provider === 'dlnew') {
-    // DL.new ignores thinking:{type:'disabled'} for some prompts and burns
-    // thousands of reasoning tokens; reasoning_effort:'none' actually turns
-    // it off (2–6 s and JSON content instead of truncation).
-    delete body.thinking;
-    body.reasoning_effort = 'none';
-    body.response_format = { type: 'json_object' };
-    maxTokens = Math.max(maxTokens, 1600);
-  } else if (provider === 'gemini') {
-    delete body.thinking;
-    body.response_format = { type: 'json_object' };
-    // Gemini 3.5+ rejects the legacy reasoning_effort='none' argument
-    // (400 INVALID_ARGUMENT); the solution-first prompt already makes it
-    // reason in the visible JSON, so only older models need it.
-    if (!/^gemini-3\.[5-9]/.test(model)) body.reasoning_effort = 'none';
-    maxTokens = Math.max(maxTokens, hasImage ? 2000 : 1400);
-  } else if (provider === 'groq') {
-    delete body.thinking;
-    body.response_format = { type: 'json_object' };
-    if (model.startsWith('openai/gpt-oss')) body.reasoning_effort = 'low';
-    maxTokens = Math.max(maxTokens, hasImage ? 2000 : 1300);
-  } else if (provider === 'vaaya') {
-    maxTokens = Math.max(maxTokens, hasImage ? 1500 : 1000);
-  } else if (provider === 'nvidia') {
-    delete body.thinking;
-    // Qwen4 disables hidden thinking cleanly on NIM and returns JSON ~4x faster.
-    if (model === 'qwen/qwen4-35b-a3b') body.chat_template_kwargs = { enable_thinking: false };
-    // Reasoning models on NIM spend part of max_tokens on hidden reasoning
-    // before emitting the final JSON, so keep a generous budget.
-    maxTokens = Math.max(maxTokens, hasImage ? 3000 : 2400);
-  } else if (provider === 'openrouter') {
-    delete body.thinking;
-    // Qwen4 on OpenRouter returns clean JSON ~4x faster with hidden thinking
-    // disabled (tested on all 3 keys); DeepSeek Flash also accepts this.
-    body.reasoning = { effort: 'none' };
-    maxTokens = Math.max(maxTokens, hasImage ? 3600 : 3000);
-  } else if (provider === 'zai' || provider === 'cloudflare' || provider === 'github' || provider === 'requesty') {
-    // These OpenAI-compatible providers reject or ignore the legacy
-    // thinking flag; send a plain chat-completions body.
-    delete body.thinking;
-    maxTokens = Math.max(maxTokens, hasImage ? 1800 : 1100);
-  }
-  body.max_tokens = maxTokens;
-  return body;
-}
-
-function attemptTimeoutMs(provider, model) {
-  if (provider === 'gemini') return 15000;
-  if (provider === 'dlnew') return 20000;
-  if (provider === 'nvidia' || provider === 'openrouter') return 22000;
-  if (provider === 'zai' || provider === 'cloudflare' || provider === 'github' || provider === 'requesty') return 20000;
-  if (provider === 'groq' && model === 'qwen/qwen3.8-27b') return 12000;
-  return 10000;
-}
-
-function hasImageInMessages(messages) {
-  if (!Array.isArray(messages)) return false;
-  for (const m of messages) {
-    const content = m && m.content;
-    if (Array.isArray(content)) {
-      for (const part of content) {
-        if (part && (part.type === 'image_url' || part.type === 'image')) return true;
-      }
-    }
-  }
-  return false;
-}
-
-function pruneWindows(rt, now) {
-  if (!rt.windows || !rt.windows.size) return;
-  for (const [model, arr] of rt.windows.entries()) {
-    const fresh = (arr || []).filter(t => now - t < 60000);
-    if (fresh.length) rt.windows.set(model, fresh);
-    else rt.windows.delete(model);
-  }
-}
-
-function rpmLimitFor(provider, model) {
-  const cfg = KEY_PROVIDERS[provider];
-  if (!cfg) return 0;
-  if (cfg.rpmByModel && cfg.rpmByModel[model]) return cfg.rpmByModel[model];
-  return cfg.rpm || 0;
-}
-
-function candidateKeys(allRows, provider, model, exclude, now) {
-  const cfg = KEY_PROVIDERS[provider];
-  const limit = cfg.dailyLimits && cfg.dailyLimits[model] ? cfg.dailyLimits[model] : 0;
-  const rpm = rpmLimitFor(provider, model);
-  const rows = allRows.filter(r => r.provider === provider && r.enabled && !exclude.has(r.id));
-  const candidates = [];
-  for (const row of rows) {
-    if (rowCooldown(row) > now) continue;
-    const rt = getKeyRuntime(row.id);
-    pruneWindows(rt, now);
-    const modelCounts = rowModelCounts(row, provider);
-    const usedModel = modelCounts[model] || 0;
-    const inflightModel = rt.inflightModels[model] || 0;
-    if (limit && usedModel + inflightModel >= limit) continue;
-    if (rpm) {
-      const win = rt.windows.get(model) || [];
-      if (win.length >= rpm) continue;
-    }
-    candidates.push({
-      row, rt, usedModel, inflightModel,
-      usageTotal: rowUsageToday(row, provider),
-      lastUsed: Math.max(row.last_used_ts || 0, rt.pending.lastUsedTs || 0)
-    });
-  }
-  candidates.sort((a, b) =>
-    (a.usedModel + a.inflightModel) - (b.usedModel + b.inflightModel) ||
-    (a.usageTotal + a.rt.inflight) - (b.usageTotal + b.rt.inflight) ||
-    a.lastUsed - b.lastUsed);
-  return candidates;
-}
-
-function nextRpmSlotMs(allRows, chain, exclude, now) {
-  let best = Infinity;
-  for (const [provider, model] of chain) {
-    if (exclude.has(provider + ':' + model)) continue;
-    const cfg = KEY_PROVIDERS[provider];
-    if (!cfg) continue;
-    const limit = cfg.dailyLimits && cfg.dailyLimits[model] ? cfg.dailyLimits[model] : 0;
-    const rpm = rpmLimitFor(provider, model);
-    for (const row of allRows) {
-      if (row.provider !== provider || !row.enabled || exclude.has(row.id)) continue;
-      if (rowCooldown(row) > now) continue;
-      const rt = getKeyRuntime(row.id);
-      pruneWindows(rt, now);
-      const modelCounts = rowModelCounts(row, provider);
-      const usedModel = modelCounts[model] || 0;
-      if (limit && usedModel + (rt.inflightModels[model] || 0) >= limit) continue;
-      const win = rpm ? (rt.windows.get(model) || []) : [];
-      if (!rpm || win.length < rpm) return now;
-      const oldest = win.length ? Math.min(...win) : now;
-      const slot = oldest + 60000;
-      if (slot < best) best = slot;
-    }
-  }
-  return Number.isFinite(best) ? best : null;
-}
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, Math.max(0, ms)));
-}
-
-function candidateStillAvailable(cand, provider, model, now) {
-  const row = cand.row;
-  if (!row.enabled) return false;
-  if (rowCooldown(row) > now) return false;
-  const cfg = KEY_PROVIDERS[provider];
-  const limit = cfg.dailyLimits && cfg.dailyLimits[model] ? cfg.dailyLimits[model] : 0;
-  const rt = cand.rt;
-  if (limit) {
-    const usedModel = rowModelCounts(row, provider)[model] || 0;
-    const inflightModel = rt.inflightModels[model] || 0;
-    if (usedModel + inflightModel >= limit) return false;
-  }
-  const rpm = rpmLimitFor(provider, model);
-  if (rpm) {
-    pruneWindows(rt, now);
-    const win = rt.windows.get(model) || [];
-    if (win.length >= rpm) return false;
-  }
-  return true;
-}
-
-function reserveKey(cand, provider, model, now) {
-  cand.rt.inflight++;
-  cand.rt.inflightModels[model] = (cand.rt.inflightModels[model] || 0) + 1;
-  const rpm = rpmLimitFor(provider, model);
-  if (rpm) {
-    let arr = cand.rt.windows.get(model);
-    if (!arr) { arr = []; cand.rt.windows.set(model, arr); }
-    arr.push(now);
-  }
-}
-
-function releaseKey(cand, model) {
-  cand.rt.inflight = Math.max(0, cand.rt.inflight - 1);
-  const n = (cand.rt.inflightModels[model] || 1) - 1;
-  if (n > 0) cand.rt.inflightModels[model] = n;
-  else delete cand.rt.inflightModels[model];
-}
-
-/**
- * Sends the incoming OpenAI-style request through the provider/key chain.
- * Returns { provider, model, keyId, content, usage, finish } or { error }.
- */
-async function routeLlm(env, incoming, excludeIds, ctx) {
-  const hasImage = hasImageInMessages(incoming.messages);
-  const chain = hasImage ? VISION_CHAIN : TEXT_CHAIN;
-  const exclude = excludeIds instanceof Set ? excludeIds : new Set();
-  const started = Date.now();
-  let attempts = 0;
-  let lastError = 'Сервіс тимчасово недоступний. Спробуйте ще раз.';
-
-  const allRows = await loadPoolRows(env);
-  for (let pass = 0; pass < 4; pass++) {
-    for (const [provider, model] of chain) {
-      const cfg = KEY_PROVIDERS[provider];
-      if (!cfg) continue;
-      if (exclude.has(provider + ':' + model)) continue;
-      const now = Date.now();
-      const candidates = candidateKeys(allRows, provider, model, exclude, now);
-      let modelAttempts = 0;
-      for (const cand of candidates) {
-        if (attempts >= MAX_GATEWAY_ATTEMPTS) return { error: lastError };
-        if (Date.now() - started > GATEWAY_DEADLINE_MS) return { error: lastError };
-        if (modelAttempts >= MAX_MODEL_ATTEMPTS) break;
-        // Other concurrent requests may have marked this key cooldown / full
-        // since the candidate list was built; re-check before spending a call.
-        if (!candidateStillAvailable(cand, provider, model, Date.now())) continue;
-        attempts++;
-        modelAttempts++;
-        const row = cand.row;
-        reserveKey(cand, provider, model, Date.now());
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), attemptTimeoutMs(provider, model));
-        const t0 = Date.now();
-        try {
-          const reqHeaders = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + row.api_key };
-          if (provider === 'openrouter') {
-            reqHeaders['HTTP-Referer'] = 'https://solver.arewfast535.workers.dev';
-            reqHeaders['X-Title'] = 'Solver';
-          }
-          const resp = await fetch(cfg.endpoint, {
-            method: 'POST',
-            headers: reqHeaders,
-            body: JSON.stringify(upstreamBody(provider, model, incoming, hasImage)),
-            signal: controller.signal
-          });
-          const text = await resp.text();
-          const ms = Date.now() - t0;
-          if (!resp.ok) {
-            const detail = text.replace(/\s+/g, ' ').slice(0, 220);
-            let cooldown = 5 * 60 * 1000;
-            let reason = 'error';
-            if (resp.status === 401 || resp.status === 403) {
-              // A 401 is a real key problem. A 403 can be a transient regional
-              // block or a provider-side permission hiccup; do not park a
-              // perfectly valid key for 24h because of it (Groq did exactly
-              // that once). Only clearly permanent 403s get an hour.
-              const hardAuth = resp.status === 401 ||
-                /invalid|revoked|api.?key|unauthor|suspend|deactivat|banned|expired/i.test(detail);
-              if (hardAuth) {
-                cooldown = resp.status === 401 ? 24 * 3600 * 1000 : 60 * 60 * 1000;
-                reason = 'auth';
-              }
-              else { cooldown = 2 * 60 * 1000; reason = 'forbidden'; }
-            }
-            else if (resp.status === 404) { cooldown = 0; reason = 'model'; }
-            else if (resp.status === 402) { cooldown = nextQuotaResetMs(provider) - Date.now(); reason = 'quota'; }
-            else if (resp.status === 429) {
-              reason = 'quota';
-              const explicit = parseRetryDelayMs(text, resp.headers);
-              if (explicit > 0) {
-                cooldown = explicit;
-              } else if (/per day|PerDay|daily|RPD|TPD/i.test(text)) {
-                cooldown = Math.max(60 * 1000, nextQuotaResetMs(provider) - Date.now());
-              } else {
-                cooldown = 60 * 1000;
-              }
-              cooldown = Math.min(Math.max(cooldown, 20 * 1000), 26 * 3600 * 1000);
-            } else if (resp.status === 400) { cooldown = 0; reason = 'bad_request'; }
-            recordKeyFailure(env, row, reason, cooldown, `${resp.status} ${detail}`, model, ctx);
-            lastError = 'Сервіс тимчасово недоступний. Спробуйте ще раз.';
-            if (reason === 'model' || reason === 'bad_request') {
-              exclude.add(provider + ':' + model);
-              break;
-            }
-            continue;
-          }
-          let data;
-          try { data = JSON.parse(text); } catch {
-            recordKeyFailure(env, row, 'bad_json', 30 * 1000, 'invalid upstream JSON', model, ctx);
-            continue;
-          }
-          const msg = data.choices && data.choices[0] && data.choices[0].message;
-          const content = (msg && (msg.content || msg.reasoning_content)) || '';
-          const finish = (data.choices && data.choices[0] && data.choices[0].finish_reason) || '';
-          if (!content || !extractFirstJsonObject(content)) {
-            // A malformed/truncated answer is usually a model/prompt issue, not
-            // a dead key. Do not put the key on a long cooldown; skip the model
-            // for this request and move to the next link of the chain.
-            recordKeyFailure(env, row, 'unparseable', 0,
-              `unparseable answer (${finish}): ` + String(content).replace(/\s+/g, ' ').slice(0, 120), model, ctx);
-            exclude.add(provider + ':' + model);
-            break;
-          }
-          const usage = data.usage || {};
-          recordKeySuccess(env, row, ms, usage, 0, model, ctx);
-          return {
-            provider, model, keyId: row.id, content,
-            usage, finish: finish || 'stop'
-          };
-        } catch (e) {
-          const aborted = e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')));
-          recordKeyFailure(env, row, aborted ? 'timeout' : 'network', 2 * 60 * 1000,
-            aborted ? 'timeout' : String((e && e.message) || e), model, ctx);
-        } finally {
-          clearTimeout(timer);
-          releaseKey(cand, model);
-        }
-      }
-    }
-    if (attempts >= MAX_GATEWAY_ATTEMPTS) break;
-    const remaining = GATEWAY_DEADLINE_MS - (Date.now() - started);
-    if (remaining <= 0) break;
-    const slot = nextRpmSlotMs(allRows, chain, exclude, Date.now());
-    if (slot == null) break;
-    const waitMs = slot - Date.now();
-    if (waitMs > remaining) break;
-    // All healthy keys are temporarily rate-limited by our local RPM windows:
-    // wait for the earliest slot instead of returning an error immediately.
-    await sleep(waitMs + 25);
-  }
-  return { error: lastError };
-}
-
-function publicKeyRow(r) {
-  const cfg = KEY_PROVIDERS[r.provider] || { label: r.provider };
-  const now = Date.now();
-  const rt = keyRuntime.get(r.id);
-  const p = rt && rt.pending;
-  const models = rowModelCounts(r, r.provider);
-  const usageToday = rowUsageToday(r, r.provider);
-  const cooldownUntil = rowCooldown(r);
-  let status = 'ready';
-  if (!r.enabled) status = 'disabled';
-  else if (cooldownUntil > now) status = 'cooldown';
-  return {
-    id: r.id, provider: r.provider, providerLabel: cfg.label || r.provider,
-    label: r.label || '', masked: maskKey(r.api_key), status,
-    cooldownUntil, cooldownReason: rowCooldownReason(r),
-    usageToday, modelsText: Object.entries(models).map(([m, c]) => m.replace(/^.*\//, '') + ': ' + c).join(' · '),
-    lastUsedTs: Math.max(r.last_used_ts || 0, p && p.lastUsedTs || 0),
-    lastOkTs: Math.max(r.last_ok_ts || 0, p && p.lastOkTs || 0),
-    lastErrorTs: Math.max(r.last_error_ts || 0, p && p.lastErrorTs || 0),
-    lastError: (p && p.lastErrorTs >= (r.last_error_ts || 0) && p.lastError) ? p.lastError : (r.last_error || ''),
-    successCount: (r.success_count || 0) + (p && p.ok || 0),
-    errorCount: (r.error_count || 0) + (p && p.err || 0),
-    tokensIn: (r.tokens_in || 0) + (p && p.tokensIn || 0),
-    tokensOut: (r.tokens_out || 0) + (p && p.tokensOut || 0)
-  };
-}
-
-async function publicKeyPool(env, force) {
-  const rows = await loadPoolRows(env, !!force);
-  return rows.map(publicKeyRow);
-}
-
-async function testKeyRow(env, row) {
-  const t0 = Date.now();
-  const cfg = KEY_PROVIDERS[row.provider];
-  try {
-    if (row.provider === 'gemini') {
-      const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?key=' + encodeURIComponent(row.api_key),
-        { signal: AbortSignal.timeout(12000) });
-      const text = await r.text();
-      const count = r.ok ? ((JSON.parse(text).models || []).length) : 0;
-      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail: r.ok ? `доступно моделей: ${count}` : text.replace(/\s+/g, ' ').slice(0, 160) };
-    }
-    if (row.provider === 'groq') {
-      const r = await fetch('https://api.groq.com/openai/v1/models', { headers: { Authorization: 'Bearer ' + row.api_key }, signal: AbortSignal.timeout(12000) });
-      const text = await r.text();
-      const count = r.ok ? ((JSON.parse(text).data || []).length) : 0;
-      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail: r.ok ? `доступно моделей: ${count}` : text.replace(/\s+/g, ' ').slice(0, 160) };
-    }
-    if (row.provider === 'dlnew') {
-      const r = await fetch('https://api.dl.new/v1/models', { headers: { Authorization: 'Bearer ' + row.api_key }, signal: AbortSignal.timeout(12000) });
-      const text = await r.text();
-      const count = r.ok ? ((JSON.parse(text).data || []).length) : 0;
-      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail: r.ok ? `доступно моделей: ${count}` : text.replace(/\s+/g, ' ').slice(0, 160) };
-    }
-    if (row.provider === 'exa') {
-      const r = await fetch('https://api.exa.ai/search', {
-        method: 'POST', headers: { 'x-api-key': row.api_key, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: 'test', numResults: 1 }), signal: AbortSignal.timeout(12000)
-      });
-      const text = await r.text();
-      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail: r.ok ? 'пошук працює' : text.replace(/\s+/g, ' ').slice(0, 160) };
-    }
-    if (row.provider === 'vaaya') {
-      const r = await fetch('https://vaaya.ai/api/llm/v1/chat/completions', {
-        method: 'POST', headers: { Authorization: 'Bearer ' + row.api_key, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: 'deepseek/deepseek-v4-flash:free',
-          messages: [{ role: 'user', content: 'Reply OK' }],
-          stream: false, max_tokens: 8, thinking: { type: 'disabled' }
-        }),
-        signal: AbortSignal.timeout(15000)
-      });
-      const text = await r.text();
-      let detail = r.ok ? 'Vaaya працює' : text.replace(/\s+/g, ' ').slice(0, 160);
-      if (!r.ok) {
-        try {
-          const j = JSON.parse(text);
-          const msg = j && j.error && (j.error.message || j.error);
-          if (msg) detail = String(msg).slice(0, 160);
-        } catch { /* raw detail */ }
-      }
-      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail };
-    }
-    if (row.provider === 'nvidia') {
-      const r = await fetch('https://integrate.api.nvidia.com/v1/models', {
-        headers: { Authorization: 'Bearer ' + row.api_key }, signal: AbortSignal.timeout(12000)
-      });
-      const text = await r.text();
-      const count = r.ok ? ((JSON.parse(text).data || []).length) : 0;
-      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail: r.ok ? `NVIDIA NIM: доступно моделей ${count}` : text.replace(/\s+/g, ' ').slice(0, 160) };
-    }
-    if (row.provider === 'openrouter') {
-      const r = await fetch('https://openrouter.ai/api/v1/key', {
-        headers: { Authorization: 'Bearer ' + row.api_key }, signal: AbortSignal.timeout(12000)
-      });
-      const text = await r.text();
-      let detail = r.ok ? 'OpenRouter: ключ активний' : text.replace(/\s+/g, ' ').slice(0, 160);
-      if (r.ok) {
-        try {
-          const d = JSON.parse(text).data || {};
-          const bits = [];
-          if (d.limit_remaining != null) bits.push('залишок ключа $' + Number(d.limit_remaining).toFixed(2));
-          else bits.push('без ліміту ключа');
-          if (d.is_free_tier) bits.push('free tier');
-          detail = 'OpenRouter: ключ активний (' + bits.join(', ') + ')';
-        } catch { /* keep default detail */ }
-      }
-      return { ok: r.ok, status: r.status, ms: Date.now() - t0, detail };
-    }
-    if (cfg && cfg.modelsEndpoint) {
-      const r = await fetch(cfg.modelsEndpoint, {
-        headers: { Authorization: 'Bearer ' + row.api_key }, signal: AbortSignal.timeout(12000)
-      });
-      const text = await r.text();
-      let count = 0;
-      try { count = (JSON.parse(text).data || []).length; } catch { /* raw detail */ }
-      return {
-        ok: r.ok, status: r.status, ms: Date.now() - t0,
-        detail: r.ok ? (cfg.label + ': ключ працює, моделей ' + count) : text.replace(/\s+/g, ' ').slice(0, 160)
-      };
-    }
-    if (cfg && cfg.testModel) {
-      const r = await fetch(cfg.endpoint, {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + row.api_key, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: cfg.testModel,
-          messages: [{ role: 'user', content: 'Reply OK' }],
-          max_tokens: 8, stream: false
-        }),
-        signal: AbortSignal.timeout(15000)
-      });
-      const text = await r.text();
-      let ok = r.ok;
-      let detail = text.replace(/\s+/g, ' ').slice(0, 160);
-      if (ok) {
-        try {
-          const j = JSON.parse(text);
-          const hasAnswer = !!(j && j.choices && j.choices[0] && j.choices[0].message);
-          if (!hasAnswer) { ok = false; detail = 'не OpenAI-відповідь: ' + detail; }
-        } catch {
-          ok = false;
-          detail = 'не JSON: ' + detail;
-        }
-      }
-      return {
-        ok, status: r.status, ms: Date.now() - t0,
-        detail: ok ? (cfg.label + ': ключ працює') : detail
-      };
-    }
-    return { ok: false, status: 0, ms: 0, detail: 'Невідомий провайдер' };
-  } catch (e) {
-    return { ok: false, status: 0, ms: Date.now() - t0, detail: String((e && e.message) || e).slice(0, 160) };
-  }
-}
-
-async function searchViaPool(env, query, numResults, ctx) {
-  const now = Date.now();
-  const allRows = await loadPoolRows(env);
-  const rows = allRows.filter(r => r.provider === 'exa' && r.enabled && rowCooldown(r) <= now);
-  if (!rows.length) return { error: 'Пошук тимчасово недоступний.' };
-  rows.sort((a, b) => rowUsageToday(a, a.provider) - rowUsageToday(b, b.provider) || (a.last_used_ts || 0) - (b.last_used_ts || 0));
-  let lastErr = 'Пошук тимчасово недоступний.';
-  for (const row of rows.slice(0, 4)) {
+  if (env.DB) {
     try {
-      const resp = await fetch('https://api.exa.ai/search', {
-        method: 'POST',
-        headers: { 'x-api-key': row.api_key, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query, numResults: numResults || 2, type: 'auto', contents: { highlights: true } }),
-        signal: AbortSignal.timeout(12000)
-      });
-      const text = await resp.text();
-      if (resp.ok) {
-        recordKeySuccess(env, row, 0, { prompt_tokens: 0, completion_tokens: 0 }, 0, 'exa/search', ctx);
-        return { data: JSON.parse(text) };
+      const existing = await env.DB.prepare('SELECT id FROM presets WHERE kind = ? AND name = ?').bind(kind, name).first();
+      if (existing) {
+        await env.DB.prepare('UPDATE presets SET title = ?, body = ?, updated_at = ? WHERE id = ?').bind(title, body, now, existing.id).run();
+        const row = await env.DB.prepare('SELECT * FROM presets WHERE id = ?').bind(existing.id).first();
+        return { preset: mapPresetRow(row) };
       }
-      if (resp.status === 429) {
-        const cd = parseRetryDelayMs(text, resp.headers) || 5 * 60 * 1000;
-        recordKeyFailure(env, row, 'quota', cd, '429 ' + text.replace(/\s+/g, ' ').slice(0, 160), 'exa/search', ctx);
-        continue;
-      }
-      recordKeyFailure(env, row, 'error', 5 * 60 * 1000, resp.status + ' ' + text.replace(/\s+/g, ' ').slice(0, 160), 'exa/search', ctx);
-      lastErr = 'Пошук тимчасово недоступний.';
-    } catch (e) {
-      recordKeyFailure(env, row, 'network', 2 * 60 * 1000, String((e && e.message) || e), 'exa/search', ctx);
-    }
+      const res = await env.DB.prepare(
+        'INSERT INTO presets (kind, name, title, body, builtin, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)'
+      ).bind(kind, name, title, body, now, now).run();
+      const id = (res.meta && res.meta.last_row_id) || 0;
+      return { preset: { id, kind, name, title, body, builtin: false, createdAt: now, updatedAt: now } };
+    } catch { /* fall through */ }
   }
-  return { error: lastErr };
+  const existing = memoryStore.presets.find(p => p.kind === kind && p.name === name);
+  if (existing) {
+    existing.title = title; existing.body = body; existing.updatedAt = now;
+    return { preset: { ...existing } };
+  }
+  const preset = { id: memoryStore.nextPresetId++, kind, name, title, body, builtin: 0, createdAt: now, updatedAt: now };
+  memoryStore.presets.push(preset);
+  return { preset: { ...preset } };
 }
-
-function hasProvidedSearchResults(body) {
-  const messages = body && Array.isArray(body.messages) ? body.messages : [];
-  for (const m of messages) {
-    if (!m || m.role !== 'user') continue;
-    const text = Array.isArray(m.content)
-      ? m.content.map(p => (p && p.text) || '').join('\n')
-      : String(m.content || '');
-    if (/Web search results/i.test(text)) return true;
-    if (/Additional search results:/i.test(text)) return true;
-    const marker = 'Additional context (search results and/or a verification request):';
-    const idx = text.indexOf(marker);
-    if (idx >= 0) {
-      const rest = text.slice(idx + marker.length).trimStart();
-      if (rest.startsWith('- ') || /search results above/i.test(rest)) return true;
-    }
+async function deletePreset(env, id) {
+  const pid = parseInt(id, 10) || 0;
+  if (!pid) return false;
+  if (env.DB) {
+    try { await env.DB.prepare('DELETE FROM presets WHERE id = ?').bind(pid).run(); return true; } catch { /* fall through */ }
   }
+  const i = memoryStore.presets.findIndex(p => p.id === pid);
+  if (i >= 0) { memoryStore.presets.splice(i, 1); return true; }
   return false;
 }
 
-function formatExaSearchResults(data) {
-  const list = Array.isArray(data && data.results) ? data.results : [];
-  const out = [];
-  for (const r of list.slice(0, 4)) {
-    if (!r) continue;
-    const title = String(r.title || '').replace(/\s+/g, ' ').trim().slice(0, 160);
-    const url = String(r.url || '').trim().slice(0, 220);
-    let snippet = '';
-    if (Array.isArray(r.highlights)) snippet = r.highlights.filter(Boolean).slice(0, 2).join(' ');
-    if (!snippet) snippet = String(r.summary || r.text || r.snippet || '');
-    snippet = snippet.replace(/\s+/g, ' ').trim().slice(0, 600);
-    if (!title && !snippet) continue;
-    out.push((out.length + 1) + ') ' + [title, url].filter(Boolean).join(' — ') + (snippet ? '\n' + snippet : ''));
+// ---------- audit log ----------
+async function logAction(env, action, target, summary) {
+  const entry = { ts: Date.now(), action: str(action, 60), target: str(target, 120), summary: str(summary, 400) };
+  if (env.DB) {
+    try {
+      await env.DB.prepare('INSERT INTO admin_actions (ts, action, target, summary) VALUES (?, ?, ?, ?)')
+        .bind(entry.ts, entry.action, entry.target, entry.summary).run();
+      return;
+    } catch { /* table may not exist yet */ }
   }
-  return out.join('\n\n').slice(0, 3000);
+  memoryStore.audit.unshift({ id: memoryStore.nextAuditId++, ...entry });
+  if (memoryStore.audit.length > 300) memoryStore.audit.length = 300;
 }
-
-function buildSearchFollowupBody(baseBody, searchText, firstContent) {
-  const messages = (baseBody.messages || []).map(m => (m && typeof m === 'object' ? { ...m } : m));
-  messages.push({ role: 'assistant', content: String(firstContent || '').slice(0, 5000) });
-  messages.push({
-    role: 'user',
-    content: 'Web search results (verify the answer against them; use only relevant reliable facts; if they contradict the previous answer, correct it):\n' +
-      searchText +
-      '\n\nRe-evaluate the question and every option carefully with these search results. Return the final JSON only in the same schema with the corrected answer. Set needs_search=false now. Set confidence honestly after verification.'
-  });
-  return { ...baseBody, messages };
-}
-
-function accUsage(a, b) {
-  const u1 = a || {}, u2 = b || {};
-  const p = (u1.prompt_tokens || 0) + (u2.prompt_tokens || 0);
-  const c = (u1.completion_tokens || 0) + (u2.completion_tokens || 0);
-  const t = (u1.total_tokens || ((u1.prompt_tokens || 0) + (u1.completion_tokens || 0))) +
-    (u2.total_tokens || ((u2.prompt_tokens || 0) + (u2.completion_tokens || 0)));
-  return { prompt_tokens: p, completion_tokens: c, total_tokens: t };
-}
-
-// Server-side Exa refinement: when the model flags uncertainty (needs_search)
-// or returns a low-confidence factual answer, search with Exa and ask the model
-// once more with the search results. Works for old Android APKs and iOS without
-// waiting for the client's own search pass.
-async function autoSearchRefine(env, baseBody, firstContent, ctx, opts = {}) {
-  if (!env || hasProvidedSearchResults(baseBody)) return null;
-  if (opts.disableSearch) return null;
-  let cands;
-  try { cands = extractJsonCandidates(firstContent); } catch { return null; }
-  if (!cands || !cands.length) return null;
-  const obj = cands.find(o => o && typeof o === 'object' && (
-    o.needs_search !== undefined || Array.isArray(o.answers) || Array.isArray(o.indexes) ||
-    typeof o.index === 'number' || typeof o.text === 'string' || typeof o.letter === 'string'
-  )) || cands[0];
-  if (!obj || typeof obj !== 'object') return null;
-  const needs = obj.needs_search === true || obj.needs_search === 'true';
-  const confidence = typeof obj.confidence === 'number' ? obj.confidence : (parseFloat(obj.confidence) || 0);
-  const explicitQuery = String(obj.search_query || '').trim();
-  let query = explicitQuery;
-  if (!query) {
-    const q = String(obj.question || opts.fallbackQuestion || '').trim();
-    const answerBits = [];
-    if (Array.isArray(obj.answers)) {
-      for (const a of obj.answers) if (a && a.text) answerBits.push(String(a.text));
-    }
-    if (typeof obj.text === 'string' && obj.text) answerBits.push(obj.text);
-    if (opts.fallbackAnswer && !answerBits.length) answerBits.push(String(opts.fallbackAnswer));
-    const fallback = q.length >= 8 ? q : [q, answerBits.join(' ')].filter(Boolean).join(' ');
-    query = fallback.replace(/\s+/g, ' ').trim();
+async function loadAudit(env, limit) {
+  const lim = Math.min(200, Math.max(1, limit || 60));
+  if (env.DB) {
+    try {
+      const { results } = await env.DB.prepare('SELECT * FROM admin_actions ORDER BY ts DESC LIMIT ?').bind(lim).all();
+      return (results || []).map(r => ({ id: r.id, ts: r.ts, action: r.action, target: r.target || '', summary: r.summary || '' }));
+    } catch { /* ignore */ }
   }
-  const lowConf = confidence > 0 && confidence < 0.72;
-  // A non-empty search_query means the model wanted a lookup even if it
-  // mistakenly left needs_search=false (seen with stale factual knowledge).
-  const wantsSearch = needs || explicitQuery.length >= 4;
-  if (!wantsSearch && !(lowConf && query.length >= 8)) return null;
-  query = query.replace(/\s+/g, ' ').trim().slice(0, 300);
-  if (query.length < 4) return null;
-  let found;
-  try { found = await searchViaPool(env, query, opts.numResults || 3, ctx); } catch { return null; }
-  if (!found || found.error || !found.data) return null;
-  const searchText = formatExaSearchResults(found.data);
-  if (!searchText) return null;
-  const followBody = buildSearchFollowupBody(baseBody, searchText, firstContent);
-  let routed2;
-  try { routed2 = await routeLlm(env, followBody, undefined, ctx); } catch { return null; }
-  if (!routed2 || routed2.error || !routed2.content || !extractFirstJsonObject(routed2.content)) return null;
-  return { content: routed2.content, routed: routed2, query, count: Array.isArray(found.data.results) ? found.data.results.length : 0 };
+  return memoryStore.audit.slice(0, lim).map(x => ({ ...x }));
 }
 
-const KNOWN_VERSION_CODES = {
-  '2.1.0': 10,
-  '2.0.0': 9,
-  '1.3.2': 8, '1.3.1': 7, '1.3.0': 6, '1.2.2': 5,
-  '1.2.1': 4, '1.2': 3, '1.1': 2, '1.0': 1
-};
-
-const MEANINGFUL_EVENTS = new Set([
-  'overlay_allowed', 'assistant_started', 'answer_success', 'answer_error',
-  'prep_used', 'setting_change', 'icon_changed', 'bubble_color_changed', 'stealth_changed'
-]);
-
+// ---------- devices / Kyiv time ----------
 // Model code -> marketing device name (subset generated from the Apache-2.0
 // bsthen/device-models dataset, sourced from Google Play supported devices).
 const DEVICE_NAMES = {
@@ -2616,18 +903,23 @@ function normalizeDevice(manufacturer, model) {
 }
 
 const INTERNAL_DEVICE_RE = /24116RACCG|sdk_gphone|emulator|Android SDK built for|Android-x86_64|generic_x86|vbox86|goldfish|ranchu|AOSP on IA|Web \(Safari\)|Android \(browser\)/i;
-
+const INTERNAL_LIKE_PATTERNS = [
+  '%24116raccg%', '%sdk_gphone%', '%emulator%', '%android sdk built for%', '%android-x86_64%',
+  '%generic_x86%', '%vbox86%', '%goldfish%', '%ranchu%', '%aosp on ia%', '%web (safari)%', '%android (browser)%'
+];
 function isInternalDevice(manufacturer, model) {
-  const text = String(manufacturer || '') + ' ' + String(model || '');
-  return INTERNAL_DEVICE_RE.test(text);
+  return INTERNAL_DEVICE_RE.test(String(manufacturer || '') + ' ' + String(model || ''));
 }
-
 function internalInstallIds(events) {
   const ids = new Set();
   for (const e of events || []) {
     if (e.install_id && isInternalDevice(e.manufacturer, e.model)) ids.add(e.install_id);
   }
   return ids;
+}
+function sqlNotInternal(alias) {
+  const expr = "LOWER(COALESCE(" + alias + ".manufacturer,'') || ' ' || COALESCE(" + alias + ".model,''))";
+  return INTERNAL_LIKE_PATTERNS.map(p => " AND " + expr + " NOT LIKE '" + p + "'").join('');
 }
 
 const KYIV_TZ = 'Europe/Kyiv';
@@ -2638,18 +930,16 @@ try {
     hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, hourCycle: 'h23'
   });
 } catch { kyivFormatter = null; }
-
 function fmtKyiv(ms) {
   if (!ms) return '—';
   try {
     if (kyivFormatter) return kyivFormatter.format(new Date(ms)).replace(',', '');
-  } catch { /* fallback below */ }
+  } catch { /* fallback */ }
   const d = new Date(ms);
   const p = n => String(n).padStart(2, '0');
   return p(d.getUTCDate()) + '.' + p(d.getUTCMonth() + 1) + '.' + d.getUTCFullYear() + ' ' +
     p(d.getUTCHours()) + ':' + p(d.getUTCMinutes()) + ':' + p(d.getUTCSeconds()) + ' UTC';
 }
-
 const kyivOffsetCache = new Map();
 function kyivOffsetMinutes(ms) {
   const d = new Date(ms);
@@ -2665,24 +955,14 @@ function kyivOffsetMinutes(ms) {
     for (const p of f.formatToParts(d)) parts[p.type] = p.value;
     const localAsUtc = Date.UTC(+parts.year, +parts.month - 1, +parts.day, (+parts.hour) % 24, +parts.minute, +parts.second);
     off = Math.round((localAsUtc - d.getTime()) / 60000);
-  } catch { /* use +02:00 fallback */ }
+  } catch { /* fallback */ }
   if (kyivOffsetCache.size > 400) kyivOffsetCache.clear();
   kyivOffsetCache.set(key, off);
   return off;
 }
-
-function kyivDate(ms) {
-  return new Date(ms + kyivOffsetMinutes(ms) * 60000);
-}
-
-function kyivDayKey(ms) {
-  return kyivDate(ms).toISOString().slice(0, 10);
-}
-
-function kyivHour(ms) {
-  return kyivDate(ms).getUTCHours();
-}
-
+function kyivDate(ms) { return new Date(ms + kyivOffsetMinutes(ms) * 60000); }
+function kyivDayKey(ms) { return kyivDate(ms).toISOString().slice(0, 10); }
+function kyivHour(ms) { return kyivDate(ms).getUTCHours(); }
 function fmtKyivBucket(ts, bucketMs) {
   const d = kyivDate(ts);
   const p = n => String(n).padStart(2, '0');
@@ -2692,27 +972,594 @@ function fmtKyivBucket(ts, bucketMs) {
   if (bucketMs <= 3600000) return date + ' ' + time;
   return date + '.' + d.getUTCFullYear();
 }
-
-function versionCodeOf(version) {
-  return KNOWN_VERSION_CODES[String(version || '').trim()] || 0;
+function platformOfRecord(r) {
+  const v = String(r.app_version || '').trim().toLowerCase();
+  if (isIosVersionValue(v) || String(r.mode || '').toUpperCase() === 'IOS' || String(r.manufacturer || '').toLowerCase() === 'apple') return 'ios';
+  return 'android';
 }
 
+// ---------- version compare / APK metadata ----------
+function parseVersionParts(raw) {
+  return String(raw || '').trim().replace(/^[vV]/, '').split(/[._-]/)
+    .map(p => parseInt(p.replace(/[^0-9].*$/, ''), 10) || 0);
+}
+function compareVersions(a, b) {
+  const pa = parseVersionParts(a);
+  const pb = parseVersionParts(b);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const av = pa[i] || 0;
+    const bv = pb[i] || 0;
+    if (av !== bv) return av > bv ? 1 : -1;
+  }
+  return 0;
+}
+async function inflateRawBytes(bytes) {
+  if (typeof DecompressionStream === 'undefined') throw new Error('no DecompressionStream');
+  const ds = new DecompressionStream('deflate-raw');
+  const stream = new Blob([bytes]).stream().pipeThrough(ds);
+  const buf = await new Response(stream).arrayBuffer();
+  return new Uint8Array(buf);
+}
+function readZipEntry(apk, wantedName) {
+  const dv = new DataView(apk.buffer, apk.byteOffset, apk.byteLength);
+  let eocd = -1;
+  for (let i = apk.length - 22; i >= Math.max(0, apk.length - 65557); i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) return null;
+  const total = dv.getUint16(eocd + 10, true);
+  let off = dv.getUint32(eocd + 16, true);
+  for (let i = 0; i < total; i++) {
+    if (off + 46 > apk.length || dv.getUint32(off, true) !== 0x02014b50) return null;
+    const method = dv.getUint16(off + 10, true);
+    const csize = dv.getUint32(off + 20, true);
+    const nlen = dv.getUint16(off + 28, true);
+    const elen = dv.getUint16(off + 30, true);
+    const clen = dv.getUint16(off + 32, true);
+    const lho = dv.getUint32(off + 42, true);
+    const name = new TextDecoder().decode(apk.subarray(off + 46, off + 46 + nlen));
+    if (name === wantedName) {
+      if (lho + 30 > apk.length) return null;
+      const lnlen = dv.getUint16(lho + 26, true);
+      const lelen = dv.getUint16(lho + 28, true);
+      const start = lho + 30 + lnlen + lelen;
+      if (start + csize > apk.length) return null;
+      const comp = apk.subarray(start, start + csize);
+      if (method === 0) return { data: comp, method };
+      if (method === 8) return { data: comp, method };
+      return null;
+    }
+    off += 46 + nlen + elen + clen;
+  }
+  return null;
+}
+function parseAxmlManifest(xml) {
+  try {
+    const dv = new DataView(xml.buffer, xml.byteOffset, xml.byteLength);
+    const td = new TextDecoder();
+    let off = 0;
+    const strings = [];
+    let resIds = [];
+    while (off + 8 <= xml.length) {
+      const type = dv.getUint16(off, true);
+      const hsize = dv.getUint16(off + 2, true);
+      const size = dv.getUint32(off + 4, true);
+      if (size < 8 || off + size > xml.length) break;
+      if (type === 0x0003) { off += hsize || 8; continue; }
+      if (type === 0x0001) {
+        const sc = dv.getUint32(off + 8, true);
+        const flags = dv.getUint32(off + 16, true);
+        const stringsStart = dv.getUint32(off + 20, true);
+        const isUtf8 = !!(flags & 0x100);
+        const offsets = [];
+        for (let i = 0; i < sc; i++) offsets.push(dv.getUint32(off + hsize + i * 4, true));
+        for (const o of offsets) {
+          let p = off + stringsStart + o;
+          if (isUtf8) {
+            let len1 = xml[p++];
+            if (len1 & 0x80) len1 = ((len1 & 0x7f) << 8) | xml[p++];
+            let len2 = xml[p++];
+            if (len2 & 0x80) len2 = ((len2 & 0x7f) << 8) | xml[p++];
+            strings.push(td.decode(xml.subarray(p, p + len2)));
+          } else {
+            let l = dv.getUint16(p, true); p += 2;
+            if (l & 0x8000) { l = ((l & 0x7fff) << 16) | dv.getUint16(p, true); p += 2; }
+            let s = '';
+            for (let i = 0; i < l; i++) { s += String.fromCharCode(dv.getUint16(p, true)); p += 2; }
+            strings.push(s);
+          }
+        }
+      } else if (type === 0x0180) {
+        const n = Math.floor((size - hsize) / 4);
+        resIds = [];
+        for (let i = 0; i < n; i++) resIds.push(dv.getUint32(off + hsize + i * 4, true));
+      } else if (type === 0x0102) {
+        const nameIdx = dv.getUint32(off + 20, true);
+        const attrStart = dv.getUint16(off + 24, true);
+        const attrSize = dv.getUint16(off + 26, true);
+        const attrCount = dv.getUint16(off + 28, true);
+        const tag = strings[nameIdx];
+        if (tag === 'manifest') {
+          const attrs = {};
+          for (let i = 0; i < attrCount; i++) {
+            const a = off + 16 + attrStart + i * attrSize;
+            if (a + 20 > xml.length) break;
+            const nameStr = strings[dv.getUint32(a + 4, true)] || '';
+            const rawVal = dv.getUint32(a + 8, true);
+            const valType = xml[a + 15];
+            const data = dv.getUint32(a + 16, true);
+            const resId = resIds[dv.getUint32(a + 4, true)] || 0;
+            let val = null;
+            if (valType === 3) val = strings[data] != null ? strings[data] : '';
+            else if (valType === 0x10 || valType === 0x11) val = data;
+            else if (rawVal !== 0xffffffff) val = strings[rawVal];
+            if (nameStr) attrs[nameStr] = val;
+            if (resId === 0x0101021b) attrs.versionCode = val;
+            if (resId === 0x0101021c) attrs.versionName = val;
+          }
+          return {
+            packageName: String(attrs.package || ''),
+            versionName: String(attrs.versionName || '').trim(),
+            versionCode: parseInt(attrs.versionCode, 10) || 0
+          };
+        }
+      }
+      off += size;
+    }
+  } catch { /* malformed manifest */ }
+  return { packageName: '', versionName: '', versionCode: 0 };
+}
+export async function parseApkMetadata(apkBytes) {
+  const out = { packageName: '', versionName: '', versionCode: 0, parsed: false };
+  try {
+    const entry = readZipEntry(apkBytes, 'AndroidManifest.xml');
+    if (!entry) return out;
+    const xml = entry.method === 8 ? await inflateRawBytes(entry.data) : entry.data;
+    const parsed = parseAxmlManifest(xml);
+    out.packageName = parsed.packageName || '';
+    out.versionName = parsed.versionName || '';
+    out.versionCode = parsed.versionCode || 0;
+    out.parsed = !!(out.packageName || out.versionName || out.versionCode);
+  } catch { /* keep empty */ }
+  return out;
+}
+
+// ---------- releases (in-app APK distribution) ----------
+function parseReleaseOptions(raw) {
+  let o = {};
+  if (typeof raw === 'string') { try { o = JSON.parse(raw) || {}; } catch { o = {}; } }
+  else if (raw && typeof raw === 'object') o = raw;
+  return {
+    showLater: o.showLater !== false,
+    showTelegram: o.showTelegram !== false,
+    telegramUrl: str(o.telegramUrl || '', 300),
+    showBanner: o.showBanner !== false
+  };
+}
+function mapReleaseRow(r) {
+  const options = parseReleaseOptions(r.options_json);
+  return {
+    id: r.id,
+    platform: r.platform || 'android',
+    version: r.version || '',
+    versionCode: r.version_code || 0,
+    title: r.title || '',
+    notes: r.notes || '',
+    apkName: r.apk_name || 'Solver.apk',
+    size: r.apk_size || 0,
+    sha256: r.apk_sha256 || '',
+    packageName: r.package_name || '',
+    active: !!r.active,
+    publishedAt: r.published_at || 0,
+    createdAt: r.created_at || 0,
+    updatedAt: r.updated_at || 0,
+    downloads: r.downloads || 0,
+    options,
+    presetName: r.preset_name || '',
+    mirrorGithub: !!r.mirror_github,
+    githubReleaseUrl: r.github_release_url || ''
+  };
+}
+async function listReleases(env) {
+  if (env.DB) {
+    try {
+      const { results } = await env.DB.prepare('SELECT * FROM releases ORDER BY created_at DESC, id DESC').all();
+      return (results || []).map(mapReleaseRow);
+    } catch { /* table not migrated */ }
+  }
+  return memoryStore.releases.slice().sort((a, b) => b.createdAt - a.createdAt || b.id - a.id).map(r => ({ ...r, options: { ...r.options } }));
+}
+async function getRelease(env, id) {
+  const rid = parseInt(id, 10) || 0;
+  if (!rid) return null;
+  if (env.DB) {
+    try {
+      const row = await env.DB.prepare('SELECT * FROM releases WHERE id = ?').bind(rid).first();
+      return row ? mapReleaseRow(row) : null;
+    } catch { /* fall through */ }
+  }
+  const found = memoryStore.releases.find(r => r.id === rid);
+  return found ? { ...found, options: { ...found.options } } : null;
+}
+async function storeReleaseChunks(env, releaseId, bytes) {
+  const chunks = [];
+  for (let i = 0; i < bytes.length; i += APK_CHUNK_BYTES) {
+    chunks.push(bytesToBase64(bytes.subarray(i, Math.min(bytes.length, i + APK_CHUNK_BYTES))));
+  }
+  if (env.DB) {
+    await env.DB.prepare('DELETE FROM release_apk_chunks WHERE release_id = ?').bind(releaseId).run();
+    for (let i = 0; i < chunks.length; i++) {
+      await env.DB.prepare('INSERT INTO release_apk_chunks (release_id, idx, data) VALUES (?, ?, ?)')
+        .bind(releaseId, i, chunks[i]).run();
+    }
+    return;
+  }
+  memoryStore.releaseChunks.set(releaseId, chunks);
+}
+async function loadReleaseBytes(env, releaseId) {
+  if (env.DB) {
+    const { results } = await env.DB.prepare('SELECT data FROM release_apk_chunks WHERE release_id = ? ORDER BY idx ASC').bind(releaseId).all();
+    if (!results || !results.length) return new Uint8Array(0);
+    const parts = results.map(r => base64ToBytes(r.data));
+    let total = 0;
+    for (const p of parts) total += p.length;
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) { out.set(p, off); off += p.length; }
+    return out;
+  }
+  const chunks = memoryStore.releaseChunks.get(releaseId) || [];
+  const parts = chunks.map(base64ToBytes);
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+async function updateReleaseFields(env, id, fields) {
+  const now = Date.now();
+  if (env.DB) {
+    const keys = Object.keys(fields);
+    if (keys.length) {
+      const sets = keys.map(k => k + ' = ?').join(', ');
+      const binds = keys.map(k => fields[k]);
+      await env.DB.prepare('UPDATE releases SET ' + sets + ', updated_at = ? WHERE id = ?')
+        .bind(...binds, now, id).run();
+    }
+    return;
+  }
+  const rel = memoryStore.releases.find(r => r.id === id);
+  if (!rel) return;
+  const map = {
+    platform: 'platform', version: 'version', version_code: 'versionCode', title: 'title', notes: 'notes',
+    apk_name: 'apkName', apk_size: 'size', apk_sha256: 'sha256', package_name: 'packageName',
+    active: 'active', published_at: 'publishedAt', options_json: 'options', preset_name: 'presetName',
+    mirror_github: 'mirrorGithub', github_release_url: 'githubReleaseUrl', downloads: 'downloads'
+  };
+  for (const [k, v] of Object.entries(fields)) {
+    const prop = map[k] || k;
+    if (prop === 'options' && typeof v === 'string') {
+      try { rel.options = parseReleaseOptions(v); } catch { /* ignore */ }
+    } else if (prop === 'active' || prop === 'mirrorGithub') {
+      rel[prop] = !!v;
+    } else {
+      rel[prop] = v;
+    }
+  }
+  rel.updatedAt = now;
+}
+async function activateRelease(env, release, active) {
+  const now = Date.now();
+  if (active && env.DB) {
+    try {
+      await env.DB.prepare('UPDATE releases SET active = 0, updated_at = ? WHERE platform = ? AND id != ?')
+        .bind(now, release.platform, release.id).run();
+    } catch { /* ignore */ }
+  }
+  if (active && !env.DB) {
+    for (const r of memoryStore.releases) if (r.platform === release.platform && r.id !== release.id) r.active = false;
+  }
+  const patch = { active: active ? 1 : 0, published_at: active ? (release.publishedAt || now) : release.publishedAt };
+  await updateReleaseFields(env, release.id, patch);
+}
+async function deleteRelease(env, id) {
+  const rid = parseInt(id, 10) || 0;
+  if (!rid) return false;
+  if (env.DB) {
+    await env.DB.prepare('DELETE FROM release_apk_chunks WHERE release_id = ?').bind(rid).run();
+    await env.DB.prepare('DELETE FROM releases WHERE id = ?').bind(rid).run();
+    return true;
+  }
+  memoryStore.releaseChunks.delete(rid);
+  const i = memoryStore.releases.findIndex(r => r.id === rid);
+  if (i >= 0) { memoryStore.releases.splice(i, 1); return true; }
+  return false;
+}
+function serializeClientRelease(origin, release, defaultTgUrl) {
+  const tg = release.options.telegramUrl || defaultTgUrl || '';
+  return {
+    id: release.id,
+    platform: release.platform,
+    version: release.version,
+    versionCode: release.versionCode,
+    title: release.title,
+    notes: release.notes,
+    size: release.size,
+    sha256: release.sha256,
+    packageName: release.packageName,
+    apkUrl: origin + '/api/update/apk/' + release.id + (release.sha256 ? '?v=' + encodeURIComponent(release.sha256.slice(0, 12)) : ''),
+    showLater: release.options.showLater,
+    showTelegram: release.options.showTelegram,
+    telegramUrl: tg,
+    showBanner: release.options.showBanner,
+    publishedAt: release.publishedAt
+  };
+}
+function isReleaseNewer(release, vc, vn) {
+  const relCode = release.versionCode || 0;
+  const clientCode = parseInt(vc, 10) || 0;
+  if (relCode > 0 && clientCode > 0) {
+    if (relCode !== clientCode) return relCode > clientCode;
+    return compareVersions(release.version, vn) > 0;
+  }
+  if (!vn) return true;
+  return compareVersions(release.version, vn) > 0;
+}
+async function mirrorReleaseToGithub(env, release, bytes) {
+  if (!env.GITHUB_TOKEN) return { ok: false, skipped: true, message: 'GITHUB_TOKEN не налаштовано на сервері' };
+  const repo = (env.GITHUB_REPO || 'arewfast535-wq/Solver').trim();
+  const tag = 'v' + String(release.version).replace(/^[vV]/, '');
+  const headers = {
+    'Authorization': 'Bearer ' + env.GITHUB_TOKEN,
+    'Accept': 'application/vnd.github+json',
+    'User-Agent': 'Solver-Stats',
+    'X-GitHub-Api-Version': '2022-11-28'
+  };
+  try {
+    let gh = null;
+    const existingResp = await fetch('https://api.github.com/repos/' + repo + '/releases/tags/' + encodeURIComponent(tag), { headers });
+    if (existingResp.ok) {
+      gh = await existingResp.json();
+      const patchResp = await fetch('https://api.github.com/repos/' + repo + '/releases/' + gh.id, {
+        method: 'PATCH', headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
+        body: JSON.stringify({ name: release.title || ('Solver ' + release.version), body: release.notes || '', prerelease: false, draft: false })
+      });
+      if (patchResp.ok) gh = await patchResp.json();
+      if (gh && gh.id) {
+        try {
+          const assetsResp = await fetch('https://api.github.com/repos/' + repo + '/releases/' + gh.id + '/assets', { headers });
+          if (assetsResp.ok) {
+            const assets = await assetsResp.json();
+            for (const asset of assets || []) {
+              if (asset && asset.name === 'Solver.apk') {
+                await fetch('https://api.github.com/repos/' + repo + '/releases/assets/' + asset.id, { method: 'DELETE', headers });
+              }
+            }
+          }
+        } catch { /* asset cleanup is best effort */ }
+      }
+    } else {
+      const createResp = await fetch('https://api.github.com/repos/' + repo + '/releases', {
+        method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
+        body: JSON.stringify({ tag_name: tag, name: release.title || ('Solver ' + release.version), body: release.notes || '', draft: false, prerelease: false })
+      });
+      if (!createResp.ok) {
+        const text = await createResp.text().catch(() => '');
+        return { ok: false, message: 'GitHub API ' + createResp.status + ' ' + text.slice(0, 160) };
+      }
+      gh = await createResp.json();
+    }
+    if (!gh || !gh.id) return { ok: false, message: 'GitHub release not created' };
+    const uploadUrl = 'https://uploads.github.com/repos/' + repo + '/releases/' + gh.id + '/assets?name=Solver.apk';
+    const upResp = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/vnd.android.package-archive' }, headers),
+      body: bytes
+    });
+    if (!upResp.ok) {
+      const text = await upResp.text().catch(() => '');
+      return { ok: false, message: 'GitHub upload ' + upResp.status + ' ' + text.slice(0, 160), releaseUrl: gh.html_url || '' };
+    }
+    return { ok: true, releaseUrl: gh.html_url || '' };
+  } catch (e) {
+    return { ok: false, message: 'GitHub error: ' + String(e && e.message || e).slice(0, 160) };
+  }
+}
+
+// ---------- archive (preserve all legacy data, hidden from main UI) ----------
+async function tryD1All(env, sql, binds) {
+  if (!env.DB) return [];
+  try {
+    const stmt = env.DB.prepare(sql);
+    const { results } = binds && binds.length ? await stmt.bind(...binds).all() : await stmt.all();
+    return results || [];
+  } catch { return []; }
+}
+async function loadArchiveInfo(env) {
+  let legacy = { keys: 0, requests: 0, success: 0, errors: 0, tokensIn: 0, tokensOut: 0 };
+  let archivedControlRows = 0;
+  let archivedAccessRows = 0;
+  let eventsCount = 0;
+  let eventsRange = { minTs: 0, maxTs: 0 };
+  if (env.DB) {
+    try {
+      let row = await env.DB.prepare(
+        'SELECT COUNT(*) AS c, COALESCE(SUM(success_count),0) AS s, COALESCE(SUM(error_count),0) AS e, COALESCE(SUM(tokens_in),0) AS ti, COALESCE(SUM(tokens_out),0) AS to_ FROM archived_llm_keys'
+      ).first();
+      if (!row || !row.c) {
+        row = await env.DB.prepare(
+          'SELECT COUNT(*) AS c, COALESCE(SUM(success_count),0) AS s, COALESCE(SUM(error_count),0) AS e, COALESCE(SUM(tokens_in),0) AS ti, COALESCE(SUM(tokens_out),0) AS to_ FROM llm_keys'
+        ).first();
+      }
+      if (row) {
+        legacy = {
+          keys: row.c || 0, success: row.s || 0, errors: row.e || 0,
+          requests: (row.s || 0) + (row.e || 0), tokensIn: row.ti || 0, tokensOut: row.to_ || 0
+        };
+      }
+    } catch { /* ignore */ }
+    try {
+      const r = await env.DB.prepare('SELECT COUNT(*) AS c FROM archived_control').first();
+      archivedControlRows = (r && r.c) || 0;
+    } catch { /* ignore */ }
+    try {
+      const r = await env.DB.prepare('SELECT COUNT(*) AS c FROM archived_user_access').first();
+      archivedAccessRows = (r && r.c) || 0;
+    } catch { /* ignore */ }
+    try {
+      const r = await env.DB.prepare('SELECT COUNT(*) AS c, MIN(ts) AS mn, MAX(ts) AS mx FROM events').first();
+      eventsCount = (r && r.c) || 0;
+      eventsRange = { minTs: (r && r.mn) || 0, maxTs: (r && r.mx) || 0 };
+    } catch { /* ignore */ }
+  } else {
+    eventsCount = memoryStore.events.length;
+    if (eventsCount) {
+      eventsRange.minTs = Math.min(...memoryStore.events.map(e => e.ts));
+      eventsRange.maxTs = Math.max(...memoryStore.events.map(e => e.ts));
+    }
+  }
+  return {
+    legacy,
+    tokensTotal: legacy.tokensIn + legacy.tokensOut,
+    archivedControlRows,
+    archivedAccessRows,
+    eventsCount,
+    eventsMinTs: eventsRange.minTs,
+    eventsMaxTs: eventsRange.maxTs,
+    snapshots: await listArchiveSnapshots(env)
+  };
+}
+async function listArchiveSnapshots(env) {
+  if (env.DB) {
+    try {
+      const { results } = await env.DB.prepare('SELECT * FROM archive_snapshots ORDER BY created_at DESC').all();
+      return (results || []).map(r => ({
+        id: r.id, createdAt: r.created_at, kind: r.kind, title: r.title || '', note: r.note || '',
+        meta: (() => { try { return JSON.parse(r.meta_json || '{}'); } catch { return {}; } })(),
+        sha256: r.sha256 || '', sizeBytes: r.size_bytes || 0, chunkCount: r.chunk_count || 0
+      }));
+    } catch { /* ignore */ }
+  }
+  return memoryStore.archiveSnapshots.slice().reverse().map(s => ({ ...s }));
+}
+async function buildArchivePayload(env, scope) {
+  const includeEvents = scope === 'all' || scope === 'events';
+  let legacyKeys = await tryD1All(env, 'SELECT * FROM archived_llm_keys ORDER BY id');
+  if (!legacyKeys.length) legacyKeys = await tryD1All(env, 'SELECT * FROM llm_keys ORDER BY id');
+  let archivedControl = await tryD1All(env, 'SELECT * FROM archived_control ORDER BY key');
+  if (!archivedControl.length) archivedControl = await tryD1All(env, 'SELECT * FROM control ORDER BY key');
+  const control = await tryD1All(env, 'SELECT * FROM control ORDER BY key');
+  let archivedAccess = await tryD1All(env, 'SELECT * FROM archived_user_access ORDER BY install_id');
+  const userAccess = await tryD1All(env, 'SELECT * FROM user_access ORDER BY install_id');
+  const presets = await tryD1All(env, 'SELECT * FROM presets ORDER BY id');
+  const releases = await tryD1All(env, 'SELECT * FROM releases ORDER BY id');
+  const payload = {
+    kind: scope === 'legacy' ? 'solver-legacy-archive' : (scope === 'events' ? 'solver-events-archive' : 'solver-full-archive'),
+    generatedAt: new Date().toISOString(),
+    source: 'solver-stats',
+    note: 'Full archive of Solver statistics. Legacy keys/providers are preserved here only for restore on request; they are hidden from the dashboard.',
+    legacyKeys,
+    legacyControl: archivedControl,
+    control: scope === 'events' ? [] : control,
+    archivedUserAccess: archivedAccess,
+    userAccess: scope === 'events' ? [] : userAccess,
+    presets: scope === 'events' ? [] : presets,
+    releases: scope === 'events' ? [] : releases,
+    events: []
+  };
+  if (!env.DB) {
+    payload.legacyKeys = [];
+    payload.legacyControl = [{ key: 'site_password', value: memoryStore.control.sitePassword, archived_at: 0 }];
+    payload.control = Object.entries(memoryStore.control).map(([key, value]) => ({ key, value: Array.isArray(value) ? JSON.stringify(value) : String(value) }));
+    payload.archivedUserAccess = Array.from(memoryStore.bans.values());
+    payload.userAccess = Array.from(memoryStore.bans.values());
+    payload.presets = memoryStore.presets;
+    payload.releases = memoryStore.releases.map(r => ({ ...r, options_json: JSON.stringify(r.options) }));
+    if (includeEvents) payload.events = memoryStore.events.slice();
+    return payload;
+  }
+  if (includeEvents) payload.events = await tryD1All(env, 'SELECT * FROM events ORDER BY id ASC LIMIT 300000');
+  return payload;
+}
+async function createArchiveSnapshot(env, input) {
+  const scope = input && input.scope === 'all' ? 'all' : 'legacy';
+  const payload = await buildArchivePayload(env, scope);
+  const text = JSON.stringify(payload);
+  const bytes = new TextEncoder().encode(text);
+  const sha = await sha256Hex(bytes);
+  const chunks = [];
+  for (let i = 0; i < text.length; i += ARCHIVE_CHUNK_CHARS) chunks.push(text.slice(i, i + ARCHIVE_CHUNK_CHARS));
+  const now = Date.now();
+  const title = str(input && input.title, 120) || (scope === 'all' ? 'Повний архів' : 'Архів старих даних');
+  const note = str(input && input.note, 300);
+  const meta = {
+    legacyKeys: (payload.legacyKeys || []).length,
+    events: (payload.events || []).length,
+    presets: (payload.presets || []).length,
+    releases: (payload.releases || []).length
+  };
+  if (env.DB) {
+    const res = await env.DB.prepare(
+      'INSERT INTO archive_snapshots (created_at, kind, title, note, meta_json, sha256, size_bytes, chunk_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).bind(now, scope, title, note, JSON.stringify(meta), sha, bytes.length, chunks.length).run();
+    const id = (res.meta && res.meta.last_row_id) || 0;
+    for (let i = 0; i < chunks.length; i++) {
+      await env.DB.prepare('INSERT INTO archive_chunks (snapshot_id, idx, data) VALUES (?, ?, ?)').bind(id, i, chunks[i]).run();
+    }
+    return { id, createdAt: now, kind: scope, title, note, meta, sha256: sha, sizeBytes: bytes.length, chunkCount: chunks.length };
+  }
+  const id = memoryStore.nextSnapshotId++;
+  memoryStore.archiveChunks.set(id, chunks);
+  const snap = { id, createdAt: now, kind: scope, title, note, meta, sha256: sha, sizeBytes: bytes.length, chunkCount: chunks.length };
+  memoryStore.archiveSnapshots.push(snap);
+  return { ...snap };
+}
+async function loadArchiveSnapshotText(env, id) {
+  const sid = parseInt(id, 10) || 0;
+  if (!sid) return null;
+  if (env.DB) {
+    const { results } = await env.DB.prepare('SELECT data FROM archive_chunks WHERE snapshot_id = ? ORDER BY idx ASC').bind(sid).all();
+    if (!results || !results.length) return null;
+    return results.map(r => r.data).join('');
+  }
+  const chunks = memoryStore.archiveChunks.get(sid);
+  return chunks ? chunks.join('') : null;
+}
+async function deleteArchiveSnapshot(env, id) {
+  const sid = parseInt(id, 10) || 0;
+  if (!sid) return false;
+  if (env.DB) {
+    try {
+      await env.DB.prepare('DELETE FROM archive_chunks WHERE snapshot_id = ?').bind(sid).run();
+      await env.DB.prepare('DELETE FROM archive_snapshots WHERE id = ?').bind(sid).run();
+      return true;
+    } catch { return false; }
+  }
+  memoryStore.archiveChunks.delete(sid);
+  const i = memoryStore.archiveSnapshots.findIndex(s => s.id === sid);
+  if (i >= 0) { memoryStore.archiveSnapshots.splice(i, 1); return true; }
+  return false;
+}
+
+// ---------- access decision ----------
 function accessDecision(access, installId, versionCode, versionName, platform) {
   const ctl = access.control || {};
   const row = (access.bans || []).find(b => b.installId === installId) || null;
   const tg = ctl.tgChannelUrl || 'https://t.me/qrewsolver';
+  const showTelegram = ctl.showTg !== false;
   if (ctl.killSwitch) {
     return {
-      blocked: true, code: 'kill_switch', tgChannelUrl: tg,
-      message: ctl.message || 'Сервіс тимчасово зупинено власником. Спробуйте пізніше або слідкуйте за каналом.'
+      blocked: true, code: 'kill_switch', title: ctl.gateTitle || '', reason: '', tgChannelUrl: tg,
+      showTelegram, allowLater: false,
+      message: ctl.killMessage || ctl.message || 'Сервіс тимчасово зупинено власником. Спробуйте пізніше або слідкуйте за каналом.'
     };
   }
   const plat = normalizeBlockPlatform(platform) || '';
   let vn = String(versionName || '').trim();
   if (plat === 'ios' && vn) vn = normalizeIosVersion(vn);
   let vc = parseInt(versionCode || '0', 10) || 0;
-  if (!vc && vn && plat !== 'ios') vc = versionCodeOf(vn);
-  const blockedList = Array.isArray(ctl.blockedVersions) ? ctl.blockedVersions : [];
+  const blockedList = (Array.isArray(ctl.blockedVersions) ? ctl.blockedVersions : []).filter(b => b && b.enabled !== false);
   const hit = blockedList.find(b => {
     const bv = String(b.version || '').trim();
     const bp = normalizeBlockPlatform(b.platform);
@@ -2722,33 +1569,35 @@ function accessDecision(access, installId, versionCode, versionName, platform) {
     }
     if (bp === 'ios' || isIosVersionValue(bv)) return false;
     if (vn && bv.toLowerCase() === vn.toLowerCase()) return true;
-    const bc = versionCodeOf(bv);
-    return vc > 0 && bc > 0 && bc === vc;
+    const bc = compareVersions(bv, vn) === 0 && vn ? true : false;
+    return bc;
   });
   if (hit) {
-    // The admin-entered text is the full user-facing message. If it is empty,
-    // fall back to the default text. The old separate "Причина: ..." line is
-    // gone so both Android and iOS windows show exactly the owner's wording.
     const custom = String(hit.reason || '').trim();
     const iosBlock = plat === 'ios' || normalizeBlockPlatform(hit.platform) === 'ios' || isIosVersionValue(hit.version);
+    const allowLater = hit.allowLater !== undefined ? !!hit.allowLater : iosBlock;
+    const entryTg = hit.telegramUrl || tg;
     if (iosBlock) {
       const ver = iosVersionDisplay(hit.version);
       const fallback = ver
         ? 'Скрипт Solver ' + ver + ' заблоковано. Перевстановіть актуальну версію скрипта в Userscripts.'
         : 'Стара версія скрипта Solver заблокована. Перевстановіть актуальну версію скрипта в Userscripts.';
       return {
-        blocked: true, code: 'version_blocked', version: hit.version, reason: '', tgChannelUrl: tg,
+        blocked: true, code: 'version_blocked', version: hit.version, title: hit.title || '', reason: '',
+        tgChannelUrl: entryTg, showTelegram: hit.showTelegram !== false, allowLater,
         message: custom || fallback
       };
     }
     return {
-      blocked: true, code: 'version_blocked', version: hit.version, reason: '', tgChannelUrl: tg,
+      blocked: true, code: 'version_blocked', version: hit.version, title: hit.title || '', reason: '',
+      tgChannelUrl: entryTg, showTelegram: hit.showTelegram !== false, allowLater,
       message: custom || ('Версію Solver ' + hit.version + ' заблоковано адміністратором. Оновіть застосунок, щоб продовжити користуватися.')
     };
   }
   if (row && row.banned) {
     return {
-      blocked: true, code: 'banned', tgChannelUrl: tg, reason: row.reason || '',
+      blocked: true, code: 'banned', title: '', tgChannelUrl: tg, reason: row.reason || '',
+      showTelegram, allowLater: false,
       message: row.reason
         ? 'Доступ до Solver для цього встановлення заблоковано. Причина: ' + row.reason
         : 'Доступ до Solver для цього встановлення заблоковано адміністратором.'
@@ -2757,26 +1606,18 @@ function accessDecision(access, installId, versionCode, versionName, platform) {
   const minVc = ctl.minVersionCode || 1;
   if (vc > 0 && vc < minVc) {
     return {
-      blocked: true, code: 'outdated', minVersionCode: minVc, tgChannelUrl: tg,
-      message: ctl.message || 'Ви користуєтеся застарілою версією Solver. Оновіть застосунок, щоб продовжити користуватися.'
+      blocked: true, code: 'outdated', minVersionCode: minVc, title: ctl.gateTitle || '',
+      tgChannelUrl: tg, showTelegram, allowLater: !!ctl.allowOutdatedLater, reason: '',
+      message: ctl.outdatedMessage || ctl.message || 'Ви користуєтеся застарілою версією Solver. Оновіть застосунок, щоб продовжити користуватися.'
     };
   }
   return {
-    blocked: false, code: 'ok', minVersionCode: minVc, tgChannelUrl: tg,
+    blocked: false, code: 'ok', minVersionCode: minVc, tgChannelUrl: tg, showTelegram,
     dailyLimit: row ? (row.dailyLimit || 0) : 0
   };
 }
 
-function serverAccessBlock(access, installId, versionCode, versionName, platform) {
-  const d = accessDecision(access, installId, versionCode, versionName, platform);
-  if (!d.blocked) return null;
-  let message = d.message || 'Доступ обмежено адміністратором.';
-  if (d.code === 'version_blocked' && d.reason && !message.includes(d.reason)) {
-    message += ' Причина: ' + d.reason + '.';
-  }
-  return { code: d.code, message };
-}
-
+// ---------- stats helpers ----------
 function parseTimeParam(v) {
   if (v == null) return null;
   const s = String(v).trim();
@@ -2789,7 +1630,29 @@ function parseTimeParam(v) {
   const t = Date.parse(s);
   return isFinite(t) ? t : null;
 }
-
+function dayDiff(aMs, bMs) {
+  const a = Date.parse(new Date(aMs).toISOString().slice(0, 10));
+  const b = Date.parse(new Date(bMs).toISOString().slice(0, 10));
+  return Math.round((b - a) / 86400000);
+}
+function median(nums) {
+  if (!nums.length) return 0;
+  const s = nums.slice().sort((x, y) => x - y);
+  return s[Math.floor(s.length / 2)];
+}
+function percentile(nums, p) {
+  if (!nums.length) return 0;
+  const s = nums.slice().sort((x, y) => x - y);
+  const idx = Math.min(s.length - 1, Math.max(0, Math.ceil(p * s.length) - 1));
+  return s[idx];
+}
+function pct(n, d) { return d > 0 ? Math.round(n * 1000 / d) / 10 : 0; }
+function round2(n) { return Math.round(n * 100) / 100; }
+function round4(n) { return Math.round(n * 10000) / 10000; }
+function changePct(cur, prev) {
+  if (prev === 0) return cur === 0 ? 0 : null;
+  return Math.round((cur - prev) * 1000 / prev) / 10;
+}
 function resolveRange(opts, minTs, now) {
   let fromMs = opts && opts.fromMs != null ? opts.fromMs : null;
   let toMs = opts && opts.toMs != null ? opts.toMs : null;
@@ -2822,67 +1685,17 @@ function resolveRange(opts, minTs, now) {
     label: fmtKyiv(fromMs) + ' — ' + fmtKyiv(toMs)
   };
 }
+const MEANINGFUL_EVENTS = new Set([
+  'overlay_allowed', 'assistant_started', 'answer_success', 'answer_error',
+  'prep_used', 'setting_change', 'icon_changed', 'bubble_color_changed', 'stealth_changed'
+]);
 
-function dayKey(ms) {
-  return new Date(ms).toISOString().slice(0, 10);
-}
-
-function dayDiff(aMs, bMs) {
-  const a = Date.parse(dayKey(aMs));
-  const b = Date.parse(dayKey(bMs));
-  return Math.round((b - a) / 86400000);
-}
-
-function median(nums) {
-  if (!nums.length) return 0;
-  const s = nums.slice().sort((x, y) => x - y);
-  return s[Math.floor(s.length / 2)];
-}
-
-function percentile(nums, p) {
-  if (!nums.length) return 0;
-  const s = nums.slice().sort((x, y) => x - y);
-  const idx = Math.min(s.length - 1, Math.max(0, Math.ceil(p * s.length) - 1));
-  return s[idx];
-}
-
-function providerGroup(k) {
-  if (k === 70) return { id: 'own_gemini', label: 'Gemini (свій ключ)' };
-  if (k === 71) return { id: 'own_groq', label: 'Groq (свій ключ)' };
-  if (k === 72) return { id: 'own_openrouter', label: 'OpenRouter (свій ключ)' };
-  if (k === 73) return { id: 'own_deepseek', label: 'DeepSeek (свій ключ)' };
-  if (k === 74) return { id: 'own_custom', label: 'Свій API (інший)' };
-  if (k === 90) return { id: 'packet', label: 'Packet (free)' };
-  if (k === 91) return { id: 'vaaya', label: 'Vaaya (free)' };
-  if (k === 92) return { id: 'kado', label: 'Kado (free)' };
-  if (k === 93) return { id: 'openrouter_muse', label: 'OpenRouter Muse (free)' };
-  if (k === 94) return { id: 'gptoss', label: 'Vaaya GPT-OSS (free)' };
-  if (k === 95) return { id: 'dlnew', label: 'DL.new DeepSeek (free)' };
-  if (k === 96) return { id: 'gemini', label: 'Google Gemini (free)' };
-  if (k === 97) return { id: 'groq', label: 'Groq (free)' };
-  if (k === 98) return { id: 'nvidia', label: 'NVIDIA NIM' };
-  if (k === 99) return { id: 'openrouter', label: 'OpenRouter' };
-  if (k === 100) return { id: 'zai', label: 'Z.ai (GLM Flash)' };
-  if (k === 101) return { id: 'cloudflare', label: 'Cloudflare Workers AI' };
-  if (k === 102) return { id: 'requesty', label: 'Requesty (free router)' };
-  if (k === 103) return { id: 'github', label: 'GitHub Models' };
-  if (typeof k === 'number' && k >= 0 && k <= 15) return { id: 'legacy', label: 'Старий основний шлюз' };
-  return { id: 'service', label: 'Службові та старі записи' };
-}
-
-function keyLabel(k) {
-  return providerGroup(k).label;
-}
-
-function summarize(allEventsInput, rangeOpts, blockedVersions) {
-  const now = Date.now();
-  const today = kyivDayKey(now);
+function analyzeEvents(allEventsInput) {
   const allEventsRaw = Array.isArray(allEventsInput) ? allEventsInput : [];
   const internalIds = internalInstallIds(allEventsRaw);
   const filteredEvents = allEventsRaw.filter(e =>
     e && e.install_id && !internalIds.has(e.install_id) && !isInternalDevice(e.manufacturer, e.model));
   const installs = new Map();
-
   for (const e of filteredEvents) {
     const id = e.install_id;
     let u = installs.get(id);
@@ -2892,8 +1705,7 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
         android: '', appVersion: '', launches: 0, answers: 0, errors: 0,
         activeDays: new Set(), modes: {}, lastMode: '', durations: [], confs: [],
         hasOverlay: false, hasStarted: false, hasAnswer: false, hasPrep: false, meaningful: false,
-        keys: {}, tokens: 0, lastQuestion: '', settings: {}, settingsTs: {},
-        lastProvider: '', lastAnswer: ''
+        tokens: 0, settings: {}, settingsTs: {}, lastAnswer: '', lastQuestion: ''
       };
       installs.set(id, u);
     }
@@ -2919,10 +1731,7 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
       if (e.mode) { u.modes[e.mode] = (u.modes[e.mode] || 0) + 1; u.lastMode = e.mode; }
       if (e.duration_ms > 0) u.durations.push(e.duration_ms);
       if (typeof e.confidence === 'number') u.confs.push(e.confidence);
-      if (typeof e.key_index === 'number' && e.key_index >= 0) u.keys[e.key_index] = (u.keys[e.key_index] || 0) + 1;
       u.tokens += num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens));
-      if (e.question) u.lastQuestion = e.question;
-      u.lastProvider = keyLabel(typeof e.key_index === 'number' ? e.key_index : -1);
       if (e.answer_text) u.lastAnswer = e.answer_text;
     }
     if (e.event === 'setting_change' && e.setting_key) {
@@ -2940,15 +1749,22 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
             u.settingsTs[k] = e.ts;
           }
         }
-      } catch { /* ignore malformed snapshot */ }
+      } catch { /* ignore */ }
     }
     if (e.event === 'answer_error') u.errors++;
   }
-
   const allUsers = Array.from(installs.values());
   const users = allUsers.filter(u => u.meaningful);
   const activeIds = new Set(users.map(u => u.id));
   const events = filteredEvents.filter(e => activeIds.has(e.install_id));
+  return { allEventsRaw, filteredEvents, events, installs, users, activeIds };
+}
+
+function summarize(allEventsInput, rangeOpts, blockedVersions, archiveInfo) {
+  const now = Date.now();
+  const today = kyivDayKey(now);
+  const analyzed = analyzeEvents(allEventsInput);
+  const { installs, users, events } = analyzed;
   const totalInstalls = users.length;
   const activeToday = users.filter(u => u.activeDays.has(today)).length;
   const since7 = new Set();
@@ -2966,27 +1782,12 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
   const platformCounts = { android: 0, ios: 0, other: 0 };
   const allDurations = [];
   const allConfs = [];
-  const keyStats = new Map();
-  function keyStat(k) {
-    const group = providerGroup(typeof k === 'number' ? k : -1);
-    if (!keyStats.has(group.id)) {
-      keyStats.set(group.id, {
-        key: group.id, label: group.label, success: 0, errors: 0,
-        tokens: 0, promptTokens: 0, completionTokens: 0,
-        durationSum: 0, durationN: 0, confSum: 0, confN: 0, searchUsed: 0,
-        lastSuccessTs: 0, lastErrorTs: 0, lastError: ''
-      });
-    }
-    return keyStats.get(group.id);
-  }
 
   const versionStats = new Map();
-  for (const e of filteredEvents) {
-    if (!activeIds.has(e.install_id)) continue;
+  for (const e of analyzed.filteredEvents) {
+    if (!analyzed.activeIds.has(e.install_id)) continue;
     const v = String(e.app_version || '').trim() || '(невідома)';
-    const evPlatform = isIosVersionValue(e.app_version) ||
-      String(e.mode || '').toUpperCase() === 'IOS' ||
-      String(e.manufacturer || '').toLowerCase() === 'apple' ? 'ios' : 'android';
+    const evPlatform = platformOfRecord(e);
     let vs = versionStats.get(v);
     if (!vs) {
       vs = { version: v, installs: new Set(), answers: 0, errors: 0, launches: 0, firstTs: e.ts, lastTs: e.ts, platforms: new Set() };
@@ -3016,41 +1817,31 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
     else if (plats.length === 1 && plats[0] === 'ios') platform = 'ios';
     else if (plats.includes('ios') && plats.includes('android')) platform = 'mixed';
     return {
-      version: v.version, platform, code: versionCodeOf(v.version),
+      version: v.version, platform, code: parseVersionParts(v.version).reduce((acc, n) => acc * 1000 + n, 0),
       installs: v.installs.size, answers: v.answers, errors: v.errors, launches: v.launches,
       firstTs: v.firstTs, lastTs: v.lastTs,
       firstSeen: v.firstTs ? fmtKyiv(v.firstTs) : '—', lastSeen: v.lastTs ? fmtKyiv(v.lastTs) : '—',
-      blocked: !!b, reason: b ? (b.reason || '') : '', blockedAt: b ? (b.blockedAt || 0) : 0
+      blocked: !!(b && b.enabled !== false), reason: b ? (b.reason || '') : '', blockedAt: b ? (b.blockedAt || 0) : 0,
+      blockTitle: b ? (b.title || '') : '', blockEnabled: b ? b.enabled !== false : false
     };
-  }).sort((a, b) => (b.code || 0) - (a.code || 0) || (b.lastTs || 0) - (a.lastTs || 0) || a.version.localeCompare(b.version));
+  }).sort((a, b) => compareVersions(b.version, a.version) || (b.lastTs || 0) - (a.lastTs || 0));
 
+  const allTimeModes = {};
+  const allTimeErrors = {};
   for (const e of events) {
     if (e.event === 'answer_success') {
       answersTotal++;
-      if (e.mode) modeCounts[e.mode] = (modeCounts[e.mode] || 0) + 1;
+      if (e.mode) { allTimeModes[e.mode] = (allTimeModes[e.mode] || 0) + 1; modeCounts[e.mode] = (modeCounts[e.mode] || 0) + 1; }
       if (e.duration_ms > 0) allDurations.push(e.duration_ms);
       if (typeof e.confidence === 'number') allConfs.push(e.confidence);
       if (e.search_used) searchUsedTotal++;
-      const toks = num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens));
-      tokensTotal += toks;
-      const ks = keyStat(typeof e.key_index === 'number' ? e.key_index : -1);
-      ks.success++;
-      ks.tokens += toks;
-      ks.promptTokens += num(e.prompt_tokens);
-      ks.completionTokens += num(e.completion_tokens);
-      ks.lastSuccessTs = Math.max(ks.lastSuccessTs, e.ts);
-      if (e.duration_ms > 0) { ks.durationSum += e.duration_ms; ks.durationN++; }
-      if (typeof e.confidence === 'number') { ks.confSum += e.confidence; ks.confN++; }
-      if (e.search_used) ks.searchUsed++;
+      tokensTotal += num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens));
     }
     if (e.event === 'answer_error') {
       errorsTotal++;
       const k = e.error || 'error';
+      allTimeErrors[k] = (allTimeErrors[k] || 0) + 1;
       errorCounts[k] = (errorCounts[k] || 0) + 1;
-      const ks = keyStat(typeof e.key_index === 'number' ? e.key_index : -1);
-      ks.errors++;
-      ks.lastErrorTs = Math.max(ks.lastErrorTs, e.ts);
-      ks.lastError = k;
     }
   }
   for (const u of users) {
@@ -3064,32 +1855,6 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
     if (u.country) countryCounts[u.country] = (countryCounts[u.country] || 0) + 1;
   }
 
-  const providerOrder = ['gemini', 'groq', 'nvidia', 'openrouter', 'zai', 'cloudflare', 'requesty', 'github', 'dlnew', 'vaaya', 'gptoss', 'openrouter_muse', 'kado', 'packet', 'legacy', 'service'];
-  const keysHealth = Array.from(keyStats.values()).map(ks => {
-    let status = 'unknown';
-    if (ks.key === 'legacy') status = 'closed';
-    else if (ks.key === 'service') status = 'service';
-    else if (ks.success > 0 && ks.lastSuccessTs >= ks.lastErrorTs) status = 'healthy';
-    else if (ks.errors > 0 && ks.lastErrorTs > ks.lastSuccessTs) {
-      status = String(ks.lastError).includes('402') || String(ks.lastError).includes('ліміт') ||
-        String(ks.lastError).includes('коштів') ? 'exhausted' : 'failing';
-    }
-    return {
-      ...ks, status,
-      avgDurationMs: ks.durationN ? Math.round(ks.durationSum / ks.durationN) : 0,
-      avgConfidence: ks.confN ? Math.round(ks.confSum / ks.confN * 100) / 100 : 0,
-      searchPct: ks.success ? Math.round(ks.searchUsed * 1000 / ks.success) / 10 : 0
-    };
-  }).sort((a, b) => {
-    const oa = providerOrder.indexOf(a.key);
-    const ob = providerOrder.indexOf(b.key);
-    if (oa !== ob) return (oa < 0 ? 99 : oa) - (ob < 0 ? 99 : ob);
-    return b.success - a.success;
-  });
-
-  const pct = (n, d) => d > 0 ? Math.round(n * 1000 / d) / 10 : 0;
-  const round2 = n => Math.round(n * 100) / 100;
-  const round4 = n => Math.round(n * 10000) / 10000;
   const funnel = {
     installs: totalInstalls,
     overlay: users.filter(u => u.hasOverlay).length,
@@ -3125,36 +1890,6 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
     series.push({ day, answers: d.ans, opens: d.opens, errors: d.errs, tokens: d.toks });
   }
 
-  const buckets = [
-    { label: '< 2 c', n: 0 }, { label: '2–5 c', n: 0 }, { label: '5–15 c', n: 0 },
-    { label: '15–30 c', n: 0 }, { label: '30+ c', n: 0 }
-  ];
-  for (const d of allDurations) {
-    if (d < 2000) buckets[0].n++;
-    else if (d < 5000) buckets[1].n++;
-    else if (d < 15000) buckets[2].n++;
-    else if (d < 30000) buckets[3].n++;
-    else buckets[4].n++;
-  }
-
-  const answerEvents = events.filter(e => e.event === 'answer_success');
-  const answerView = e => ({
-    ts: e.ts, question: e.question || '', answerText: e.answer_text || '',
-    answerLetter: e.answer_letter || '', options: parseOptions(e),
-    explanation: e.explanation || '',
-    mode: e.mode || '', key: keyLabel(e.key_index),
-    durationMs: e.duration_ms || 0, confidence: e.confidence || 0,
-    tokens: num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)),
-    promptTokens: num(e.prompt_tokens), completionTokens: num(e.completion_tokens),
-    optionsCount: e.options_count || 0, searchUsed: !!e.search_used,
-    installShort: (e.install_id || '').slice(0, 8),
-    device: friendlyDeviceName(e.manufacturer, e.model) || 'unknown',
-    rawDevice: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown'
-  });
-  const slowAnswers = answerEvents.slice().sort((a, b) => (b.duration_ms || 0) - (a.duration_ms || 0)).slice(0, 20).map(answerView);
-  const recentQuestions = answerEvents.filter(e => e.mode !== 'VIDEO_SCRIPT').slice().sort((a, b) => b.ts - a.ts).slice(0, 100).map(answerView);
-  const lowConfidence = answerEvents.filter(e => typeof e.confidence === 'number' && e.confidence < 0.6 && e.mode !== 'VIDEO_SCRIPT').slice().sort((a, b) => b.ts - a.ts).slice(0, 30).map(answerView);
-
   const settingsDistribution = {};
   for (const u of users) {
     for (const [k, v] of Object.entries(u.settings || {})) {
@@ -3162,14 +1897,6 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
       settingsDistribution[k][v] = (settingsDistribution[k][v] || 0) + 1;
     }
   }
-
-  const recentSettingChanges = events
-    .filter(e => e.event === 'setting_change').slice().sort((a, b) => b.ts - a.ts).slice(0, 100)
-    .map(e => ({
-      ts: e.ts, userShort: (e.install_id || '').slice(0, 8),
-      key: e.setting_key || '', value: e.setting_value || '',
-      device: friendlyDeviceName(e.manufacturer, e.model) || 'unknown'
-    }));
 
   const minTs = events.length ? Math.min(...events.map(e => e.ts)) : now;
   const range = resolveRange(rangeOpts || {}, minTs, now);
@@ -3184,6 +1911,19 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
   const weekLabels = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Нд'];
   const weekAgg = weekLabels.map((label, i) => ({ day: i, label, requests: 0, success: 0, errors: 0, tokens: 0, users: new Set() }));
   const peakMaps = { second: new Map(), minute: new Map(), hour: new Map(), day: new Map() };
+
+  const prevFrom = range.fromMs - range.durationMs;
+  const prevTo = range.fromMs;
+  const prevUsers = new Set();
+  let prevAnswers = 0, prevErrors = 0, prevTokens = 0;
+
+  for (const e of events) {
+    if (e.ts >= prevFrom && e.ts < prevTo) {
+      if (MEANINGFUL_EVENTS.has(e.event)) prevUsers.add(e.install_id);
+      if (e.event === 'answer_success') { prevAnswers++; prevTokens += num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)); }
+      if (e.event === 'answer_error') prevErrors++;
+    }
+  }
 
   for (const e of periodEvents) {
     periodUsers.add(e.install_id);
@@ -3227,7 +1967,7 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
       peakMaps.minute.set(pMin, (peakMaps.minute.get(pMin) || 0) + 1);
       peakMaps.hour.set(pHour, (peakMaps.hour.get(pHour) || 0) + 1);
       if (!peakMaps.day.has(pDay)) peakMaps.day.set(pDay, { count: 0, ts });
-      const pd = peakMaps.day.get(pDay); pd.count++;
+      peakMaps.day.get(pDay).count++;
     }
   }
   const topPeak = map => {
@@ -3239,12 +1979,9 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
     }
     return best;
   };
-  const dayPeak = topPeak(peakMaps.day);
   const peaks = {
-    second: topPeak(peakMaps.second),
-    minute: topPeak(peakMaps.minute),
-    hour: topPeak(peakMaps.hour),
-    day: dayPeak
+    second: topPeak(peakMaps.second), minute: topPeak(peakMaps.minute),
+    hour: topPeak(peakMaps.hour), day: topPeak(peakMaps.day)
   };
 
   const bucketStart = Math.floor(range.fromMs / range.bucketMs) * range.bucketMs;
@@ -3283,7 +2020,6 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
     return {
       installId: pu.id, idShort: pu.id.slice(0, 8),
       device: u ? friendlyDeviceName(u.manufacturer, u.model) : 'unknown',
-      rawDevice: u ? [u.manufacturer, u.model].filter(Boolean).join(' ') : 'unknown',
       country: u ? u.country : '', appVersion: u ? u.appVersion : '',
       requests: pu.requests, answers: pu.answers, errors: pu.errors, tokens: pu.tokens,
       lastTs: pu.lastTs, lastSeen: pu.lastTs ? fmtKyiv(pu.lastTs) : '—',
@@ -3314,84 +2050,25 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
       avgRequestsPerActiveUser: periodUsers.size ? Math.round(reqEvents.length / periodUsers.size * 10) / 10 : 0,
       avgAnswersPerUser: periodUsers.size ? Math.round(pAnswers / periodUsers.size * 10) / 10 : 0
     },
-    rates,
-    peaks,
-    byMode: periodModes,
-    byError: periodErrors,
-    eventCounts: periodEventCounts,
-    byHour,
-    byWeekday,
-    rateSeries
+    previous: {
+      activeUsers: prevUsers.size,
+      answers: prevAnswers,
+      errors: prevErrors,
+      requests: prevAnswers + prevErrors,
+      tokensTotal: prevTokens
+    },
+    delta: {},
+    rates, peaks,
+    byMode: periodModes, byError: periodErrors, eventCounts: periodEventCounts,
+    byHour, byWeekday, rateSeries
   };
-
-  const perUser = users
-    .map(u => ({
-      idShort: u.id.slice(0, 8), idFull: u.id,
-      country: u.country, manufacturer: u.manufacturer,
-      device: friendlyDeviceName(u.manufacturer, u.model),
-      rawDevice: [u.manufacturer, u.model].filter(Boolean).join(' ') || '',
-      android: u.android, appVersion: u.appVersion,
-      firstTs: u.firstTs, lastTs: u.lastTs,
-      firstSeen: fmtKyiv(u.firstTs), lastSeen: fmtKyiv(u.lastTs),
-      activeDays: u.activeDays.size,
-      launches: u.launches, answers: u.answers, errors: u.errors, requests: u.answers + u.errors,
-      tokens: u.tokens,
-      avgConfidence: u.confs.length ? Math.round(u.confs.reduce((a, b) => a + b, 0) / u.confs.length * 100) / 100 : 0,
-      lastMode: u.lastMode, lastProvider: u.lastProvider, lastAnswer: u.lastAnswer,
-      settings: u.settings || {}, lastQuestion: u.lastQuestion,
-      avgDurationMs: u.durations.length ? Math.round(u.durations.reduce((a, b) => a + b, 0) / u.durations.length) : 0
-    }))
-    .sort((a, b) => b.lastTs - a.lastTs)
-    .slice(0, 1000);
-
-  const timelineItem = e => {
-    const base = { ts: e.ts, kind: '', title: '', detail: '', provider: '', confidence: null, ansText: '', ansLetter: '' };
-    if (e.event === 'settings_snapshot') return null;
-    if (e.event === 'install') return { ...base, kind: 'Запуск', title: 'Перший запуск (встановлення)' };
-    if (e.event === 'app_open') return { ...base, kind: 'Запуск', title: 'Запуск застосунку' };
-    if (e.event === 'assistant_started') return { ...base, kind: 'Помічник', title: 'Помічника запущено' };
-    if (e.event === 'overlay_allowed') return { ...base, kind: 'Дозвіл', title: 'Дозволено показ поверх вікон' };
-    if (e.event === 'prep_used') return { ...base, kind: 'Перевірка себе', title: 'Використано «Перевір себе»' };
-    if (e.event === 'setting_change') return { ...base, kind: 'Налаштування', title: e.setting_key || '', detail: e.setting_value || '' };
-    if (e.event === 'answer_error') return { ...base, kind: 'Помилка', title: e.error || 'Помилка відповіді' };
-    if (e.event === 'answer_success') {
-      const opts = parseOptions(e);
-      const detail = opts.length ? 'Варіанти: ' + opts.map((o, i) => ('ABCD'[i] || (i + 1)) + ') ' + o).join(' · ').slice(0, 280) : '';
-      return {
-        ...base, kind: 'Відповідь',
-        title: e.question || '(питання без тексту)',
-        detail, options: opts, explanation: e.explanation || '',
-        provider: keyLabel(typeof e.key_index === 'number' ? e.key_index : -1),
-        confidence: typeof e.confidence === 'number' ? e.confidence : null,
-        ansText: e.answer_text || '', ansLetter: e.answer_letter || ''
-      };
-    }
-    return { ...base, kind: e.event, title: e.event };
+  period.delta = {
+    activeUsers: changePct(period.totals.activeUsers, period.previous.activeUsers),
+    answers: changePct(period.totals.answers, period.previous.answers),
+    errors: changePct(period.totals.errors, period.previous.errors),
+    requests: changePct(period.totals.requests, period.previous.requests),
+    tokensTotal: changePct(period.totals.tokensTotal, period.previous.tokensTotal)
   };
-  const timelineByInstall = new Map();
-  for (const e of events) {
-    const item = timelineItem(e);
-    if (!item) continue;
-    if (!timelineByInstall.has(e.install_id)) timelineByInstall.set(e.install_id, []);
-    timelineByInstall.get(e.install_id).push(item);
-  }
-
-  const sortedUsers = users.slice().sort((a, b) => b.lastTs - a.lastTs);
-  const detailSet = new Set(sortedUsers.slice(0, 40).map(u => u.id));
-  for (const tu of topUsers.slice(0, 20)) detailSet.add(tu.installId);
-  const detailUsers = sortedUsers.filter(u => detailSet.has(u.id));
-  const deviceDetails = detailUsers.map(u => ({
-    installId: u.id, idShort: u.id.slice(0, 8),
-    manufacturer: u.manufacturer || '',
-    device: friendlyDeviceName(u.manufacturer, u.model),
-    rawDevice: [u.manufacturer, u.model].filter(Boolean).join(' ') || '',
-    country: u.country, android: u.android, appVersion: u.appVersion,
-    firstTs: u.firstTs, lastTs: u.lastTs,
-    firstSeen: fmtKyiv(u.firstTs), lastSeen: fmtKyiv(u.lastTs),
-    launches: u.launches, answers: u.answers, errors: u.errors, tokens: u.tokens,
-    settings: u.settings || {},
-    timeline: (timelineByInstall.get(u.id) || []).sort((a, b) => b.ts - a.ts).slice(0, 100)
-  }));
 
   return {
     generatedAt: new Date(now).toISOString(),
@@ -3416,34 +2093,238 @@ function summarize(allEventsInput, rangeOpts, blockedVersions) {
     funnel: { ...funnel, overlayPct: pct(funnel.overlay, funnel.installs), startedPct: pct(funnel.started, funnel.installs), answeredPct: pct(funnel.answered, funnel.installs) },
     retention: { d1Pct: pct(retained1, eligible1), d1Base: eligible1, d7Pct: pct(retained7, eligible7), d7Base: eligible7 },
     platform: platformCounts,
-    byMode: modeCounts, byError: errorCounts, byDevice: deviceCounts, byAndroid: androidCounts, byVersion: versionCounts, byCountry: countryCounts,
-    keys: keysHealth, durationBuckets: buckets, slowAnswers, recentQuestions, lowConfidence,
-    settingsDistribution, recentSettingChanges, deviceDetails, series, perUser,
-    versions, period, rateSeries, peaks, rates, byHour, byWeekday, topUsers
+    byMode: allTimeModes, byError: allTimeErrors, byDevice: deviceCounts, byAndroid: androidCounts,
+    byVersion: versionCounts, byCountry: countryCounts,
+    versions, settingsDistribution,
+    series, period, topUsers,
+    history: archiveInfo || null
   };
 }
 
-function esc(s) {
-  return String(s == null ? '' : s)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+function buildUserList(allEventsInput, accessControl) {
+  const analyzed = analyzeEvents(allEventsInput);
+  const banMap = new Map(((accessControl && accessControl.bans) || []).map(b => [b.installId, b]));
+  return analyzed.users.map(u => {
+    const access = banMap.get(u.id) || null;
+    const platform = u.manufacturer === 'Apple' ||
+      isIosVersionValue(u.appVersion) || String(u.lastMode || '').toUpperCase() === 'IOS' ? 'ios' : 'android';
+    const avgDurationMs = u.durations.length ? Math.round(u.durations.reduce((a, b) => a + b, 0) / u.durations.length) : 0;
+    const avgConfidence = u.confs.length ? Math.round(u.confs.reduce((a, b) => a + b, 0) / u.confs.length * 100) / 100 : 0;
+    return {
+      id: u.id, idShort: u.id.slice(0, 8),
+      country: u.country, manufacturer: u.manufacturer,
+      device: friendlyDeviceName(u.manufacturer, u.model),
+      rawDevice: [u.manufacturer, u.model].filter(Boolean).join(' ') || '',
+      android: u.android, appVersion: u.appVersion, platform,
+      firstTs: u.firstTs, lastTs: u.lastTs,
+      firstSeen: fmtKyiv(u.firstTs), lastSeen: fmtKyiv(u.lastTs),
+      activeDays: u.activeDays.size,
+      launches: u.launches, answers: u.answers, errors: u.errors, requests: u.answers + u.errors,
+      tokens: u.tokens, avgDurationMs, avgConfidence,
+      lastMode: u.lastMode,
+      settings: u.settings || {},
+      banned: !!(access && access.banned),
+      banReason: access ? (access.reason || '') : '',
+      dailyLimit: access ? (access.dailyLimit || 0) : 0,
+      status: access && access.banned ? 'banned' : (access && access.dailyLimit > 0 ? 'limited' : 'active'),
+      hasOverlay: u.hasOverlay, hasStarted: u.hasStarted, hasAnswer: u.hasAnswer
+    };
+  }).sort((a, b) => b.lastTs - a.lastTs);
 }
 
-function topList(obj, limit) {
-  return Object.entries(obj || {})
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, limit || 12);
+function queryUsersList(userList, params) {
+  const search = String(params.search || '').trim().toLowerCase();
+  const status = String(params.status || 'all');
+  const platform = String(params.platform || 'all');
+  const version = String(params.version || '').trim();
+  const sort = String(params.sort || 'last_desc');
+  const page = Math.max(1, parseInt(params.page, 10) || 1);
+  const pageSize = Math.min(200, Math.max(10, parseInt(params.pageSize, 10) || 40));
+  let list = userList.filter(u => {
+    if (status === 'banned' && !u.banned) return false;
+    if (status === 'limited' && !(u.dailyLimit > 0)) return false;
+    if (status === 'active' && (u.banned || u.dailyLimit > 0)) return false;
+    if (status === 'with_answers' && !(u.answers > 0)) return false;
+    if (platform !== 'all' && u.platform !== platform) return false;
+    if (version && u.appVersion !== version) return false;
+    if (search) {
+      const hay = [u.id, u.device, u.rawDevice, u.manufacturer, u.country, u.appVersion, u.android].join(' ').toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  });
+  const cmp = {
+    last_desc: (a, b) => b.lastTs - a.lastTs,
+    last_asc: (a, b) => a.lastTs - b.lastTs,
+    first_desc: (a, b) => b.firstTs - a.firstTs,
+    first_asc: (a, b) => a.firstTs - b.firstTs,
+    answers_desc: (a, b) => b.answers - a.answers || b.lastTs - a.lastTs,
+    tokens_desc: (a, b) => b.tokens - a.tokens || b.lastTs - a.lastTs,
+    errors_desc: (a, b) => b.errors - a.errors || b.lastTs - a.lastTs,
+    active_days_desc: (a, b) => b.activeDays - a.activeDays || b.lastTs - a.lastTs
+  };
+  list = list.slice().sort(cmp[sort] || cmp.last_desc);
+  const total = list.length;
+  const start = (page - 1) * pageSize;
+  return { total, page, pageSize, pages: Math.max(1, Math.ceil(total / pageSize)), users: list.slice(start, start + pageSize) };
 }
 
-function fmtDur(ms) {
-  if (!ms) return '—';
-  return (Math.round(ms / 100) / 10) + ' c';
+// ---------- events/answers page queries (D1 + memory) ----------
+function mapEventView(e) {
+  const opts = parseOptions(e);
+  return {
+    ts: e.ts,
+    event: e.event,
+    status: e.event === 'answer_success' ? 'success' : (e.event === 'answer_error' ? 'error' : 'event'),
+    installId: e.install_id || '',
+    installShort: (e.install_id || '').slice(0, 8),
+    device: friendlyDeviceName(e.manufacturer, e.model) || 'unknown',
+    rawDevice: [e.manufacturer, e.model].filter(Boolean).join(' ') || '',
+    manufacturer: e.manufacturer || '',
+    model: e.model || '',
+    android: e.android || '',
+    appVersion: e.app_version || '',
+    platform: platformOfRecord(e),
+    country: e.country || '',
+    mode: e.mode || '',
+    durationMs: e.duration_ms || 0,
+    confidence: typeof e.confidence === 'number' ? e.confidence : null,
+    searchUsed: !!e.search_used,
+    error: e.error || '',
+    question: e.question || '',
+    options: opts,
+    optionsCount: e.options_count || opts.length,
+    answerLetter: e.answer_letter || '',
+    answerText: e.answer_text || '',
+    explanation: e.explanation || '',
+    tokens: num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)),
+    promptTokens: num(e.prompt_tokens),
+    completionTokens: num(e.completion_tokens),
+    settingKey: e.setting_key || '',
+    settingValue: e.setting_value || ''
+  };
+}
+async function queryEventsPage(env, params) {
+  const kind = params.kind === 'events' ? 'events' : 'answers';
+  const page = Math.max(1, parseInt(params.page, 10) || 1);
+  const pageSize = Math.min(100, Math.max(10, parseInt(params.pageSize, 10) || 30));
+  const offset = (page - 1) * pageSize;
+  const q = String(params.search || '').trim();
+  const fromMs = parseTimeParam(params.from);
+  const toMs = parseTimeParam(params.to);
+  const mode = String(params.mode || '').trim();
+  const version = String(params.version || '').trim();
+  const platform = String(params.platform || '').trim().toLowerCase();
+  const status = String(params.status || 'all');
+  const eventType = String(params.eventType || '').trim();
+
+  if (!env.DB) {
+    const analyzed = analyzeEvents(memoryStore.events);
+    let rows = analyzed.events.slice();
+    if (kind === 'answers') rows = rows.filter(e => e.event === 'answer_success' || e.event === 'answer_error');
+    if (kind === 'answers' && status === 'success') rows = rows.filter(e => e.event === 'answer_success');
+    if (kind === 'answers' && status === 'error') rows = rows.filter(e => e.event === 'answer_error');
+    if (kind === 'events' && eventType) rows = rows.filter(e => e.event === eventType);
+    if (fromMs != null) rows = rows.filter(e => e.ts >= fromMs);
+    if (toMs != null) rows = rows.filter(e => e.ts <= toMs);
+    if (mode) rows = rows.filter(e => e.mode === mode);
+    if (version) rows = rows.filter(e => e.app_version === version);
+    if (platform === 'ios') rows = rows.filter(e => platformOfRecord(e) === 'ios');
+    if (platform === 'android') rows = rows.filter(e => platformOfRecord(e) === 'android');
+    if (q) {
+      const needle = q.toLowerCase();
+      rows = rows.filter(e => [e.question, e.answer_text, e.install_id, e.manufacturer, e.model, e.error].join(' ').toLowerCase().includes(needle));
+    }
+    rows.sort((a, b) => b.ts - a.ts);
+    const total = rows.length;
+    return { kind, total, page, pageSize, pages: Math.max(1, Math.ceil(total / pageSize)), rows: rows.slice(offset, offset + pageSize).map(mapEventView) };
+  }
+
+  const where = [];
+  const binds = [];
+  if (kind === 'answers') {
+    if (status === 'success') where.push("e.event = 'answer_success'");
+    else if (status === 'error') where.push("e.event = 'answer_error'");
+    else where.push("e.event IN ('answer_success','answer_error')");
+  } else {
+    where.push("e.event != 'settings_snapshot'");
+    if (eventType) { where.push('e.event = ?'); binds.push(eventType); }
+  }
+  where.push(sqlNotInternal('e').replace(/^ AND /, ''));
+  if (fromMs != null) { where.push('e.ts >= ?'); binds.push(fromMs); }
+  if (toMs != null) { where.push('e.ts <= ?'); binds.push(toMs); }
+  if (mode) { where.push('e.mode = ?'); binds.push(mode); }
+  if (version) { where.push('e.app_version = ?'); binds.push(version); }
+  if (platform === 'ios') {
+    where.push("(LOWER(COALESCE(e.manufacturer,'')) = 'apple' OR LOWER(COALESCE(e.app_version,'')) LIKE 'ios-%' OR UPPER(COALESCE(e.mode,'')) = 'IOS')");
+  } else if (platform === 'android') {
+    where.push("NOT (LOWER(COALESCE(e.manufacturer,'')) = 'apple' OR LOWER(COALESCE(e.app_version,'')) LIKE 'ios-%' OR UPPER(COALESCE(e.mode,'')) = 'IOS')");
+  }
+  if (q) {
+    const like = '%' + q.replace(/[%_]/g, '') + '%';
+    where.push("(e.question LIKE ? OR e.answer_text LIKE ? OR e.install_id LIKE ? OR e.manufacturer LIKE ? OR e.model LIKE ? OR e.error LIKE ?)");
+    binds.push(like, like, like, like, like, like);
+  }
+  const whereSql = where.length ? ' WHERE ' + where.join(' AND ') : '';
+  const fromSql = ' FROM events e' + whereSql;
+  let total = 0;
+  try {
+    const cnt = await env.DB.prepare('SELECT COUNT(*) AS c' + fromSql).bind(...binds).first();
+    total = (cnt && cnt.c) || 0;
+    const cols = 'e.ts, e.install_id, e.event, e.country, e.manufacturer, e.model, e.android, e.app_version, e.mode, e.duration_ms, e.confidence, e.search_used, e.error, e.question, e.answer_text, e.options_json, e.options_count, e.answer_letter, e.explanation, e.tokens, e.prompt_tokens, e.completion_tokens, e.setting_key, e.setting_value';
+    const { results } = await env.DB.prepare('SELECT ' + cols + fromSql + ' ORDER BY e.ts DESC LIMIT ? OFFSET ?')
+      .bind(...binds, pageSize, offset).all();
+    return { kind, total, page, pageSize, pages: Math.max(1, Math.ceil(total / pageSize)), rows: (results || []).map(mapEventView) };
+  } catch (e) {
+    return { kind, total: 0, page, pageSize, pages: 1, rows: [], error: 'query failed' };
+  }
 }
 
-function fmtTime(ms) {
-  return fmtKyiv(ms);
+async function loadUserDetail(env, installId, accessControl) {
+  let rows = [];
+  if (env.DB) {
+    try {
+      const cols = 'ts, event, country, manufacturer, model, android, app_version, mode, duration_ms, confidence, search_used, error, question, answer_text, options_json, options_count, answer_letter, explanation, tokens, prompt_tokens, completion_tokens, setting_key, setting_value';
+      const { results } = await env.DB.prepare(
+        'SELECT ' + cols + ' FROM events WHERE install_id = ? ORDER BY ts DESC LIMIT 500'
+      ).bind(installId).all();
+      rows = (results || []).map(r => ({ ...r, install_id: installId }));
+    } catch { rows = []; }
+  } else {
+    rows = memoryStore.events.filter(e => e.install_id === installId).slice().sort((a, b) => b.ts - a.ts).slice(0, 500);
+  }
+  const analyzed = analyzeEvents(rows.map(e => ({ ...e, install_id: installId })));
+  const user = buildUserList(rows.map(e => ({ ...e, install_id: installId })), accessControl).find(u => u.id === installId) || null;
+  const timeline = rows.map(e => {
+    const base = { ts: e.ts, event: e.event, kind: 'event', title: e.event, detail: '' };
+    if (e.event === 'install') return { ...base, kind: 'launch', title: 'Перший запуск (встановлення)' };
+    if (e.event === 'app_open') return { ...base, kind: 'launch', title: 'Запуск застосунку' };
+    if (e.event === 'assistant_started') return { ...base, kind: 'assistant', title: 'Помічника запущено' };
+    if (e.event === 'overlay_allowed') return { ...base, kind: 'permission', title: 'Дозволено показ поверх вікон' };
+    if (e.event === 'prep_used') return { ...base, kind: 'prep', title: 'Використано «Перевір себе»' };
+    if (e.event === 'setting_change') return { ...base, kind: 'setting', title: e.setting_key || 'Налаштування', detail: e.setting_value || '' };
+    if (e.event === 'settings_snapshot') return null;
+    if (e.event === 'answer_error') return { ...base, kind: 'error', title: e.error || 'Помилка відповіді', error: e.error || '' };
+    if (e.event === 'answer_success') {
+      const opts = parseOptions(e);
+      return {
+        ...base, kind: 'answer', title: e.question || '(питання без тексту)',
+        detail: opts.length ? 'Варіанти: ' + opts.map((o, i) => ('ABCD'[i] || (i + 1)) + ') ' + o).join(' · ').slice(0, 280) : '',
+        options: opts, explanation: e.explanation || '',
+        confidence: typeof e.confidence === 'number' ? e.confidence : null,
+        ansText: e.answer_text || '', ansLetter: e.answer_letter || '',
+        mode: e.mode || '', durationMs: e.duration_ms || 0,
+        tokens: num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens))
+      };
+    }
+    return base;
+  }).filter(Boolean);
+  const answers = timeline.filter(t => t.kind === 'answer').slice(0, 100);
+  const access = ((accessControl && accessControl.bans) || []).find(b => b.installId === installId) || null;
+  return { user, timeline, answers, access };
 }
 
+// ---------- export ----------
 function activeInstallIdsForExport(allEvents) {
   const internal = internalInstallIds(allEvents);
   const meaningful = new Set();
@@ -3454,12 +2335,10 @@ function activeInstallIdsForExport(allEvents) {
   }
   return meaningful;
 }
-
 function csvCell(v) {
   const s = String(v == null ? '' : v);
   return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
-
 function exportPayload(allEvents, type, days) {
   const now = Date.now();
   const since = days > 0 ? now - days * 86400000 : 0;
@@ -3479,8 +2358,6 @@ function exportPayload(allEvents, type, days) {
         answerText: e.answer_text || '',
         explanation: e.explanation || '',
         mode: e.mode || '',
-        provider: keyLabel(typeof e.key_index === 'number' ? e.key_index : -1),
-        keyIndex: e.key_index,
         confidence: typeof e.confidence === 'number' ? e.confidence : null,
         durationMs: e.duration_ms || 0,
         tokens: num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)),
@@ -3489,18 +2366,15 @@ function exportPayload(allEvents, type, days) {
         searchUsed: !!e.search_used,
         device: friendlyDeviceName(e.manufacturer, e.model) || 'unknown',
         rawDevice: [e.manufacturer, e.model].filter(Boolean).join(' ') || 'unknown',
-        android: e.android || '', appVersion: e.app_version || '', country: e.country || ''
+        android: e.android || '', appVersion: e.app_version || '', country: e.country || '',
+        platform: platformOfRecord(e)
       }));
-    // Collapse consecutive duplicates (same user re-asking the same screen
-    // within 2 minutes) so audits do not double-count one task.
     const deduped = [];
     for (const r of rows) {
       const prev = deduped[deduped.length - 1];
       if (prev && prev.installId === r.installId && prev.question === r.question &&
           prev.answerText === r.answerText &&
-          Math.abs(Date.parse(r.ts) - Date.parse(prev.ts)) < 120000) {
-        continue;
-      }
+          Math.abs(Date.parse(r.ts) - Date.parse(prev.ts)) < 120000) continue;
       deduped.push(r);
     }
     return {
@@ -3508,7 +2382,7 @@ function exportPayload(allEvents, type, days) {
       generatedAt: new Date(now).toISOString(),
       days: days || 'all',
       count: deduped.length,
-      instruction: 'Audit file for Solver answers. For EACH item: read question and options, decide the correct answer yourself, then compare with answerText/answerLetter. Report per-item verdict (correct/wrong), overall accuracy by mode/provider/subject if detectable, and list every wrong answer with the right one.',
+      instruction: 'Audit file for Solver answers. For EACH item: read question and options, decide the correct answer yourself, then compare with answerText/answerLetter. Report per-item verdict (correct/wrong), overall accuracy by mode/subject if detectable, and list every wrong answer with the right one.',
       answers: deduped
     };
   }
@@ -3528,1034 +2402,28 @@ function exportPayload(allEvents, type, days) {
   const rows = events.filter(inRange).slice().sort((a, b) => a.ts - b.ts);
   return { kind: 'all-events', generatedAt: new Date(now).toISOString(), days: days || 'all', count: rows.length, events: rows };
 }
-
 function answersCsv(payload) {
-  const head = ['ts', 'installId', 'question', 'options', 'answerLetter', 'answerText', 'explanation', 'mode', 'provider', 'confidence', 'durationMs', 'tokens', 'promptTokens', 'completionTokens', 'searchUsed', 'device', 'appVersion'];
+  const head = ['ts', 'installId', 'question', 'options', 'answerLetter', 'answerText', 'explanation', 'mode', 'confidence', 'durationMs', 'tokens', 'promptTokens', 'completionTokens', 'searchUsed', 'device', 'appVersion', 'platform'];
   const lines = [head.join(',')];
   for (const a of payload.answers) {
     lines.push([
       a.ts, a.installId, a.question, a.options.join(' | '), a.answerLetter, a.answerText,
-      a.explanation, a.mode, a.provider, a.confidence == null ? '' : a.confidence,
+      a.explanation, a.mode, a.confidence == null ? '' : a.confidence,
       a.durationMs, a.tokens, a.promptTokens, a.completionTokens, a.searchUsed ? 1 : 0,
-      a.device, a.appVersion
+      a.device, a.appVersion, a.platform
     ].map(csvCell).join(','));
   }
   return lines.join('\n');
 }
 
-function renderDashboard(s, token, queryParams) {
-  const t = s.totals;
-  const p = s.period;
-  const pt = p.totals;
-  const range = s.range || p.range;
-  const rates = p.rates || {};
-  const peaks = p.peaks || { second: {}, minute: {}, hour: {}, day: {} };
-  const f = s.funnel;
-  const ac = s.accessControl || { control: {}, bans: [] };
-  const ctl = ac.control || {};
-  const blockedVersions = ctl.blockedVersions || [];
-  const maxDay = Math.max(1, ...s.series.map(x => Math.max(x.opens, x.answers)));
-  const bars = s.series.map(x => {
-    const ho = Math.max(2, Math.round(x.opens * 100 / maxDay));
-    const ha = Math.max(2, Math.round(x.answers * 100 / maxDay));
-    return `<div class="col" title="${esc(x.day)}: запусків ${x.opens}, відповідей ${x.answers}, помилок ${x.errors}, токенів ${x.tokens}"><div class="bars"><div class="bar b-open" style="height:${ho}%"></div><div class="bar b-ans" style="height:${ha}%"></div></div><span>${esc(x.day.slice(5))}</span></div>`;
-  }).join('');
-  const funnelBar = (label, n, pctv) => `
-    <div class="frow"><span class="flabel">${label}</span>
-    <div class="ftrack"><div class="ffill" style="width:${Math.min(100, pctv)}%"></div></div>
-    <span class="fnum">${n} (${pctv}%)</span></div>`;
-  const listHtml = (items, empty) =>
-    items.length
-      ? items.map(([k, v]) => `<div class="lrow"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')
-      : `<div class="muted">${empty}</div>`;
-
-  const verLabel = v => {
-    const s = String(v || '').trim();
-    if (!s) return '—';
-    if (s === 'ios-script') return 'iOS-скрипт (стара версія)';
-    if (/^ios-/i.test(s)) return 'iOS-скрипт v' + s.slice(4);
-    return 'v' + s;
-  };
-
-  const shortRateLabel = l => {
-    const str = String(l || '');
-    if (str.includes(' ')) return str.split(' ')[1].slice(0, 5);
-    return str.slice(0, 5);
-  };
-  const rateSeries = p.rateSeries || [];
-  const maxRate = Math.max(1, ...rateSeries.map(x => Math.max(x.requests, x.users || 0, x.errors || 0)));
-  const labelEvery = Math.max(1, Math.ceil(rateSeries.length / 24));
-  const rateBars = rateSeries.map((x, i) => {
-    const hr = Math.max(0, Math.round(x.requests * 100 / maxRate));
-    const hu = Math.max(0, Math.round((x.users || 0) * 100 / maxRate));
-    const he = Math.max(0, Math.round((x.errors || 0) * 100 / maxRate));
-    const showLabel = i % labelEvery === 0 || i === rateSeries.length - 1;
-    return `<div class="col" title="${esc(x.label)} · запитів ${x.requests} (успішно ${x.success}, помилок ${x.errors}) · активних ${x.users} · токенів ${x.tokens}"><div class="bars"><div class="bar b-open" style="height:${hr}%"></div><div class="bar b-users" style="height:${hu}%"></div><div class="bar b-err" style="height:${he}%"></div></div><span>${showLabel ? esc(shortRateLabel(x.label)) : ''}</span></div>`;
-  }).join('');
-
-  const byHour = p.byHour || [];
-  const maxHour = Math.max(1, ...byHour.map(x => Math.max(x.requests, x.users || 0, x.errors || 0)));
-  const hourBars = byHour.map(x => {
-    const hr = Math.max(0, Math.round(x.requests * 100 / maxHour));
-    const hu = Math.max(0, Math.round(x.users * 100 / maxHour));
-    const he = Math.max(0, Math.round(x.errors * 100 / maxHour));
-    return `<div class="col" title="${String(x.hour).padStart(2, '0')}:00–${String(x.hour).padStart(2, '0')}:59 · запитів ${x.requests}, активних ${x.users}, помилок ${x.errors}"><div class="bars"><div class="bar b-open" style="height:${hr}%"></div><div class="bar b-users" style="height:${hu}%"></div><div class="bar b-err" style="height:${he}%"></div></div><span>${String(x.hour).padStart(2, '0')}</span></div>`;
-  }).join('');
-  const byWeekday = p.byWeekday || [];
-  const maxWeek = Math.max(1, ...byWeekday.map(x => Math.max(x.requests, x.users || 0)));
-  const weekBars = byWeekday.map(x => {
-    const hr = Math.max(0, Math.round(x.requests * 100 / maxWeek));
-    const hu = Math.max(0, Math.round((x.users || 0) * 100 / maxWeek));
-    return `<div class="col" title="${esc(x.label)} · запитів ${x.requests}, активних ${x.users}, помилок ${x.errors}"><div class="bars"><div class="bar b-open" style="height:${hr}%"></div><div class="bar b-users" style="height:${hu}%"></div></div><span>${esc(x.label)}</span></div>`;
-  }).join('');
-
-  const statusBadge = st => {
-    const map = {
-      healthy: ['Працює', '#4ADE80', 'rgba(74,222,128,.13)'],
-      exhausted: ['Вичерпано', '#F87171', 'rgba(248,113,113,.13)'],
-      failing: ['Помилки', '#FBBF24', 'rgba(251,191,36,.13)'],
-      unknown: ['Немає даних', '#94A3B8', 'rgba(148,163,184,.13)'],
-      closed: ['Закритий', '#94A3B8', 'rgba(148,163,184,.13)'],
-      service: ['Службове', '#94A3B8', 'rgba(148,163,184,.13)']
-    };
-    const [label, color, bg] = map[st] || map.unknown;
-    return `<span class="badge" style="color:${color};background:${bg};border-color:${color}44">${label}</span>`;
-  };
-
-  const providerInfo = {
-    'Groq (free)': 'Текст і картинки (Qwen 3.8 27B) + текст (GPT-OSS). Пул ключів на сервері, ротація автоматична; у кожної організації свій денний ліміт токенів.',
-    'Google Gemini (free)': 'Текст і картинки. Gemini 3.5 Flash-Lite і 3.1 Flash-Lite (по 500 запитів/день на ключ) + Gemini 3 Flash Preview (20/день).',
-    'NVIDIA NIM': 'Текст і картинки. Qwen4 35B A3B у швидкому non-thinking режимі — вибрана за живими тестами серед моделей NIM; ротація ключів і fallback автоматичні.',
-    'OpenRouter': 'Текст і картинки. Qwen4 35B A3B (основна) і DeepSeek V4.1 Flash 1214 (резервна) — дешеві vision-моделі; пул із 3 ключів, ротація автоматична.',
-    'OpenRouter Muse (free)': 'Текст і картинки. Колишній основний сервіс (акція завершилась).',
-    'Kado (free)': 'Текст і картинки. Колишній запасний сервіс, денний ліміт на кожний ключ.',
-    'Packet (free)': 'Тільки текст, колишній безкоштовний період завершився.',
-    'Vaaya (free)': 'Запасний: Gemma — картинки, DeepSeek — текст. Денний ліміт 200k токенів на акаунт.',
-    'DL.new DeepSeek (free)': 'Текст і картинки. DeepSeek v4.1 Flash, тижнева квота на ключ.',
-    'Vaaya GPT-OSS (free)': 'Запасний текстовий, спрацьовує лише при відмові Vaaya.',
-    'Старий основний шлюз': 'Колишній сервіс (zro), закритий, лишився для історії.',
-    'Службові та старі записи': 'Сценарні відповіді відео та записи до розділення провайдерів у статистиці.'
-  };
-  const providerDesc = label => providerInfo[label] || 'Інші або службові записи.';
-
-  const nowMs = Date.now();
-  const PACKET_END_MS = Date.parse('2026-12-17T00:00:00Z');
-  const visibleProviders = (s.keys || []).filter(k =>
-    k.key !== 'legacy' && k.key !== 'service' && k.key !== 'openrouter_muse' &&
-    !(k.key === 'packet' && nowMs > PACKET_END_MS));
-  const limitText = k => {
-    if (k.key === 'vaaya' || k.key === 'gptoss') return 'Ліміт 200k токенів/день на акаунт';
-    if (k.key === 'gemini') return 'Пул ключів на сервері, ротація автоматична (500 + 500 + 20 запитів/день на ключ за моделями)';
-    if (k.key === 'groq') return 'Пул ключів на сервері, ротація автоматична (100 запитів/день на ключ, спільний ліміт токенів організації)';
-    if (k.key === 'dlnew') return 'Пул ключів на сервері, тижнева квота на ключ';
-    if (k.key === 'nvidia') return 'Пул ключів NVIDIA NIM, ротація автоматична; ліміти акаунта NIM';
-    if (k.key === 'openrouter') return 'Пул ключів OpenRouter, ротація автоматична; :free моделі мають денний ліміт';
-    return '—';
-  };
-
-  const KEY_PROVIDERS_PUBLIC_JSON = Object.fromEntries(
-    Object.entries(KEY_PROVIDERS).filter(([id, pr]) => !pr.searchOnly).map(([id, pr]) => [id, { label: pr.label, hint: pr.hint || '' }])
-  );
-  const pool = s.keyPool || [];
-  const poolCounts = { ready: 0, cooldown: 0, disabled: 0 };
-  for (const k of pool) if (poolCounts[k.status] != null) poolCounts[k.status]++;
-  const cooldownLabels = {
-    quota: 'вичерпано ліміт/квоту', auth: 'ключ недійсний або заблокований', forbidden: 'тимчасова заборона (403)',
-    error: 'помилка провайдера', model: 'модель недоступна', bad_request: 'некоректний запит',
-    timeout: 'тайм-аут відповіді', network: 'помилка мережі', unparseable: 'не розібрано відповідь', bad_json: 'некоректна відповідь'
-  };
-  const poolStatusBadge = k => {
-    if (k.status === 'disabled') return '<span class="badge" style="color:#94A3B8;background:rgba(148,163,184,.13);border-color:#94A3B844">Вимкнено</span>';
-    if (k.status === 'cooldown') return '<span class="badge" style="color:#FBBF24;background:rgba(251,191,36,.13);border-color:#FBBF2444">Пауза</span>';
-    return '<span class="badge" style="color:#4ADE80;background:rgba(74,222,128,.13);border-color:#4ADE8044">Готовий</span>';
-  };
-  const poolRows = pool.map(k => `<tr>
-    <td><b>${esc(k.providerLabel)}</b><br><span class="muted">${esc(k.label || '—')} · <span class="mono">${esc(k.masked)}</span></span></td>
-    <td>${poolStatusBadge(k)}${k.status === 'cooldown' ? '<br><span class="muted">до ' + esc(fmtTime(k.cooldownUntil)) + (k.cooldownReason ? ' · ' + esc(cooldownLabels[k.cooldownReason] || k.cooldownReason) : '') + '</span>' : ''}</td>
-    <td class="num">${k.usageToday}</td>
-    <td class="muted">${esc(k.modelsText || '—')}</td>
-    <td class="num">${k.successCount} / ${k.errorCount}</td>
-    <td class="num">${(k.tokensIn + k.tokensOut).toLocaleString('uk-UA')}</td>
-    <td>${esc(fmtTime(k.lastOkTs))}</td>
-    <td class="muted">${esc(k.lastError || '—')}</td>
-    <td class="acts">
-      <button class="mini ghost" onclick="keyAction({action:'test_key',id:${k.id}})">Тест</button>
-      <button class="mini ghost" onclick="keyAction({action:'toggle_key',id:${k.id},enabled:${k.status === 'disabled' ? 'true' : 'false'}})">${k.status === 'disabled' ? 'Увімкнути' : 'Вимкнути'}</button>
-      <button class="mini ghost" onclick="keyAction({action:'reset_key',id:${k.id}})">Скинути паузу</button>
-      <button class="mini danger" onclick="if(confirm('Видалити ключ?'))keyAction({action:'delete_key',id:${k.id}})">Видалити</button>
-    </td>
-  </tr>`).join('');
-  const providerOptions = Object.entries(KEY_PROVIDERS_PUBLIC_JSON).map(([id, pr]) =>
-    `<option value="${esc(id)}">${esc(pr.label)} (${esc(id)}) — ${esc(pr.hint || '')}</option>`).join('');
-  const keyRows = visibleProviders.map(k => `<tr>
-    <td><b>${esc(k.label)}</b> ${statusBadge(k.status)}<br><span class="muted">${esc(providerDesc(k.label))}</span></td>
-    <td class="num">${k.success}</td><td class="num">${k.errors}</td>
-    <td class="num">${k.searchPct ? k.searchPct + '%' : '—'}</td>
-    <td class="num">${k.tokens.toLocaleString('uk-UA')}<br><span class="muted">${k.promptTokens.toLocaleString('uk-UA')} / ${k.completionTokens.toLocaleString('uk-UA')}</span></td>
-    <td class="muted">${esc(limitText(k))}</td>
-    <td>${esc(fmtTime(k.lastSuccessTs))}</td>
-    <td class="muted">${esc(k.lastError || '—')}</td>
-  </tr>`).join('');
-
-  const settingLabels = {
-    mode: 'Режим', bubble_dp: 'Розмір кнопки (dp)', bubble_alpha: 'Прозорість кнопки',
-    show_explanation: 'Пояснення', vibration: 'Вібрація', use_search: 'Веб-пошук (Exa)',
-    answer_display: 'Вивід відповіді', answer_hold_sec: 'Тримати відповідь (с)',
-    theme_mode: 'Тема', answer_lang: 'Мова відповіді', stealth_mode: 'Стелс-режим',
-    app_icon: 'Іконка застосунку', bubble_color: 'Колір кнопки', video_mode: 'Відеорежим'
-  };
-  const settingDistPanels = Object.entries(s.settingsDistribution || {})
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([k, vals]) => `<div><h3>${esc(settingLabels[k] || k)}</h3><div class="panel">${listHtml(topList(vals, 8), 'Немає даних')}</div></div>`)
-    .join('');
-  const settingChangeRows = (s.recentSettingChanges || []).map(c => `<tr>
-    <td>${esc(fmtTime(c.ts))}</td><td>${esc(c.userShort)}</td>
-    <td><b>${esc(settingLabels[c.key] || c.key)}</b></td><td>${esc(c.value)}</td>
-    <td class="muted">${esc(c.device)}</td>
-  </tr>`).join('');
-
-  const accessById = new Map((ac.bans || []).map(b => [b.installId, b]));
-  const bannedCount = (ac.bans || []).filter(b => b.banned).length;
-  const limitedCount = (ac.bans || []).filter(b => !b.banned && b.dailyLimit > 0).length;
-  const deviceRows = (s.perUser || []).map(u => {
-    const acc = accessById.get(u.idFull);
-    const isBanned = !!(acc && acc.banned);
-    const limit = acc && !acc.banned && acc.dailyLimit > 0 ? acc.dailyLimit : 0;
-    const status = isBanned
-      ? '<span class="badge" style="color:#FCA5A5;background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.45)">Забанено</span>' + (acc.reason ? '<br><span class="muted">' + esc(acc.reason) + '</span>' : '')
-      : limit
-        ? '<span class="badge" style="color:#FBBF24;background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.4)">Ліміт ' + limit + '/день</span>'
-        : '<span class="badge" style="color:#4ADE80;background:rgba(74,222,128,.12);border-color:rgba(74,222,128,.4)">Активна</span>';
-    const searchHay = (u.idFull + ' ' + u.idShort + ' ' + u.device + ' ' + (u.rawDevice || '') + ' ' + u.manufacturer + ' ' + u.android + ' ' + u.country + ' ' + u.appVersion).toLowerCase();
-    const platform = u.manufacturer === 'Apple' ? 'iOS' : 'Android';
-    const banBtn = isBanned
-      ? '<button class="mini ok" onclick="quickUnban(\'' + esc(u.idFull || '') + '\')">Зняти бан</button>'
-      : '<button class="mini danger" onclick="openDevice(\'' + esc(u.idShort) + '\',\'ban\')">Забанити</button>';
-    return `<tr data-status="${isBanned ? 'banned' : (limit ? 'limited' : 'active')}" data-answers="${u.answers}" data-search="${esc(searchHay)}">
-      <td><b title="${esc(u.rawDevice || '')}">${esc(u.device)}</b><br><span class="muted">${esc(platform)} ${esc(u.android)} · ${esc(verLabel(u.appVersion))} · ${esc(u.country || '—')}</span></td>
-      <td><span class="mono" title="${esc(u.idFull || '')}">${esc(u.idShort)}</span><br><button class="mini ghost" onclick="copyId('${esc(u.idFull || '')}')">копіювати ID</button></td>
-      <td>${esc(u.lastSeen)}<br><span class="muted">перший візит: ${esc(u.firstSeen)}</span></td>
-      <td class="num">${u.activeDays}</td>
-      <td class="num">${u.launches}</td>
-      <td class="num"><b>${u.answers}</b><br><span class="muted">запитів: ${u.requests || (u.answers + u.errors)}</span></td>
-      <td class="num">${u.errors}</td>
-      <td>${status}</td>
-      <td class="acts">${banBtn} <button class="mini ghost" onclick="openDevice('${esc(u.idShort)}','limit')">Ліміт</button> <button class="mini ghost" onclick="openDevice('${esc(u.idShort)}')">Деталі</button></td>
-    </tr>`;
-  }).join('');
-
-  const banRows = (ac.bans || []).map(b => `<tr>
-    <td title="${esc(b.installId)}">${esc((b.installId || '').slice(0, 8))}</td>
-    <td>${b.banned ? '<span class="badge" style="color:#FCA5A5;background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.45)">Забанено</span>' : '<span class="badge" style="color:#FBBF24;background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.4)">Ліміт</span>'}</td>
-    <td>${esc(b.reason || '—')}</td>
-    <td class="num">${b.dailyLimit ? b.dailyLimit + '/день' : '—'}</td>
-    <td>${esc(fmtTime(b.updatedAt))}</td>
-    <td>${b.banned ? '<button class="mini ok" onclick="quickUnban(\'' + esc(b.installId) + '\')">Зняти бан</button>' : ''} <button class="mini ghost" onclick="postAction({action:\'clear\',installId:\'' + esc(b.installId) + '\'})">Прибрати</button></td>
-  </tr>`).join('');
-
-  const versions = s.versions || [];
-  const versionRows = versions.map((v, i) => {
-    const ios = v.platform === 'ios' || v.version === 'ios-script' || /^ios-/i.test(v.version);
-    const isLegacyIos = v.version === 'ios-script';
-    const label = isLegacyIos
-      ? '<b>iOS-скрипт (старі версії)</b><br><span class="muted">без номера версії · 0.5.x і старіші</span>'
-      : ios
-        ? '<b>iOS-скрипт v' + esc(String(v.version).replace(/^ios-/i, '')) + '</b><br><span class="muted">Safari Userscripts</span>'
-        : '<b>Android v' + esc(v.version) + '</b><br><span class="muted">' + (v.code ? 'versionCode ' + v.code : 'versionCode невідомий') + '</span>';
-    return `<tr>
-    <td>${label} ${v.blocked ? '<span class="badge" style="color:#FCA5A5;background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.45)">Заблоковано</span>' : '<span class="badge" style="color:#4ADE80;background:rgba(74,222,128,.12);border-color:rgba(74,222,128,.4)">Доступна</span>'}</td>
-    <td class="num">${v.installs}</td><td class="num">${v.answers}</td><td class="num">${v.errors}</td>
-    <td class="muted">${esc(v.lastSeen)}</td>
-    <td>${v.blocked ? esc(fmtTime(v.blockedAt)) : '—'}</td>
-    <td><textarea id="vreason_${i}" rows="2" placeholder="свій текст для вікна блокування (необов'язково)" style="min-width:240px;width:100%;resize:vertical">${esc(v.reason || '')}</textarea></td>
-    <td class="acts"><button class="mini ${v.blocked ? 'ok' : 'danger'}" onclick="toggleVersion(${i}, ${v.blocked ? 'true' : 'false'})">${v.blocked ? 'Розблокувати' : 'Заблокувати'}</button></td>
-  </tr>`;
-  }).join('');
-
-  const topUserRows = (s.topUsers || []).map(u => `<tr>
-    <td><b title="${esc(u.rawDevice || '')}">${esc(u.device)}</b><br><span class="muted">${esc(u.country || '—')}</span></td>
-    <td class="num">${u.requests}</td><td class="num">${u.answers}</td><td class="num">${u.errors}</td>
-    <td class="num">${(u.tokens || 0).toLocaleString('uk-UA')}</td>
-    <td>${esc(u.peakHourLabel || '—')}<br><span class="muted">${u.peakHourCount || 0} запитів</span></td>
-    <td>${esc(u.lastSeen)}</td>
-    <td class="muted">${esc(verLabel(u.appVersion))}</td>
-    <td><button class="mini ghost" onclick="openDevice('${esc(u.idShort)}')">Деталі</button></td>
-  </tr>`).join('');
-
-  const eventLabels = {
-    answer_success: ['Успішні відповіді', 'Модель дала відповідь на питання'],
-    answer_error: ['Помилки відповідей', 'Запит не завершився відповіддю: збій, мережа або блокування'],
-    assistant_started: ['Запуск помічника', 'Користувач натиснув кнопку помічника'],
-    settings_snapshot: ['Знімок налаштувань', 'Технічний перелік усіх параметрів пристрою при старті'],
-    setting_change: ['Зміна налаштувань', 'Змінено один параметр: тема, режим, звук тощо'],
-    overlay_allowed: ['Дозвіл «Поверх вікон»', 'Дозволено показувати кнопку над іншими застосунками'],
-    app_open: ['Відкриття застосунку', 'Звичайний запуск застосунку'],
-    install: ['Встановлення', 'Перший запуск застосунку на пристрої'],
-    bubble_color_changed: ['Колір кнопки', 'Зміна кольору плаваючої кнопки'],
-    icon_changed: ['Іконка застосунку', 'Зміна іконки на робочому столі'],
-    prep_used: ['«Перевір себе»', 'Використано вбудований режим підготовки'],
-    stealth_changed: ['Стелс-режим', 'Увімкнення або вимкнення компактної кнопки']
-  };
-  const eventCountsSorted = Object.entries(p.eventCounts || {}).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
-  const eventTotal = eventCountsSorted.reduce((sum, [, n]) => sum + n, 0);
-  const eventRows = eventCountsSorted.map(([key, count]) => {
-    const meta = eventLabels[key] || [key, 'Інша подія'];
-    const share = eventTotal ? Math.round(count * 1000 / eventTotal) / 10 : 0;
-    return `<div class="evrow"><div><div class="evlabel">${esc(meta[0])} <span class="evkey">${esc(key)}</span></div><div class="evdesc">${esc(meta[1])}</div></div><div class="evnum">${count.toLocaleString('uk-UA')}</div><div class="evbar"><div class="evfill" style="width:${Math.min(100, share)}%"></div></div><div class="evpct">${share}%</div></div>`;
-  }).join('');
-
-  const distributionPanels = [
-    ['Пристрої (за весь час)', s.byDevice || {}, 12, 'Немає даних'],
-    ['Країни', s.byCountry || {}, 12, 'Немає даних'],
-    ['Режими (за весь час)', s.byMode || {}, 8, 'Немає даних'],
-    ['Версії Solver', s.byVersion || {}, 12, 'Немає даних'],
-    ['Android', s.byAndroid || {}, 10, 'Немає даних'],
-    ['Помилки (за весь час)', s.byError || {}, 12, 'Немає даних']
-  ].map(([title, obj, lim, empty]) =>
-    `<div class="panel"><h3>${esc(title)}</h3>${listHtml(topList(obj, lim), empty)}</div>`).join('');
-
-  const devDataJson = JSON.stringify(s.deviceDetails || []).replace(/</g, '\\u003c');
-  const usersJson = JSON.stringify((s.perUser || []).map(u => ({
-    idShort: u.idShort, idFull: u.idFull, device: u.device, rawDevice: u.rawDevice, country: u.country,
-    android: u.android, appVersion: u.appVersion, manufacturer: u.manufacturer,
-    firstSeen: u.firstSeen, lastSeen: u.lastSeen, firstTs: u.firstTs, lastTs: u.lastTs,
-    launches: u.launches, answers: u.answers, errors: u.errors, requests: u.requests, tokens: u.tokens, settings: u.settings || {}
-  }))).replace(/</g, '\\u003c');
-  const accessJson = JSON.stringify(ac.bans || []).replace(/</g, '\\u003c');
-  const versionsJson = JSON.stringify(versions).replace(/</g, '\\u003c');
-  const labelsJson = JSON.stringify(settingLabels).replace(/</g, '\\u003c');
-  const rangeJson = JSON.stringify(range).replace(/</g, '\\u003c');
-  const tokenParam = token ? `<input type="hidden" name="token" value="${esc(token)}">` : '';
-  const rangeLabel = range.allTime ? 'За весь час' : 'Обраний період';
-  const bucketLabels = { second: 'секунда', minute: 'хвилина', hour: 'година', day: 'день' };
-
-  return `<!doctype html>
-<html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Solver — статистика</title>
-<style>
-*{box-sizing:border-box}
-body{margin:0;color-scheme:dark;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#0B0E14;color:#E7ECF5;font-variant-numeric:tabular-nums}
-.topbar{position:sticky;top:0;z-index:20;background:rgba(11,14,20,.94);backdrop-filter:blur(10px);border-bottom:1px solid #1E2A44}
-.topin{max-width:1280px;margin:0 auto;padding:14px 22px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
-.mark{width:42px;height:42px;border-radius:13px;background:linear-gradient(145deg,#FF5A2E,#FF8A3D);color:#fff;display:flex;align-items:center;justify-content:center;font-size:21px;box-shadow:0 8px 20px rgba(255,90,46,.35)}
-.brand-name{font-size:17px;font-weight:800;color:#fff;line-height:1.1}
-.brand-sub{font-size:11px;color:#7C8DB0;letter-spacing:.14em;text-transform:uppercase}
-.topright{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.chip{border:1px solid #22345A;background:#101828;border-radius:999px;padding:6px 12px;font-size:12px;color:#AFC3E4;text-decoration:none}
-.chip b{color:#fff}
-a.chip:hover{border-color:#22D3EE;color:#67E8F9}
-.shell{max-width:1280px;margin:0 auto;padding:20px 22px 70px}
-.nav{display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 20px}
-.nav a{color:#9FB2D4;text-decoration:none;border:1px solid #1C2A47;background:#101828;border-radius:999px;padding:7px 14px;font-size:12.5px;font-weight:700}
-.nav a:hover{color:#67E8F9;border-color:#22D3EE}
-h1{font-size:24px;margin:4px 0 4px}
-.lede{color:#7C8DB0;font-size:13.5px;margin:0 0 18px;line-height:1.5}
-h2{font-size:13px;margin:32px 0 12px;letter-spacing:.16em;text-transform:uppercase;color:#67E8F9}
-h3{font-size:14px;margin:0 0 9px;color:#C7D5EE}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:10px}
-.card{background:#121826;border:1px solid #1E2A44;border-radius:16px;padding:15px 16px;min-width:0}
-.card .n{font-family:ui-monospace,Consolas,monospace;font-size:24px;font-weight:800;color:#fff;letter-spacing:-.5px;overflow-wrap:anywhere}
-.card .l{color:#8FA3C4;font-size:11px;margin-top:4px;text-transform:uppercase;letter-spacing:.09em}
-.card .s{color:#5F7396;font-size:11.5px;margin-top:4px;line-height:1.35}
-.panel{background:#121826;border:1px solid #1E2A44;border-radius:16px;padding:18px}
-.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px}
-.chart{display:flex;align-items:flex-end;gap:4px;height:150px;overflow-x:auto;padding-bottom:2px}
-.chart.ratechart{gap:2px}
-.chart.ratechart .col{flex:1 0 5px;min-width:5px}
-.chart.compact{height:130px}
-.col{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;min-width:0}
-.col span{font-size:9px;color:#5F7396;margin-top:5px;font-family:ui-monospace,Consolas,monospace;white-space:nowrap}
-.bars{display:flex;align-items:flex-end;gap:2px;height:118px;width:78%}
-.bar{flex:1;border-radius:3px 3px 0 0;min-height:2px}
-.b-open{background:linear-gradient(180deg,#67E8F9,#0891B2)}
-.b-ans{background:linear-gradient(180deg,#86EFAC,#16A34A)}
-.b-users{background:linear-gradient(180deg,#C4B5FD,#7C3AED)}
-.b-err{background:linear-gradient(180deg,#FCA5A5,#DC2626)}
-.frow{display:flex;align-items:center;gap:10px;margin:10px 0}
-.flabel{width:190px;font-size:13px;flex-shrink:0;color:#C7D5EE}
-.ftrack{flex:1;height:12px;background:#0D1526;border:1px solid #1C2A47;border-radius:7px;overflow:hidden}
-.ffill{height:100%;background:linear-gradient(90deg,#22D3EE,#A3E635)}
-.fnum{width:110px;font-size:12.5px;text-align:right;flex-shrink:0;font-family:ui-monospace,Consolas,monospace;color:#8FA3C4}
-.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
-.toolbar input[type=text]{flex:1;min-width:220px}
-select,input,textarea,button{font-family:inherit}
-select{background:#0D1526;border:1px solid #26334D;border-radius:10px;color:#E7ECF5;padding:8px 10px;font-size:13px}
-.tblwrap{overflow:auto;max-height:68vh;border:1px solid #1E2A44;border-radius:16px;background:#121826}
-table{border-collapse:collapse;width:100%;font-size:12.5px}
-th,td{padding:9px 10px;border-bottom:1px solid #1A2742;text-align:left;vertical-align:top}
-th{position:sticky;top:0;background:#0D1526;color:#7C8DB0;font-weight:700;white-space:nowrap;font-size:11px;text-transform:uppercase;letter-spacing:.07em;z-index:1}
-tbody tr:hover{background:rgba(34,211,238,.045)}
-td.num{font-family:ui-monospace,Consolas,monospace}
-td.acts{white-space:nowrap}
-.mono{font-family:ui-monospace,Consolas,monospace;color:#C7D5EE}
-.muted{color:#7286A8;font-size:12px}
-.badge{display:inline-block;border:1px solid;border-radius:999px;padding:2px 9px;font-size:11px;font-weight:700;vertical-align:middle;white-space:nowrap}
-.mini{border-radius:999px;padding:4px 11px;font-size:11.5px;font-weight:700;cursor:pointer;margin:2px 2px 2px 0;font-family:inherit}
-.mini.danger{background:rgba(248,113,113,.13);color:#FCA5A5;border:1px solid rgba(248,113,113,.45)}
-.mini.ok{background:rgba(74,222,128,.12);color:#86EFAC;border:1px solid rgba(74,222,128,.4)}
-.mini.ghost{background:rgba(255,255,255,.05);color:#C7D5EE;border:1px solid #2A3B5F}
-.mini:hover{filter:brightness(1.25)}
-input,textarea{background:#0D1526;border:1px solid #26334D;border-radius:10px;color:#E7ECF5;padding:8px 10px;font-size:13px;font-family:inherit}
-input:focus,textarea:focus{outline:2px solid rgba(34,211,238,.5);border-color:#22D3EE}
-.btn{background:#22D3EE;color:#04202B;border:none;border-radius:11px;padding:10px 16px;font-size:13px;font-weight:800;cursor:pointer;font-family:inherit}
-.btn:hover{background:#67E8F9}
-.btn.ghost{background:transparent;color:#C7D5EE;border:1px solid #2A3B5F}
-.btn.danger{background:#DC2626;color:#fff}
-.btn.danger:hover{background:#EF4444}
-.acform{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}
-.acform label{font-size:12px;color:#8FA3C4;font-weight:600}
-.note{background:rgba(251,191,36,.07);border:1px solid rgba(251,191,36,.3);color:#FDE68A;border-radius:14px;padding:12px 16px;font-size:13px;line-height:1.55;margin-top:12px}
-.alert{background:rgba(220,38,38,.14);border:1px solid rgba(248,113,113,.55);color:#FECACA;border-radius:14px;padding:14px 16px;font-size:13.5px;line-height:1.55;margin:0 0 12px}
-.rangebar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 16px;padding:14px 16px}
-.rangebar label{font-size:12px;color:#8FA3C4;font-weight:600}
-.rangebar input[type=datetime-local]{color-scheme:dark}
-.presets{display:flex;gap:4px;flex-wrap:wrap}
-.lrow{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid #1A2742;font-size:13px}
-.lrow b{font-family:ui-monospace,Consolas,monospace;color:#67E8F9;text-align:right}
-.evrow{display:grid;grid-template-columns:minmax(0,1fr) auto 130px 58px;gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid #1A2742}
-.evrow:last-child{border-bottom:none}
-.evlabel{font-size:13.5px;font-weight:700;color:#E7ECF5}
-.evkey{font-family:ui-monospace,Consolas,monospace;font-size:10.5px;font-weight:500;color:#5F7396;margin-left:6px}
-.evdesc{font-size:11.5px;color:#7C8DB0;margin-top:2px;line-height:1.35}
-.evnum{font-family:ui-monospace,Consolas,monospace;font-size:14px;font-weight:800;color:#67E8F9;text-align:right;white-space:nowrap}
-.evbar{height:8px;background:#0D1526;border:1px solid #1C2A47;border-radius:999px;overflow:hidden}
-.evfill{height:100%;background:linear-gradient(90deg,#22D3EE,#A3E635);border-radius:999px;min-width:2px}
-.evpct{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#8FA3C4;text-align:right}
-.modalback{position:fixed;inset:0;background:rgba(3,5,9,.68);z-index:50;display:flex;align-items:flex-start;justify-content:center;overflow-y:auto;padding:26px 14px}
-.modal{background:#121826;border:1px solid #2A3B5F;border-radius:20px;width:min(760px,100%);padding:20px;box-shadow:0 26px 70px rgba(0,0,0,.6)}
-.modal-head{display:flex;align-items:flex-start;gap:12px;margin-bottom:6px}
-.modal-title{font-size:19px;font-weight:800;color:#fff}
-.iconbtn{margin-left:auto;width:34px;height:34px;border-radius:50%;border:1px solid #2A3B5F;background:#0D1526;color:#C7D5EE;font-size:15px;cursor:pointer;flex:0 0 34px}
-.mactions{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
-.mform{display:none;background:#0D1526;border:1px solid #26334D;border-radius:14px;padding:13px;margin:10px 0}
-.mform.open{display:block}
-.mform textarea,.mform input{width:100%;margin:8px 0}
-.timeline{margin-top:14px;display:flex;flex-direction:column;gap:8px}
-.tlev{display:flex;flex-direction:column;gap:5px;background:#0D1526;border:1px solid #1A2742;border-radius:13px;padding:11px 13px}
-.tlev-head{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
-.tlev-time{font-size:11px;color:#7C8DB0;font-family:ui-monospace,Consolas,monospace}
-.qa-q{font-weight:700;color:#E7ECF5;margin-bottom:5px}
-.qa-opt{padding:5px 9px;border:1px solid #1C2A47;border-radius:9px;margin:4px 0;background:#0B1220;color:#AFC3E4}
-.qa-opt.chosen{border-color:#22C55E;color:#BBF7D0;background:rgba(34,197,94,.10);font-weight:700}
-.qa-letter{font-family:ui-monospace,Consolas,monospace;color:#67E8F9;font-weight:800}
-.qa-opt.chosen .qa-letter{color:#4ADE80}
-.qa-ans{margin-top:6px;font-weight:800;color:#4ADE80}
-.setchip{display:inline-block;border:1px solid #22345A;background:#0D1526;border-radius:999px;padding:4px 10px;font-size:11.5px;color:#AFC3E4;margin:0 5px 6px 0}
-.setchip b{color:#fff}
-#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:rgba(13,21,38,.96);border:1px solid #2A3B5F;color:#E7ECF5;border-radius:999px;padding:11px 20px;font-size:13.5px;font-weight:700;z-index:80;display:none;box-shadow:0 14px 36px rgba(0,0,0,.5)}
-details>summary{cursor:pointer;color:#67E8F9;font-weight:700;font-size:13px;letter-spacing:.05em}
-@media(max-width:760px){.shell,.topin{padding-left:14px;padding-right:14px}.flabel{width:120px}.evrow{grid-template-columns:minmax(0,1fr) auto 50px}.evbar{display:none}}
-</style></head><body>
-<header class="topbar"><div class="topin">
-  <div class="mark">★</div>
-  <div><div class="brand-name">Solver</div><div class="brand-sub">статистика власника</div></div>
-  <div class="topright">
-    <span class="chip">Android <b>${s.platform.android}</b></span>
-    <span class="chip">iOS <b>${s.platform.ios}</b></span>
-    <span class="chip">Оновлено <b>${esc(fmtTime(Date.parse(s.generatedAt)))}</b></span>
-    <a class="chip" href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=json">Експорт JSON</a>
-    <a class="chip" href="/api/export?token=${encodeURIComponent(token)}&amp;type=answers&amp;format=csv">Експорт CSV</a>
-  </div>
-</div></header>
-
-<div class="shell">
-  <h1>Огляд</h1>
-  <p class="lede">Статистика тільки реальних користувачів: службові/тестові пристрої (телефон власника, емулятори, браузерні тести) не записуються й не показуються. Пристрої, які лише відкрили застосунок і не зробили жодної дії, також приховані — щойно з'явиться дія (запуск помічника, відповідь, тощо), пристрій повернеться в статистику. Час — за Києвом.</p>
-
-  <form class="panel rangebar" onsubmit="return applyRangeForm(event)">
-    ${tokenParam}
-    <label>Період</label>
-    <div class="presets">
-      <button type="button" class="mini ghost" onclick="setPreset(15*60*1000)">15 хв</button>
-      <button type="button" class="mini ghost" onclick="setPreset(60*60*1000)">1 год</button>
-      <button type="button" class="mini ghost" onclick="setPreset(6*3600*1000)">6 год</button>
-      <button type="button" class="mini ghost" onclick="setPreset(24*3600*1000)">24 год</button>
-      <button type="button" class="mini ghost" onclick="setPreset(7*86400000)">7 днів</button>
-      <button type="button" class="mini ghost" onclick="setPreset(30*86400000)">30 днів</button>
-      <button type="button" class="mini ghost" onclick="setPreset(0)">За весь час</button>
-    </div>
-    <label>Від</label><input id="rangeFromLocal" type="datetime-local" step="1">
-    <label>До</label><input id="rangeToLocal" type="datetime-local" step="1">
-    <label>Крок</label>
-    <select id="rangeBucket">
-      <option value="auto">Авто</option>
-      <option value="second">Секунда</option>
-      <option value="minute">Хвилина</option>
-      <option value="hour">Година</option>
-      <option value="day">День</option>
-    </select>
-    <button class="btn" type="submit">Показати</button>
-    <span class="muted">${esc(range.label)} · крок: ${esc(bucketLabels[range.bucket] || range.bucket)}${range.bucketCoerced ? ' (авто-укрупнено)' : ''}</span>
-  </form>
-
-  <nav class="nav">
-    <a href="#overview">Огляд</a>
-    <a href="#events">Події</a>
-    <a href="#speed">Швидкість</a>
-    <a href="#activity">Активність</a>
-    <a href="#devices">Пристрої</a>
-    <a href="#access">Доступ</a>
-    <a href="#versions">Версії</a>
-    <a href="#keypool">Ключі</a>
-    <a href="#providers">Сервіси</a>
-    <a href="#details">Налаштування</a>
-  </nav>
-
-  <div class="cards" id="overview">
-    <div class="card"><div class="n">${pt.requests.toLocaleString('uk-UA')}</div><div class="l">Запитів за період</div><div class="s">відповідей: ${pt.answers} · помилок: ${pt.errors} (${pt.errorRatePct}%)</div></div>
-    <div class="card"><div class="n">${pt.activeUsers}</div><div class="l">Активних користувачів</div><div class="s">нових: ${pt.installsNew} · всього: ${t.installs} (сьогодні +${t.newToday})</div></div>
-    <div class="card"><div class="n">${pt.tokensTotal.toLocaleString('uk-UA')}</div><div class="l">Токенів за період</div><div class="s">~${pt.avgTokensPerRequest}/відповідь · пошук: ${pt.searchPct}%</div></div>
-    <div class="card"><div class="n">${fmtDur(pt.medianDurationMs)}</div><div class="l">Медіанна відповідь</div><div class="s">середня: ${fmtDur(pt.avgDurationMs)} · p95: ${fmtDur(pt.p95DurationMs)}</div></div>
-    <div class="card"><div class="n">${rates.perMinute}/хв</div><div class="l">Середня швидкість</div><div class="s">${rates.perSecond}/с · ${rates.perHour}/год · ${rates.perDay}/день</div></div>
-    <div class="card"><div class="n">${t.answers.toLocaleString('uk-UA')}</div><div class="l">Відповідей за весь час</div><div class="s">помилок: ${t.errors} · запусків: ${t.launches.toLocaleString('uk-UA')}</div></div>
-    <div class="card"><div class="n">${bannedCount}</div><div class="l">Забанено установок</div><div class="s">з денним лімітом: ${limitedCount}</div></div>
-  </div>
-
-  <h2 id="speed">Швидкість і пікові навантаження</h2>
-  <div class="grid2">
-    <div class="panel">
-      <h3>Середня інтенсивність за період</h3>
-      <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr))">
-        <div class="card"><div class="n">${rates.perSecond}</div><div class="l">Запитів / секунду</div></div>
-        <div class="card"><div class="n">${rates.perMinute}</div><div class="l">Запитів / хвилину</div></div>
-        <div class="card"><div class="n">${rates.perHour}</div><div class="l">Запитів / годину</div></div>
-        <div class="card"><div class="n">${rates.perDay}</div><div class="l">Запитів / день</div></div>
-      </div>
-      <div class="muted" style="margin-top:10px">Період: ${esc(range.label)} · тривалість: ${Math.round((range.toMs - range.fromMs) / 60000)} хв. У середньому на активного користувача: ${pt.avgRequestsPerActiveUser} запитів.</div>
-    </div>
-    <div class="panel">
-      <h3>Пікові значення</h3>
-      <div class="lrow"><span>Максимум за секунду</span><b>${peaks.second.count || 0}${peaks.second.count ? ' · ' + esc(fmtTime(peaks.second.ts)) : ''}</b></div>
-      <div class="lrow"><span>Максимум за хвилину</span><b>${peaks.minute.count || 0}${peaks.minute.count ? ' · ' + esc(fmtTime(peaks.minute.ts)) : ''}</b></div>
-      <div class="lrow"><span>Максимум за годину</span><b>${peaks.hour.count || 0}${peaks.hour.count ? ' · ' + esc(fmtTime(peaks.hour.ts)) : ''}</b></div>
-      <div class="lrow"><span>Максимум за день</span><b>${peaks.day.count || 0}${peaks.day.count ? ' · ' + esc(fmtTime(peaks.day.ts)) : ''}</b></div>
-      <div class="lrow"><span>Середній час відповіді (всі)</span><b>${fmtDur(t.avgDurationMs)} · p95 ${fmtDur(t.p95DurationMs)}</b></div>
-      <div class="lrow"><span>Середня впевненість</span><b>${Math.round((t.avgConfidence || 0) * 100)}%</b></div>
-      <div class="lrow"><span>Пошук Exa використано</span><b>${t.searchUsedTotal} (${t.searchUsedPct}%)</b></div>
-    </div>
-  </div>
-
-  <div class="panel" style="margin-top:14px">
-    <h3>Динаміка запитів за період (крок: ${esc(bucketLabels[range.bucket] || range.bucket)})</h3>
-    <div class="chart ratechart">${rateBars || '<div class="muted">Немає даних за період</div>'}</div>
-    <div class="muted" style="margin-top:6px"><span style="color:#67E8F9">■</span> запити · <span style="color:#C4B5FD">■</span> активні користувачі · <span style="color:#FCA5A5">■</span> помилки. Наведи курсор — точний час і цифри.</div>
-  </div>
-
-  <h2 id="activity">Активність за годинами та днями тижня</h2>
-  <div class="grid2">
-    <div class="panel">
-      <h3>За годинами (Київ)</h3>
-      <div class="chart compact">${hourBars}</div>
-      <div class="muted" style="margin-top:6px">Сині — запити, фіолетові — активні користувачі, червоні — помилки.</div>
-    </div>
-    <div class="panel">
-      <h3>За днями тижня</h3>
-      <div class="chart compact">${weekBars}</div>
-      <div class="muted" style="margin-top:6px">Кількість запитів і активних користувачів у вибраному періоді.</div>
-    </div>
-  </div>
-
-  <h2 id="events">Події за період</h2>
-  <div class="panel">
-    <div class="muted" style="line-height:1.55;margin-bottom:8px">Що робили користувачі за вибраний період (${esc(range.label)}). Показано людські назви подій, кількість і частку від усіх ${eventTotal.toLocaleString('uk-UA')} подій періоду.</div>
-    ${eventRows || '<div class="muted">За вибраний період подій немає</div>'}
-  </div>
-
-  <h2>Найактивніші користувачі за період</h2>
-  <div class="tblwrap" style="max-height:42vh"><table>
-    <thead><tr><th>Пристрій</th><th>Запити</th><th>Відповіді</th><th>Помилки</th><th>Токени</th><th>Піковий час</th><th>Остання активність</th><th>Версія</th><th></th></tr></thead>
-    <tbody>${topUserRows || '<tr><td colspan="9" class="muted">За вибраний період запитів немає</td></tr>'}</tbody>
-  </table></div>
-
-  <h2>Інші розподіли</h2>
-  <div class="grid2">${distributionPanels}</div>
-
-  <h2>Загальна динаміка за 14 днів</h2>
-  <div class="grid2">
-    <div class="panel"><div class="chart">${bars}</div>
-    <div class="muted" style="margin-top:8px"><span style="color:#67E8F9">■</span> запуски · <span style="color:#86EFAC">■</span> відповіді. Наведи курсор на стовпчик — цифри дня.</div></div>
-    <div class="panel">
-      <h3>Від встановлення до першої відповіді</h3>
-      ${funnelBar('Встановили', f.installs, 100)}
-      ${funnelBar('Дозволили поверх вікон (Android)', f.overlay, f.overlayPct)}
-      ${funnelBar('Запустили помічника', f.started, f.startedPct)}
-      ${funnelBar('Отримали відповідь', f.answered, f.answeredPct)}
-      <div class="muted" style="margin-top:8px">Повернення: на 2-й день лишаються ${s.retention.d1Pct}% (з ${s.retention.d1Base}), на 7-й — ${s.retention.d7Pct}% (з ${s.retention.d7Base}).</div>
-    </div>
-  </div>
-
-  <h2 id="devices">Пристрої</h2>
-  <div class="toolbar">
-    <input type="text" id="devSearch" placeholder="Пошук: модель, ID, країна, версія…">
-    <select id="devFilter">
-      <option value="all" selected>Усі активні пристрої</option>
-      <option value="active">Активні</option>
-      <option value="banned">Забанені</option>
-      <option value="limited">З лімітом</option>
-      <option value="noanswers">Без відповідей</option>
-    </select>
-    <span class="muted" id="devCount"></span>
-  </div>
-  <div class="tblwrap"><table id="devTable">
-  <thead><tr><th>Пристрій</th><th>Установка</th><th>Останній візит / перший візит</th><th>Днів</th><th>Запусків</th><th>Відповідей</th><th>Помилок</th><th>Статус</th><th>Дії</th></tr></thead>
-  <tbody>${deviceRows || '<tr data-empty="1"><td colspan="9" class="muted">Поки порожньо</td></tr>'}</tbody>
-  </table></div>
-  <div class="muted" style="margin-top:8px">Показані лише пристрої з реальною дією (запуск помічника, відповідь, «Перевір себе», зміна налаштувань тощо). Час у форматі ДД.ММ.РРРР ГГ:ХХ:СС за Києвом.</div>
-
-  <h2 id="access">Керування доступом</h2>
-  <div class="panel">
-    ${ctl.killSwitch ? '<div class="alert"><b>АВАРІЙНА ЗУПИНКА УВІМКНЕНА.</b> Застосунок і iOS-скрипт отримують блокування через /api/config і не показують відповіді.</div>' : ''}
-    <div class="muted" style="line-height:1.55;margin-bottom:6px">Поточний стан: мінімальна версія — <b style="color:#67E8F9">${esc(ctl.minVersionCode || 1)}</b> (versionCode), аварійна зупинка — <b style="color:${ctl.killSwitch ? '#FCA5A5' : '#4ADE80'}">${ctl.killSwitch ? 'УВІМКНЕНО (усі версії)' : 'вимкнено'}</b>, забанено установок: <b style="color:#67E8F9">${bannedCount}</b>.</div>
-    <div class="acform">
-      <label>Мін. versionCode</label>
-      <input id="acMinVersion" type="number" min="1" value="${esc(ctl.minVersionCode || 1)}" style="width:110px">
-      <button class="btn" onclick="postAction({action:'set_min_version', minVersionCode: parseInt(document.getElementById('acMinVersion').value,10)||1})">Зберегти мінімальну версію</button>
-      <button class="btn ${ctl.killSwitch ? 'ghost' : 'danger'}" onclick="if(confirm('${ctl.killSwitch ? 'Вимкнути аварійну зупинку?' : 'УВІМКНУТИ аварійну зупинку для ВСІХ версій? Це миттєво заблокує відповіді на сервері.'}')) postAction({action:'set_kill_switch', enabled:${ctl.killSwitch ? 'false' : 'true'}})">${ctl.killSwitch ? 'Вимкнути аварійну зупинку' : 'УВІМКНУТИ аварійну зупинку для ВСІХ'}</button>
-    </div>
-    <div class="note" style="margin-top:4px">Solver працює лише на власних API-ключах користувачів. Публічні <span class="mono">/api/llm</span>, <span class="mono">/api/search</span> та iOS-шлюз вимкнені (410): ключі з пулу залишаються в D1 для майбутніх експериментів, але назовні не віддаються. Kill switch і блокування версій далі діють через <span class="mono">/api/config</span>.</div>
-    <div class="acform">
-      <label>Повідомлення користувачам</label>
-      <input id="acMessage" type="text" placeholder="Необовʼязкове повідомлення при блокуванні/оновленні" value="${esc(ctl.message || '')}" style="flex:1;min-width:260px">
-      <button class="btn ghost" onclick="postAction({action:'set_message', message: document.getElementById('acMessage').value})">Зберегти повідомлення</button>
-    </div>
-    <h3 style="margin-top:16px">Забанені та обмежені установки</h3>
-    <div class="scroll" style="overflow-x:auto"><table>
-    <thead><tr><th>Установка</th><th>Статус</th><th>Причина</th><th>Ліміт</th><th>Оновлено</th><th>Дії</th></tr></thead>
-    <tbody>${banRows || '<tr><td colspan="6" class="muted">Немає забанених чи обмежених установок</td></tr>'}</tbody>
-    </table></div>
-  </div>
-
-  <h2 id="versions">Версії застосунку</h2>
-  <div class="panel">
-    <div class="muted" style="line-height:1.55;margin-bottom:8px">Виберіть із наявних версій, яку саме заблокувати (не вводячи назву вручну). Заблокована версія отримує повідомлення; інші версії працюють далі. У полі <b>«Текст блокування»</b> можна написати власний текст (необов'язково) — тоді користувач побачить у вікні блокування саме його, без стандартного шаблону й без «Причина:». Порожнє поле — стандартне повідомлення. <b>Android:</b> версії 1.2.2+ блокуються через <span class="mono">/api/config</span> і сервер; дуже старі (1.2.1 і нижче) не звертаються до нашого API — сервер лише прибирає їхні події зі статистики, тож їх треба оновлювати або відкликати старі ключі. <b>iOS Safari:</b> рядок «iOS-скрипт (старі версії)» — це всі старі скрипти (0.5.x і раніше), які не передають свою версію; заблокуйте його (за бажанням зі своїм текстом), щоб змусити користувачів перевстановити актуальний скрипт. Нові скрипти 0.6.0+ передають версію й з'являються окремим рядком — його можна заблокувати так само.</div>
-    <div style="overflow-x:auto"><table>
-    <thead><tr><th>Версія</th><th>Пристроїв</th><th>Відповідей</th><th>Помилок</th><th>Остання активність</th><th>Заблоковано</th><th>Текст блокування</th><th></th></tr></thead>
-    <tbody>${versionRows || '<tr><td colspan="8" class="muted">Версій поки немає</td></tr>'}</tbody>
-    </table></div>
-  </div>
-
-  <h2 id="keypool">Ключі сервісів (архів, публічно не використовуються)</h2>
-  <div class="panel">
-    <div class="muted" style="line-height:1.55;margin-bottom:8px">Ключі зберігаються в базі Cloudflare і підставляються у відповіді без оновлення застосунку. <b>Пауза</b> — це автоматичний cooldown після ліміту/помилки, а не ручне вимкнення; після закінчення часу ключ знову доступний. Кнопка «Перевірити всі ключі» робить живий тест кожного ключа зараз. Якщо ключ вичерпав ліміт — запит автоматично переходить на наступний.</div>
-    <div class="acform">
-      <span class="chip">Готові: <b>${poolCounts.ready}</b></span>
-      <span class="chip">На паузі: <b>${poolCounts.cooldown}</b></span>
-      <span class="chip">Вимкнені: <b>${poolCounts.disabled}</b></span>
-      <button class="btn" onclick="testAllKeys()">Перевірити всі ключі</button>
-      <button class="btn ghost" onclick="if(confirm('Скинути паузи всіх ключів?')) keyAction({action:'reset_all_keys'})">Скинути всі паузи</button>
-    </div>
-    <div class="acform">
-      <label>Провайдер</label>
-      <select id="keyProvider">${providerOptions}</select>
-      <label>Підпис</label>
-      <input id="keyLabel" type="text" placeholder="напр. акаунт 3" style="width:150px">
-      <label>Ключ</label>
-      <input id="keyValue" type="text" placeholder="вставте ключ" style="flex:1;min-width:260px">
-      <button class="btn" onclick="addKey()">Додати ключ</button>
-    </div>
-    <div id="keyTests" class="panel" style="display:none;margin:10px 0;background:#0D1526"></div>
-    <div style="overflow-x:auto"><table>
-    <thead><tr><th>Провайдер / ключ</th><th>Стан</th><th>Запитів сьогодні</th><th>Моделі</th><th>Успіх / помилки</th><th>Токени</th><th>Останній успіх</th><th>Остання помилка</th><th>Дії</th></tr></thead>
-    <tbody>${poolRows || '<tr><td colspan="9" class="muted">Ключів ще немає — додайте перший ключ вище</td></tr>'}</tbody>
-    </table></div>
-    <div class="note"><b>Архів:</b> ключі можна додавати/перевіряти для майбутнього, але публічні endpoint-и відповідей вимкнені. «Тест» перевіряє один ключ зараз, «Перевірити всі ключі» — усі одразу. «Скинути паузу» прибирає cooldown, «Видалити» прибирає ключ із пулу. Ключі показуються замаскованими.</div>
-  </div>
-
-  <h2 id="password">Пароль для входу на сайт</h2>
-  <div class="panel">
-    <div class="muted" style="line-height:1.55;margin-bottom:8px">Сторінка <span class="mono">/admin</span> закрита паролем, щоб зайві люди не бачили статистику. Відомий адмін-токен із посилання <span class="mono">?token=…</span> завжди працює як майстер-ключ. Якщо пароль стерти (порожнє поле) — сайт знову відкриватиметься без пароля.</div>
-    <div class="acform">
-      <label>Пароль</label>
-      <input id="sitePass" type="text" placeholder="новий пароль" value="" style="width:220px">
-      <button class="btn" onclick="saveSitePass()">Зберегти пароль</button>
-      <button class="btn ghost" onclick="clearSitePass()">Прибрати пароль (вхід без пароля)</button>
-      <span class="muted">Стан: ${ctl.sitePasswordConfigured ? 'пароль увімкнено' : 'пароль вимкнено'}</span>
-    </div>
-  </div>
-
-  <h2 id="providers">Сервіси відповідей</h2>
-  <div class="panel" style="overflow-x:auto"><table>
-  <thead><tr><th>Сервіс</th><th>Відповідей</th><th>Помилок</th><th>Пошук %</th><th>Токени (усього / запит / відповідь моделі)</th><th>Ліміт / залишок</th><th>Остання успішна</th><th>Остання помилка</th></tr></thead>
-  <tbody>${keyRows || '<tr><td colspan="8" class="muted">Поки немає даних</td></tr>'}</tbody>
-  </table>
-  <div class="note"><b>Як це читати:</b> кожен рядок — один активний сервіс, у порядку ланцюжка. Закриті сервіси й службові записи прибрані. Колонка «Ліміт / залишок» показує все, що провайдер віддає через API; де API залишок не показує — так і написано, а стан видно за останніми успіхами та помилками.</div>
-  </div>
-
-  <h2 id="details">Налаштування та зміни</h2>
-  <details class="panel">
-    <summary>Показати розподіл налаштувань і останні зміни</summary>
-    <div class="grid2" style="margin-top:14px">${settingDistPanels || '<div class="panel muted">Поки немає даних</div>'}</div>
-    <h3 style="margin-top:18px">Останні зміни налаштувань</h3>
-    <div class="scroll" style="overflow-x:auto"><table>
-    <thead><tr><th>Час</th><th>Установка</th><th>Налаштування</th><th>Нове значення</th><th>Пристрій</th></tr></thead>
-    <tbody>${settingChangeRows || '<tr><td colspan="5" class="muted">Змін поки не зафіксовано</td></tr>'}</tbody>
-    </table></div>
-  </details>
-</div>
-
-<div id="devModal" class="modalback" style="display:none">
-  <div class="modal">
-    <div class="modal-head">
-      <div>
-        <div id="mTitle" class="modal-title"></div>
-        <div id="mSub" class="muted"></div>
-      </div>
-      <button class="iconbtn" onclick="closeModal()">✕</button>
-    </div>
-    <div id="mStatus"></div>
-    <div class="mactions" id="mActions"></div>
-    <div id="mBanForm" class="mform">
-      <b>Причина бана</b> <span class="muted">(покажеться користувачу на екрані блокування)</span>
-      <textarea id="banReason" rows="2" placeholder="наприклад: поширення ключа / спам запитами"></textarea>
-      <div style="display:flex;gap:8px"><button class="btn danger" onclick="submitBan()">Забанити установку</button><button class="btn ghost" onclick="hideForms()">Скасувати</button></div>
-    </div>
-    <div id="mLimitForm" class="mform">
-      <b>Ліміт відповідей на день</b> <span class="muted">(0 — без ліміту)</span>
-      <input id="limitInput" type="number" min="0" placeholder="0">
-      <div style="display:flex;gap:8px"><button class="btn" onclick="submitLimit()">Зберегти ліміт</button><button class="btn ghost" onclick="hideForms()">Скасувати</button></div>
-    </div>
-    <div id="mMeta" class="muted" style="line-height:1.6"></div>
-    <div id="mSettings" style="margin-top:8px"></div>
-    <h3 style="margin-top:16px">Хронологія пристрою</h3>
-    <div id="mTimeline" class="timeline"></div>
-  </div>
-</div>
-<div id="toast"></div>
-
-<script type="application/json" id="devdata">${devDataJson}</script>
-<script type="application/json" id="usersdata">${usersJson}</script>
-<script type="application/json" id="accessdata">${accessJson}</script>
-<script type="application/json" id="versionsdata">${versionsJson}</script>
-<script type="application/json" id="rangedata">${rangeJson}</script>
-<script>
-const ADMIN_TOKEN = ${JSON.stringify(token)};
-const KEY_PROVIDERS_PUBLIC = ${JSON.stringify(KEY_PROVIDERS_PUBLIC_JSON)};
-const SETTING_LABELS = ${labelsJson};
-const DEVICES = JSON.parse(document.getElementById('devdata').textContent || '[]');
-const USERS = JSON.parse(document.getElementById('usersdata').textContent || '[]');
-const ACCESS_LIST = JSON.parse(document.getElementById('accessdata').textContent || '[]');
-const VERSIONS_LIST = JSON.parse(document.getElementById('versionsdata').textContent || '[]');
-const RANGE = JSON.parse(document.getElementById('rangedata').textContent || '{}');
-const ACCESS_MAP = {};
-ACCESS_LIST.forEach(function (b) { ACCESS_MAP[b.installId] = b; });
-const KIND_COLORS = { 'Запуск': '#22D3EE', 'Помічник': '#A3E635', 'Дозвіл': '#A78BFA', 'Відповідь': '#4ADE80', 'Помилка': '#F87171', 'Налаштування': '#FBBF24', 'Перевір себе': '#F472B6' };
-let currentFullId = null;
-
-function esc(s) {
-  return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
-    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
-  });
-}
-function norm(s) { return String(s || '').trim().toLowerCase(); }
-function verLabel(v) {
-  var s = String(v || '').trim();
-  if (!s) return '—';
-  if (s === 'ios-script') return 'iOS-скрипт (стара версія)';
-  if (/^ios-/i.test(s)) return 'iOS-скрипт v' + s.slice(4);
-  return 'v' + s;
-}
-function pad2(n) { return (n < 10 ? '0' : '') + n; }
-function fmtTs(ts) {
-  if (!ts) return '—';
-  try {
-    return new Intl.DateTimeFormat('uk-UA', {
-      timeZone: 'Europe/Kyiv', year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, hourCycle: 'h23'
-    }).format(new Date(ts)).replace(',', '');
-  } catch (e) {
-    var d = new Date(ts);
-    return pad2(d.getDate()) + '.' + pad2(d.getMonth() + 1) + '.' + d.getFullYear() + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
-  }
-}
-function toLocalInput(ms) {
-  var d = new Date(ms);
-  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + 'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
-}
-function initRange() {
-  var f = document.getElementById('rangeFromLocal');
-  var t = document.getElementById('rangeToLocal');
-  if (f && RANGE.fromMs) f.value = toLocalInput(RANGE.fromMs);
-  if (t && RANGE.toMs) t.value = toLocalInput(RANGE.toMs);
-  var b = document.getElementById('rangeBucket');
-  if (b && RANGE.bucket) b.value = RANGE.bucket;
-}
-function setPreset(ms) {
-  var params = new URLSearchParams(location.search);
-  if (ms === 0) { params.delete('from'); params.delete('to'); }
-  else { var to = Date.now(); params.set('from', new Date(to - ms).toISOString()); params.set('to', new Date(to).toISOString()); }
-  var b = document.getElementById('rangeBucket');
-  if (b && b.value) params.set('bucket', b.value); else params.delete('bucket');
-  location.search = params.toString();
-}
-function applyRangeForm(ev) {
-  if (ev) ev.preventDefault();
-  var params = new URLSearchParams(location.search);
-  var f = document.getElementById('rangeFromLocal').value;
-  var t = document.getElementById('rangeToLocal').value;
-  if (f) params.set('from', new Date(f).toISOString()); else params.delete('from');
-  if (t) params.set('to', new Date(t).toISOString()); else params.delete('to');
-  var b = document.getElementById('rangeBucket').value;
-  if (b) params.set('bucket', b); else params.delete('bucket');
-  location.search = params.toString();
-  return false;
-}
-
-let toastTimer = null;
-function toast(msg) {
-  var el = document.getElementById('toast');
-  el.textContent = msg;
-  el.style.display = 'block';
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(function () { el.style.display = 'none'; }, 3200);
-}
-async function postAction(payload) {
-  try {
-    const resp = await fetch('/api/admin/control?token=' + encodeURIComponent(ADMIN_TOKEN), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    const data = await resp.json().catch(function () { return {}; });
-    if (!resp.ok) { toast('Помилка: ' + (data.error || resp.status)); return; }
-    toast('Збережено');
-    setTimeout(function () { location.reload(); }, 650);
-  } catch (e) { toast('Помилка мережі: ' + e); }
-}
-function copyId(id) {
-  if (!id) return;
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(id).then(function () { toast('ID скопійовано'); }, function () { toast(id); });
-  } else { toast(id); }
-}
-function quickUnban(id) { postAction({ action: 'unban', installId: id }); }
-async function adminPost(payload) {
-  try {
-    const resp = await fetch('/api/admin/control?token=' + encodeURIComponent(ADMIN_TOKEN), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    const data = await resp.json().catch(function () { return {}; });
-    return { ok: resp.ok, data: data };
-  } catch (e) { return { ok: false, data: { error: 'Помилка мережі: ' + e } }; }
-}
-function renderKeyTests(tests) {
-  var box = document.getElementById('keyTests');
-  if (!box) return;
-  box.style.display = 'block';
-  if (!tests || !tests.length) { box.innerHTML = '<div class="muted">Немає ключів для перевірки</div>'; return; }
-  var rows = tests.map(function (t) {
-    var tr = t.test || {};
-    var ok = !!tr.ok;
-    return '<tr><td><b>' + esc(t.providerLabel || t.provider) + '</b><br><span class="muted">' + esc(t.label || '') + ' · <span class="mono">' + esc(t.masked || '') + '</span></span></td>' +
-      '<td><span class="badge" style="color:' + (ok ? '#4ADE80' : '#FCA5A5') + ';background:' + (ok ? 'rgba(74,222,128,.13)' : 'rgba(248,113,113,.13)') + ';border-color:' + (ok ? '#4ADE8044' : '#FCA5A544') + '">' + (ok ? 'Працює' : 'Не працює') + '</span></td>' +
-      '<td class="num">' + esc(tr.status || 0) + ' · ' + esc(tr.ms || 0) + ' мс</td><td class="muted">' + esc(tr.detail || '') + '</td></tr>';
-  }).join('');
-  box.innerHTML = '<h3>Результат живої перевірки ключів (' + new Date().toLocaleTimeString('uk-UA') + ')</h3><div style="overflow-x:auto"><table><thead><tr><th>Ключ</th><th>Результат</th><th>Відповідь</th><th>Деталі</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
-}
-async function testAllKeys() {
-  var box = document.getElementById('keyTests');
-  if (box) { box.style.display = 'block'; box.innerHTML = '<div class="muted">Перевіряю всі ключі…</div>'; }
-  const res = await adminPost({ action: 'test_all_keys' });
-  if (!res.ok) { toast('Помилка: ' + (res.data.error || 'невідомо')); return; }
-  renderKeyTests(res.data.tests || []);
-  toast('Перевірка завершена');
-}
-async function keyAction(payload) {
-  const res = await adminPost(payload);
-  if (!res.ok) { toast('Помилка: ' + (res.data.error || 'невідомо')); return; }
-  if (payload.action === 'test_key' && res.data.test) {
-    toast((res.data.test.ok ? 'Ключ працює: ' : 'Ключ не працює: ') + res.data.test.detail);
-    renderKeyTests([{ providerLabel: 'Ключ #' + payload.id, label: '', masked: '', test: res.data.test }]);
-    return;
-  }
-  toast('Збережено');
-  setTimeout(function () { location.reload(); }, 650);
-}
-function addKey() {
-  var provider = document.getElementById('keyProvider').value;
-  var label = document.getElementById('keyLabel').value;
-  var apiKey = document.getElementById('keyValue').value.trim();
-  if (!apiKey) { toast('Вставте ключ'); return; }
-  keyAction({ action: 'add_key', provider: provider, label: label, apiKey: apiKey });
-}
-async function toggleVersion(idx, isBlocked) {
-  var v = VERSIONS_LIST[idx];
-  if (!v) return;
-  var reasonInput = document.getElementById('vreason_' + idx);
-  var reason = reasonInput ? reasonInput.value.trim() : '';
-  if (!isBlocked && !confirm('Заблокувати версію ' + v.version + '?')) return;
-  const res = await adminPost({ action: isBlocked ? 'unblock_version' : 'block_version', version: v.version, platform: v.platform || '', reason: reason });
-  if (!res.ok) { toast('Помилка: ' + (res.data.error || 'невідомо')); return; }
-  toast('Збережено');
-  setTimeout(function () { location.reload(); }, 500);
-}
-async function saveSitePass() {
-  var v = document.getElementById('sitePass').value;
-  if (!v) { toast('Введіть пароль'); return; }
-  const res = await adminPost({ action: 'set_site_password', password: v });
-  if (!res.ok) { toast('Помилка: ' + (res.data.error || 'невідомо')); return; }
-  toast('Пароль збережено');
-  setTimeout(function () { location.reload(); }, 650);
-}
-async function clearSitePass() {
-  if (!confirm('Прибрати пароль? Сайт відкриватиметься без нього.')) return;
-  const res = await adminPost({ action: 'set_site_password', password: '' });
-  if (!res.ok) { toast('Помилка: ' + (res.data.error || 'невідомо')); return; }
-  toast('Пароль прибрано');
-  setTimeout(function () { location.reload(); }, 650);
-}
-
-function applyFilter() {
-  var q = (document.getElementById('devSearch').value || '').trim().toLowerCase();
-  var f = document.getElementById('devFilter').value;
-  var shown = 0, total = 0;
-  var rows = document.querySelectorAll('#devTable tbody tr');
-  rows.forEach(function (r) {
-    if (r.getAttribute('data-empty') === '1') { r.style.display = 'none'; return; }
-    total++;
-    var okQ = !q || (r.getAttribute('data-search') || '').includes(q);
-    var st = r.getAttribute('data-status');
-    var okF = f === 'all' ? true : (f === 'active' ? st === 'active' : (f === 'banned' ? st === 'banned' : (f === 'limited' ? st === 'limited' : r.getAttribute('data-answers') === '0')));
-    var show = okQ && okF;
-    r.style.display = show ? '' : 'none';
-    if (show) shown++;
-  });
-  document.getElementById('devCount').textContent = 'Показано ' + shown + ' з ' + total;
-}
-document.getElementById('devSearch').addEventListener('input', applyFilter);
-document.getElementById('devFilter').addEventListener('change', applyFilter);
-
-function hideForms() {
-  document.getElementById('mBanForm').classList.remove('open');
-  document.getElementById('mLimitForm').classList.remove('open');
-}
-function evCell(ev) {
-  var html = '';
-  if (ev.kind === 'Відповідь') {
-    html += '<div class="qa-q">' + esc(ev.title || '(без тексту)') + '</div>';
-    var opts = ev.options || [];
-    for (var i = 0; i < opts.length; i++) {
-      var chosen = norm(opts[i]) === norm(ev.ansText);
-      html += '<div class="qa-opt' + (chosen ? ' chosen' : '') + '"><span class="qa-letter">' + ('ABCD'[i] || String(i + 1)) + ')</span> ' + esc(opts[i]) + (chosen ? ' ✓' : '') + '</div>';
-    }
-    if (ev.ansText) html += '<div class="qa-ans">→ ' + esc(ev.ansLetter ? ev.ansLetter + ' · ' : '') + esc(ev.ansText) + '</div>';
-    if (ev.explanation) html += '<div class="muted" style="margin-top:4px">' + esc(ev.explanation) + '</div>';
-  } else if (ev.kind === 'Налаштування') {
-    html = '<b>' + esc(SETTING_LABELS[ev.title] || ev.title) + '</b> → ' + esc(ev.detail);
-  } else {
-    html = '<b>' + esc(ev.title) + '</b>' + (ev.detail ? '<br><span class="muted">' + esc(ev.detail) + '</span>' : '');
-  }
-  var meta = [];
-  if (ev.provider) meta.push('сервіс: ' + ev.provider);
-  if (ev.confidence != null) meta.push('впевненість: ' + Math.round(ev.confidence * 100) + '%');
-  if (meta.length) html += '<br><span class="muted">' + esc(meta.join(' · ')) + '</span>';
-  return html;
-}
-
-function openDevice(short, mode) {
-  var d = null;
-  for (var i = 0; i < DEVICES.length; i++) { if (DEVICES[i].idShort === short) { d = DEVICES[i]; break; } }
-  var u = null;
-  for (var j = 0; j < USERS.length; j++) { if (USERS[j].idShort === short) { u = USERS[j]; break; } }
-  if (!d && !u) return;
-  var fullId = d ? d.installId : u.idFull;
-  currentFullId = fullId;
-  var deviceName = d ? d.device : u.device;
-  var country = d ? d.country : u.country;
-  var android = d ? d.android : u.android;
-  var ver = d ? d.appVersion : u.appVersion;
-  var platform = (d ? d.manufacturer : u.manufacturer) === 'Apple' ? 'iOS' : 'Android';
-  document.getElementById('mTitle').textContent = deviceName || 'Пристрій';
-  document.getElementById('mSub').textContent = short + ' · ' + (country || '—') + ' · ' + platform + ' ' + (android || '—') + ' · ' + verLabel(ver);
-  var acc = ACCESS_MAP[fullId] || null;
-  var statusHtml = '';
-  var actions = '';
-  if (acc && acc.banned) {
-    statusHtml = '<div class="note" style="margin:10px 0">Забанено' + (acc.reason ? ': ' + esc(acc.reason) : '') + '</div>';
-    actions = '<button class="btn" onclick="quickUnban(currentFullId)">Зняти бан</button>'
-      + '<button class="btn ghost" onclick="postAction({action:\\'clear\\',installId:currentFullId})">Прибрати запис повністю</button>';
-  } else {
-    if (acc && acc.dailyLimit > 0) statusHtml = '<div class="muted" style="margin:10px 0">Денний ліміт: <b style="color:#FBBF24">' + acc.dailyLimit + '</b> відповідей</div>';
-    actions = '<button class="btn danger" onclick="showForm(\\'ban\\')">Забанити…</button>'
-      + '<button class="btn ghost" onclick="showForm(\\'limit\\')">Ліміт на день…</button>'
-      + (acc ? '<button class="btn ghost" onclick="postAction({action:\\'clear\\',installId:currentFullId})">Прибрати обмеження</button>' : '');
-  }
-  document.getElementById('mStatus').innerHTML = statusHtml;
-  document.getElementById('mActions').innerHTML = actions;
-  hideForms();
-  document.getElementById('banReason').value = acc && acc.banned ? (acc.reason || '') : '';
-  document.getElementById('limitInput').value = acc && acc.dailyLimit ? acc.dailyLimit : '';
-  var meta = d
-    ? 'Перший візит: ' + esc(d.firstSeen) + ' · Останній: ' + esc(d.lastSeen) + ' · Запусків: ' + d.launches + ' · Відповідей: ' + d.answers + ' · Помилок: ' + d.errors + ' · Токенів: ' + (d.tokens ? Number(d.tokens).toLocaleString('uk-UA') : '—')
-    : 'Перший візит: ' + esc(u.firstSeen) + ' · Останній: ' + esc(u.lastSeen) + ' · Запусків: ' + u.launches + ' · Відповідей: ' + u.answers + ' · Помилок: ' + u.errors;
-  var rawDev = d && d.rawDevice ? d.rawDevice : (u && u.rawDevice ? u.rawDevice : '');
-  document.getElementById('mMeta').innerHTML = meta
-    + (rawDev ? '<br>Модель (код): <span class="mono">' + esc(rawDev) + '</span>' : '')
-    + '<br>Установка: <span class="mono">' + esc(fullId || '') + '</span> <button class="mini ghost" onclick="copyId(currentFullId)">копіювати повний ID</button>';
-  var settings = (d ? d.settings : u.settings) || {};
-  var chips = Object.keys(settings).sort().map(function (k) {
-    return '<span class="setchip">' + esc(SETTING_LABELS[k] || k) + ': <b>' + esc(settings[k]) + '</b></span>';
-  }).join('');
-  document.getElementById('mSettings').innerHTML = chips || '<span class="muted">налаштувань ще немає</span>';
-  var tl = document.getElementById('mTimeline');
-  if (d && d.timeline && d.timeline.length) {
-    tl.innerHTML = d.timeline.map(function (ev) {
-      var color = KIND_COLORS[ev.kind] || '#94A3B8';
-      return '<div class="tlev"><div class="tlev-head"><span class="badge" style="color:' + color + ';background:' + color + '1F;border-color:' + color + '44">' + esc(ev.kind) + '</span><span class="tlev-time">' + esc(fmtTs(ev.ts)) + '</span></div><div>' + evCell(ev) + '</div></div>';
-    }).join('');
-  } else {
-    tl.innerHTML = '<div class="muted">Хронологія доступна для останніх активних пристроїв і топ-користувачів. Цей пристрій — у списку вище з базовою інформацією.</div>';
-  }
-  var modal = document.getElementById('devModal');
-  modal.style.display = 'flex';
-  if (mode === 'ban') showForm('ban');
-  if (mode === 'limit') showForm('limit');
-}
-function showForm(which) {
-  document.getElementById('mBanForm').classList.toggle('open', which === 'ban');
-  document.getElementById('mLimitForm').classList.toggle('open', which === 'limit');
-  if (which === 'ban') document.getElementById('banReason').focus();
-  if (which === 'limit') document.getElementById('limitInput').focus();
-}
-function submitBan() {
-  postAction({ action: 'ban', installId: currentFullId, reason: document.getElementById('banReason').value });
-}
-function submitLimit() {
-  postAction({ action: 'set_limit', installId: currentFullId, dailyLimit: parseInt(document.getElementById('limitInput').value, 10) || 0 });
-}
-function closeModal() { document.getElementById('devModal').style.display = 'none'; }
-document.getElementById('devModal').addEventListener('click', function (e) {
-  if (e.target === e.currentTarget) closeModal();
-});
-document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeModal(); });
-initRange();
-applyFilter();
-</script>
-</body></html>`;
-}
-
-async function sendTelegram(env, text) {
-  if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) return;
-  try {
-    await fetch('https://api.telegram.org/bot' + env.TG_BOT_TOKEN + '/sendMessage', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: env.TG_CHAT_ID, text, disable_web_page_preview: true })
-    });
-  } catch { /* digest is best-effort */ }
-}
-
+// ---------- auth ----------
 function checkToken(request, env, header, queryParam) {
   const expected = header === 'x-admin-token' ? env.ADMIN_TOKEN : env.STATS_TOKEN;
   if (!expected) return header === 'x-admin-token' ? 'not-configured' : 'ok';
-  const given = request.headers.get(header) ||
-    new URL(request.url).searchParams.get(queryParam) || '';
+  const given = request.headers.get(header) || new URL(request.url).searchParams.get(queryParam) || '';
   return given === expected ? 'ok' : 'denied';
 }
-
 function cookieName() { return 'solver_admin'; }
-
 function getCookie(request, name) {
   const raw = request.headers.get('cookie') || '';
   for (const part of raw.split(';')) {
@@ -4565,7 +2433,6 @@ function getCookie(request, name) {
   }
   return '';
 }
-
 async function hmacHex(secret, message) {
   const key = await crypto.subtle.importKey(
     'raw', new TextEncoder().encode(String(secret || 'solver-admin')),
@@ -4574,60 +2441,1766 @@ async function hmacHex(secret, message) {
   const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(String(message || '')));
   return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
-
 async function sessionCookieValue(env, password) {
   const master = (env.ADMIN_TOKEN || 'solver-admin').trim() || 'solver-admin';
   return hmacHex(master, 'solver-site-session:' + password);
 }
-
 async function adminGate(request, env) {
   const gate = checkToken(request, env, 'x-admin-token', 'token');
   if (gate === 'ok') return 'ok';
   const sitePass = await getSitePassword(env);
-  if (!sitePass) return 'ok';
-  const cookie = getCookie(request, cookieName());
-  if (cookie && cookie === await sessionCookieValue(env, sitePass)) return 'ok';
-  return 'denied';
+  if (sitePass) {
+    const cookie = getCookie(request, cookieName());
+    if (cookie && cookie === await sessionCookieValue(env, sitePass)) return 'ok';
+    return 'denied';
+  }
+  if (env.ADMIN_TOKEN) {
+    const cookie = getCookie(request, cookieName());
+    if (cookie && cookie === await sessionCookieValue(env, env.ADMIN_TOKEN)) return 'ok';
+    return 'denied';
+  }
+  return 'ok';
 }
 
 function renderLogin(error) {
-  return `<!doctype html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Solver — вхід</title>
+  return '<!doctype html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>Solver — вхід</title><style>' +
+    '*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:radial-gradient(900px 500px at 20% 0%,#12233a 0%,#080c14 60%);color:#e8eefb;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}' +
+    '.box{width:min(390px,92vw);background:#101723;border:1px solid #1e2b3f;border-radius:22px;padding:28px;box-shadow:0 30px 90px rgba(0,0,0,.55)}' +
+    '.mark{width:48px;height:48px;border-radius:15px;background:linear-gradient(145deg,#0ea5e9,#22d3ee 60%,#a3e635);display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:900;color:#03131c;margin-bottom:15px;box-shadow:0 10px 30px rgba(34,211,238,.25)}' +
+    'h1{font-size:21px;margin:0 0 6px}p{color:#8293b3;font-size:13px;margin:0 0 18px;line-height:1.5}' +
+    'input{width:100%;background:#0b131f;border:1px solid #24344c;border-radius:12px;color:#e8eefb;padding:12px 13px;font-size:14px;margin-bottom:12px;outline:none}' +
+    'input:focus{border-color:#38bdf8;box-shadow:0 0 0 3px rgba(56,189,248,.16)}' +
+    'button{width:100%;background:linear-gradient(135deg,#38bdf8,#22d3ee);color:#04131c;border:none;border-radius:12px;padding:12px 14px;font-size:14px;font-weight:800;cursor:pointer}' +
+    'button:hover{filter:brightness(1.08)}.err{color:#fda4af;font-size:12.5px;margin-bottom:10px}' +
+    '</style></head><body><form class="box" method="post" action="/login">' +
+    '<div class="mark">S</div><h1>Solver — вхід власника</h1>' +
+    '<p>Введіть пароль сайту. Якщо пароль сайту не задано, використайте ADMIN_TOKEN із налаштувань воркера.</p>' +
+    (error ? '<div class="err">Невірний пароль. Спробуйте ще раз.</div>' : '') +
+    '<input type="password" name="password" placeholder="Пароль" autofocus autocomplete="current-password">' +
+    '<button type="submit">Увійти</button></form></body></html>';
+}
+
+const ADMIN_PAGE = String.raw`<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Solver — панель керування</title>
 <style>
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0B0E14;color:#E7ECF5;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-.box{width:min(380px,92vw);background:#121826;border:1px solid #1E2A44;border-radius:20px;padding:26px;box-shadow:0 24px 70px rgba(0,0,0,.5)}
-.mark{width:46px;height:46px;border-radius:14px;background:linear-gradient(145deg,#FF5A2E,#FF8A3D);display:flex;align-items:center;justify-content:center;font-size:22px;margin-bottom:14px}
-h1{font-size:20px;margin:0 0 6px}p{color:#7C8DB0;font-size:13px;margin:0 0 16px;line-height:1.5}
-input{width:100%;background:#0D1526;border:1px solid #26334D;border-radius:11px;color:#E7ECF5;padding:11px 12px;font-size:14px;margin-bottom:10px}
-input:focus{outline:2px solid rgba(34,211,238,.5);border-color:#22D3EE}
-button{width:100%;background:#22D3EE;color:#04202B;border:none;border-radius:11px;padding:11px 14px;font-size:14px;font-weight:800;cursor:pointer}
-button:hover{background:#67E8F9}.err{color:#FCA5A5;font-size:12.5px;margin-bottom:10px}
-</style></head><body><form class="box" method="post" action="/login">
-<div class="mark">★</div><h1>Solver — вхід власника</h1>
-<p>Введіть пароль сайту. Це проста перевірка, щоб сторонні не потрапили в панель.</p>
-${error ? '<div class="err">Невірний пароль. Спробуйте ще раз.</div>' : ''}
-<input type="password" name="password" placeholder="Пароль" autofocus autocomplete="current-password">
-<button type="submit">Увійти</button>
-</form></body></html>`;
+:root{
+  --bg:#070b12; --bg2:#0a101a; --panel:#101824; --panel2:#0c131f; --panel3:#132033;
+  --stroke:#1c2a3f; --stroke2:#263956; --ink:#e9effb; --muted:#8496b5; --muted2:#657896;
+  --accent:#38bdf8; --accent2:#22d3ee; --lime:#a3e635; --ok:#34d399; --warn:#fbbf24;
+  --danger:#fb7185; --purple:#a78bfa; --radius:16px;
+  --shadow:0 18px 45px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{background:radial-gradient(1100px 600px at 12% -10%,#102238 0%,rgba(7,11,18,0) 58%),var(--bg);color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:14px;line-height:1.45;-webkit-font-smoothing:antialiased}
+button,input,select,textarea{font-family:inherit;font-size:14px}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:#22344e;border-radius:8px}
+::-webkit-scrollbar-track{background:transparent}
+.app{display:grid;grid-template-columns:238px minmax(0,1fr);min-height:100vh}
+.sidebar{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:18px;padding:22px 14px 16px;background:linear-gradient(180deg,rgba(16,24,36,.96),rgba(8,13,21,.96));border-right:1px solid var(--stroke);z-index:20}
+.brand{display:flex;align-items:center;gap:11px;padding:2px 8px 8px}
+.brand-mark{width:38px;height:38px;border-radius:12px;background:linear-gradient(145deg,#0ea5e9,#22d3ee 58%,#a3e635);display:flex;align-items:center;justify-content:center;color:#04131c;font-weight:900;font-size:18px;box-shadow:0 8px 24px rgba(34,211,238,.22)}
+.brand-name{font-weight:800;font-size:16px;letter-spacing:.2px}
+.brand-sub{font-size:10.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.12em;margin-top:1px}
+.nav{display:flex;flex-direction:column;gap:4px}
+.nav button{display:flex;align-items:center;gap:10px;width:100%;background:transparent;border:1px solid transparent;color:var(--muted);padding:10px 11px;border-radius:12px;cursor:pointer;text-align:left;font-weight:600;transition:.15s}
+.nav button svg{width:17px;height:17px;flex:0 0 17px;opacity:.85}
+.nav button:hover{color:var(--ink);background:rgba(255,255,255,.04)}
+.nav button.active{color:#eaf8ff;background:linear-gradient(135deg,rgba(56,189,248,.16),rgba(34,211,238,.07));border-color:rgba(56,189,248,.28)}
+.nav button .nav-badge{margin-left:auto;font-size:10.5px;font-weight:800;padding:2px 7px;border-radius:99px;background:rgba(163,230,53,.15);color:var(--lime);border:1px solid rgba(163,230,53,.25)}
+.side-foot{margin-top:auto;display:flex;flex-direction:column;gap:8px;padding:8px}
+.side-foot a,.side-foot button{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--muted);background:transparent;border:0;padding:4px 0;cursor:pointer;text-align:left}
+.side-foot a:hover,.side-foot button:hover{color:var(--ink)}
+.status-dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 4px rgba(52,211,153,.12);display:inline-block}
+.main{min-width:0;padding:24px 26px 60px}
+.topbar{display:flex;align-items:flex-start;justify-content:space-between;gap:18px;margin-bottom:22px}
+.topbar h1{margin:0;font-size:23px;letter-spacing:-.3px}
+.topbar .sub{color:var(--muted);font-size:12.5px;margin-top:3px}
+.top-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:1px solid var(--stroke2);background:var(--panel2);color:var(--ink);padding:9px 13px;border-radius:11px;font-weight:700;cursor:pointer;transition:.14s;white-space:nowrap}
+.btn:hover{border-color:#365176;background:#122036}
+.btn.primary{background:linear-gradient(135deg,#38bdf8,#22d3ee);border-color:transparent;color:#04131c}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn.lime{background:linear-gradient(135deg,#a3e635,#4ade80);border-color:transparent;color:#0a1a08}
+.btn.danger{background:rgba(251,113,133,.12);border-color:rgba(251,113,133,.35);color:#fecdd3}
+.btn.danger:hover{background:rgba(251,113,133,.2)}
+.btn.ghost{background:transparent}
+.btn.sm{padding:6px 10px;font-size:12.5px;border-radius:9px}
+.btn:disabled{opacity:.45;cursor:not-allowed;filter:none}
+.card{background:linear-gradient(180deg,rgba(18,27,42,.92),rgba(12,19,31,.92));border:1px solid var(--stroke);border-radius:var(--radius);padding:18px;box-shadow:var(--shadow)}
+.card h2,.card h3{margin:0 0 4px;font-size:15px;letter-spacing:-.1px}
+.card .hint{color:var(--muted);font-size:12px;margin:0}
+.section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap}
+.section-head h2{margin:0;font-size:16px}
+.grid{display:grid;gap:14px}
+.g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.g3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.g4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.g5{grid-template-columns:repeat(5,minmax(0,1fr))}
+.g6{grid-template-columns:repeat(6,minmax(0,1fr))}
+.stack{display:flex;flex-direction:column;gap:14px}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.row.between{justify-content:space-between}
+.muted{color:var(--muted)}
+.small{font-size:12px}
+.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+.nowrap{white-space:nowrap}
+.truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.kpi{position:relative;overflow:hidden}
+.kpi .label{font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;font-weight:700}
+.kpi .value{font-size:26px;font-weight:800;letter-spacing:-.5px;margin-top:5px;line-height:1.15}
+.kpi .foot{font-size:11.5px;color:var(--muted2);margin-top:5px}
+.kpi .delta{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:800;padding:2px 7px;border-radius:99px;margin-left:6px;vertical-align:middle}
+.delta.up{background:rgba(52,211,153,.13);color:#6ee7b7}
+.delta.down{background:rgba(251,113,133,.13);color:#fda4af}
+.delta.flat{background:rgba(148,163,184,.13);color:#cbd5e1}
+.pills{display:flex;gap:8px;flex-wrap:wrap}
+.pill{display:inline-flex;align-items:center;gap:7px;background:rgba(15,24,38,.8);border:1px solid var(--stroke);border-radius:12px;padding:8px 11px}
+.pill b{font-size:14px}
+.pill span{font-size:11px;color:var(--muted)}
+.badge{display:inline-flex;align-items:center;gap:5px;font-size:10.5px;font-weight:800;padding:3px 8px;border-radius:99px;border:1px solid var(--stroke2);background:rgba(255,255,255,.03);color:var(--muted);letter-spacing:.02em;white-space:nowrap}
+.badge.ok{color:#6ee7b7;border-color:rgba(52,211,153,.28);background:rgba(52,211,153,.1)}
+.badge.warn{color:#fde68a;border-color:rgba(251,191,36,.28);background:rgba(251,191,36,.1)}
+.badge.danger{color:#fda4af;border-color:rgba(251,113,133,.28);background:rgba(251,113,133,.1)}
+.badge.info{color:#7dd3fc;border-color:rgba(56,189,248,.28);background:rgba(56,189,248,.1)}
+.badge.purple{color:#c4b5fd;border-color:rgba(167,139,250,.28);background:rgba(167,139,250,.1)}
+table{width:100%;border-collapse:collapse}
+th,td{padding:10px 8px;text-align:left;border-bottom:1px solid rgba(28,42,63,.65);vertical-align:top}
+th{font-size:10.5px;text-transform:uppercase;letter-spacing:.09em;color:var(--muted2);font-weight:800;white-space:nowrap}
+tbody tr:hover{background:rgba(255,255,255,.02)}
+tbody tr.clickable{cursor:pointer}
+.table-wrap{overflow-x:auto;margin:0 -4px;padding:0 4px}
+.bar-row{display:grid;grid-template-columns:minmax(90px,1fr) minmax(80px,2fr) auto;gap:9px;align-items:center;padding:5px 0}
+.bar-track{height:7px;background:rgba(255,255,255,.06);border-radius:99px;overflow:hidden}
+.bar-fill{height:100%;border-radius:99px;background:linear-gradient(90deg,#38bdf8,#a3e635)}
+.bar-label{font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bar-val{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.chart-box{width:100%;overflow:hidden}
+.chart-box svg{display:block;width:100%;height:auto}
+.tabs-chips{display:inline-flex;gap:4px;padding:3px;background:rgba(9,15,24,.8);border:1px solid var(--stroke);border-radius:11px;flex-wrap:wrap}
+.tabs-chips button{border:0;background:transparent;color:var(--muted);padding:6px 10px;border-radius:8px;cursor:pointer;font-weight:700;font-size:12px}
+.tabs-chips button.active{background:rgba(56,189,248,.16);color:#e0f6ff}
+.field{display:flex;flex-direction:column;gap:5px;min-width:0}
+.field label,.field .label{font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+input[type=text],input[type=password],input[type=number],input[type=datetime-local],input[type=date],select,textarea{width:100%;background:#0a121e;border:1px solid #22344d;color:var(--ink);border-radius:11px;padding:9px 11px;outline:none;transition:.14s}
+input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(56,189,248,.13)}
+textarea{resize:vertical;min-height:100px;line-height:1.5}
+input[type=checkbox]{width:17px;height:17px;accent-color:#38bdf8;vertical-align:middle}
+.check{display:flex;align-items:flex-start;gap:9px;padding:9px 11px;background:rgba(9,15,24,.55);border:1px solid var(--stroke);border-radius:11px;cursor:pointer}
+.check input{margin-top:2px;flex:0 0 17px}
+.check b{font-size:13px;display:block}
+.check span{font-size:11.5px;color:var(--muted);display:block}
+.filters{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:10px;align-items:end}
+.filters .f2{grid-column:span 2}.filters .f3{grid-column:span 3}.filters .f4{grid-column:span 4}.filters .f6{grid-column:span 6}.filters .f12{grid-column:span 12}
+.pager{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px;flex-wrap:wrap}
+.list-item{padding:11px 12px;border:1px solid var(--stroke);border-radius:12px;background:rgba(9,15,24,.45)}
+.list-item + .list-item{margin-top:8px}
+.question-snippet{font-weight:600;overflow-wrap:anywhere}
+.answer-line{font-size:12px;color:var(--muted);margin-top:3px;overflow-wrap:anywhere}
+.timeline{display:flex;flex-direction:column;gap:8px}
+.tl-item{display:grid;grid-template-columns:132px 1fr;gap:10px;padding:9px 10px;border-left:2px solid #2a405f;background:rgba(9,15,24,.45);border-radius:0 10px 10px 0}
+.tl-time{font-size:11px;color:var(--muted2);white-space:nowrap}
+.tl-title{font-weight:600;font-size:12.5px;overflow-wrap:anywhere}
+.tl-detail{font-size:11.5px;color:var(--muted);margin-top:2px;overflow-wrap:anywhere}
+.empty{padding:26px;text-align:center;color:var(--muted);border:1px dashed var(--stroke2);border-radius:13px;background:rgba(9,15,24,.35)}
+.loading{padding:40px;text-align:center;color:var(--muted)}
+.loading:before{content:"";display:inline-block;width:18px;height:18px;border:2px solid #2a405f;border-top-color:var(--accent);border-radius:50%;vertical-align:middle;margin-right:9px;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.overlay{position:fixed;inset:0;background:rgba(3,6,11,.72);backdrop-filter:blur(5px);z-index:100;display:flex;justify-content:center;align-items:flex-start;padding:32px 16px;overflow-y:auto}
+.modal{width:min(820px,96vw);background:#0d1522;border:1px solid var(--stroke2);border-radius:18px;box-shadow:0 30px 90px rgba(0,0,0,.6);padding:20px}
+.modal.wide{width:min(980px,96vw)}
+.modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}
+.modal-head h2{margin:0;font-size:18px}
+.modal-close{border:0;background:rgba(255,255,255,.05);color:var(--muted);width:32px;height:32px;border-radius:10px;cursor:pointer;font-size:17px}
+.toast-wrap{position:fixed;right:18px;bottom:18px;z-index:200;display:flex;flex-direction:column;gap:8px;max-width:min(360px,90vw)}
+.toast{background:#111e31;border:1px solid #2b4568;border-radius:12px;padding:11px 13px;box-shadow:var(--shadow);font-size:13px;animation:tin .18s ease-out}
+.toast.err{border-color:rgba(251,113,133,.5);background:#2a141c;color:#ffe4e8}
+.toast.ok{border-color:rgba(52,211,153,.45);background:#0f2a24;color:#d1fae5}
+@keyframes tin{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.preview-dialog{width:min(360px,100%);background:#162131;border:1px solid #2d4667;border-radius:20px;padding:20px;box-shadow:0 20px 45px rgba(0,0,0,.4)}
+.preview-dialog .pd-title{font-size:17px;font-weight:800;margin-bottom:9px;color:#fff}
+.preview-dialog .pd-text{font-size:12.5px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;color:#d4e1f6;max-height:180px;overflow:auto}
+.preview-actions{display:flex;justify-content:flex-end;gap:4px;flex-wrap:wrap;margin-top:14px;padding:0}
+.preview-actions span{font-size:12.5px;font-weight:700;padding:7px 10px;border-radius:9px;color:#7dd3fc}
+.preview-actions span.primary{color:#7dd3fc}
+.preview-actions span.link{color:#8fb4d8}
+.dropzone{border:1.5px dashed #2e486b;border-radius:14px;padding:18px;text-align:center;background:rgba(9,15,24,.45);cursor:pointer;transition:.15s}
+.dropzone:hover{border-color:var(--accent);background:rgba(56,189,248,.05)}
+.dropzone.has{border-style:solid;border-color:rgba(52,211,153,.4);background:rgba(52,211,153,.05)}
+.file-meta{font-size:12px;color:var(--muted);margin-top:7px;overflow-wrap:anywhere}
+.block-card{border:1px solid var(--stroke);border-radius:13px;padding:13px;background:rgba(9,15,24,.45)}
+.block-card.off{opacity:.62}
+.block-card + .block-card{margin-top:9px}
+.split-2{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(300px,.85fr);gap:14px;align-items:start}
+.kv{display:grid;grid-template-columns:150px 1fr;gap:7px 12px;font-size:12.5px}
+.kv .k{color:var(--muted)}
+.audit-item{display:grid;grid-template-columns:150px 1fr;gap:10px;padding:7px 0;border-bottom:1px solid rgba(28,42,63,.5);font-size:12.5px}
+.audit-item:last-child{border-bottom:0}
+hr.sep{border:0;border-top:1px solid var(--stroke);margin:14px 0}
+.mobile-top{display:none}
+@media(max-width:1180px){
+  .g6{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .g5{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .g4{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .split-2{grid-template-columns:1fr}
+}
+@media(max-width:860px){
+  .app{grid-template-columns:1fr}
+  .sidebar{position:relative;height:auto;flex-direction:row;align-items:center;overflow-x:auto;max-width:100vw;min-width:0;padding:10px 12px;gap:10px;border-right:0;border-bottom:1px solid var(--stroke)}
+  .brand{padding:0 4px 0 0;flex:0 0 auto}
+  .brand-sub{display:none}
+  .nav{flex-direction:row;gap:3px;flex:1 1 auto;min-width:0;overflow-x:auto}
+  .nav button{white-space:nowrap;padding:8px 10px}
+  .nav button .nav-badge{display:none}
+  .side-foot{display:none}
+  .main{padding:16px 13px 50px}
+  .topbar{flex-direction:column;gap:8px}
+  .g3{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .filters .f2,.filters .f3,.filters .f4,.filters .f6{grid-column:span 6}
+  .filters .f12{grid-column:span 12}
+  .kv{grid-template-columns:120px 1fr}
+}
+@media(max-width:560px){
+  .g4,.g5,.g6,.g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .g3{grid-template-columns:1fr}
+  .kpi .value{font-size:21px}
+  .bar-row{grid-template-columns:minmax(64px,1fr) minmax(44px,1.2fr) auto;gap:6px}
+  .tl-item{grid-template-columns:1fr;gap:3px}
+  .filters .f2,.filters .f3,.filters .f4,.filters .f6{grid-column:span 12}
+  .nav button span.nav-text{display:none}
+  .nav button{padding:9px 11px}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">S</div>
+      <div><div class="brand-name">Solver</div><div class="brand-sub">Панель керування</div></div>
+    </div>
+    <nav class="nav" id="nav">
+      <button data-tab="overview" class="active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 11.5 12 4l9 7.5"/><path d="M5 10v10h14V10"/></svg><span class="nav-text">Огляд</span></button>
+      <button data-tab="users"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="8" r="3"/><path d="M3 20c0-3.2 2.7-5 6-5s6 1.8 6 5"/><path d="M16 7.5a3 3 0 0 1 0 5.8M17 20c0-2.2-.8-3.8-2-4.8"/></svg><span class="nav-text">Користувачі</span></button>
+      <button data-tab="answers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v11H8l-4 4z"/><path d="M8 9h8M8 12.5h5"/></svg><span class="nav-text">Відповіді</span></button>
+      <button data-tab="releases"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 17v3h16v-3"/></svg><span class="nav-text">Оновлення</span><span class="nav-badge" id="navRelease"></span></button>
+      <button data-tab="restrictions"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3 4 6.5v5.2c0 4.6 3.2 7.6 8 9.3 4.8-1.7 8-4.7 8-9.3V6.5z"/><path d="M9 12.2l2.1 2.1L15.4 10"/></svg><span class="nav-text">Версії й обмеження</span></button>
+      <button data-tab="archive"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16v13H4z"/><path d="M3 4h18v3H3z"/><path d="M10 11h4"/></svg><span class="nav-text">Архів і дані</span></button>
+    </nav>
+    <div class="side-foot">
+      <a href="/admin" id="sideRefresh" title="Оновити"><span class="status-dot"></span><span class="foot-text">Оновити дані</span></a>
+      <a href="/logout"><span>Вийти</span></a>
+    </div>
+  </aside>
+  <main class="main">
+    <header class="topbar">
+      <div><h1 id="pageTitle">Огляд</h1><div class="sub" id="pageSub">Статистика Solver</div></div>
+      <div class="top-actions"><button class="btn sm" id="refreshBtn">Оновити</button></div>
+    </header>
+    <section id="view"><div class="loading">Завантаження…</div></section>
+  </main>
+</div>
+<div id="toastWrap" class="toast-wrap"></div>
+<div id="modalRoot"></div>
+<input type="file" id="apkFileInput" accept=".apk,application/vnd.android.package-archive" style="display:none">
+<script>
+(function(){
+'use strict';
+var state = {
+  tab: 'overview',
+  token: new URLSearchParams(location.search).get('token') || '',
+  overviewRange: { key: '14d', fromMs: null, toMs: null },
+  answersRange: { key: '30d', fromMs: null, toMs: null },
+  chartMetric: 'success',
+  overview: null,
+  users: { page: 1, search: '', status: 'all', platform: 'all', version: '', sort: 'last_desc', data: null },
+  answers: { page: 1, kind: 'answers', search: '', status: 'all', platform: 'all', mode: '', version: '', eventType: '', data: null },
+  releases: { data: null, form: null, file: null, inspect: null, saving: false, presetManage: false },
+  restrictions: { data: null, blockForm: null, gateForm: null, saving: false },
+  archive: null,
+  modal: null
+};
+var TIMER = null;
+var TITLES = { overview: 'Огляд', users: 'Користувачі', answers: 'Відповіді', releases: 'Оновлення', restrictions: 'Версії й обмеження', archive: 'Архів і дані' };
+var SUBS = {
+  overview: 'Живі метрики, воронка, пристрої й історія',
+  users: 'Пошук, фільтри, блокування та ліміти',
+  answers: 'Журнал відповідей і подій',
+  releases: 'Завантаження APK і роздача оновлень у застосунку',
+  restrictions: 'Блокування версій, тексти й загальні обмеження',
+  archive: 'Збережені дані, знімки, експорт і безпека'
+};
+
+function $(sel, root){ return (root || document).querySelector(sel); }
+function $$(sel, root){ return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+function esc(v){ return String(v == null ? '' : v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+function numFmt(n){ n = Number(n) || 0; try { return n.toLocaleString('uk-UA'); } catch(e){ return String(n); } }
+function fmtBytes(n){ n = Number(n) || 0; if(n < 1024) return n + ' Б'; if(n < 1048576) return (n/1024).toFixed(1) + ' КБ'; return (n/1048576).toFixed(2) + ' МБ'; }
+function fmtDur(ms){ ms = Number(ms) || 0; if(!ms) return '—'; if(ms < 1000) return ms + ' мс'; return (Math.round(ms/100)/10) + ' с'; }
+function pad2(n){ return n < 10 ? '0' + n : '' + n; }
+var kyivFmt = null;
+try { kyivFmt = new Intl.DateTimeFormat('uk-UA',{timeZone:'Europe/Kyiv',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false,hourCycle:'h23'}); } catch(e){}
+function fmtDate(ts){ if(!ts) return '—'; try { if(kyivFmt) return kyivFmt.format(new Date(ts)).replace(',',''); } catch(e){} var d = new Date(ts); return pad2(d.getDate()) + '.' + pad2(d.getMonth()+1) + '.' + d.getFullYear() + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }
+function fmtShort(ts){ if(!ts) return '—'; var d = new Date(ts); return pad2(d.getDate()) + '.' + pad2(d.getMonth()+1) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }
+function ago(ts){ if(!ts) return '—'; var s = Math.max(0, Math.floor((Date.now() - ts)/1000)); if(s < 60) return 'щойно'; if(s < 3600) return Math.floor(s/60) + ' хв тому'; if(s < 86400) return Math.floor(s/3600) + ' год тому'; return Math.floor(s/86400) + ' дн тому'; }
+function copyText(text){
+  try { navigator.clipboard.writeText(String(text)); toast('Скопійовано', 'ok'); }
+  catch(e){ toast('Не вдалося скопіювати', 'err'); }
+}
+function toast(msg, kind){
+  var wrap = $('#toastWrap');
+  var el = document.createElement('div');
+  el.className = 'toast ' + (kind || '');
+  el.textContent = msg;
+  wrap.appendChild(el);
+  setTimeout(function(){ if(el.parentNode) el.parentNode.removeChild(el); }, 3800);
+}
+function withToken(url){
+  if(!state.token) return url;
+  return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(state.token);
+}
+function api(path, opts){
+  opts = opts || {};
+  var headers = opts.headers || {};
+  if(state.token) headers['X-Admin-Token'] = state.token;
+  if(opts.json){
+    headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(opts.json);
+    opts.method = opts.method || 'POST';
+    delete opts.json;
+  }
+  opts.headers = headers;
+  return fetch(path, opts).then(function(res){
+    return res.text().then(function(txt){
+      var data = {};
+      try { data = txt ? JSON.parse(txt) : {}; } catch(e){ data = {}; }
+      if(!res.ok){
+        if(res.status === 401) data.error = 'Потрібно увійти в панель';
+        throw new Error(data.error || ('Помилка ' + res.status));
+      }
+      return data;
+    });
+  });
+}
+function setLoading(){ $('#view').innerHTML = '<div class="loading">Завантаження…</div>'; }
+function showError(err){
+  $('#view').innerHTML = '<div class="empty"><b>Не вдалося завантажити дані</b><div class="small muted" style="margin-top:6px">' + esc(err && err.message || err) + '</div><div style="margin-top:12px"><button class="btn sm" onclick="location.reload()">Спробувати ще</button></div></div>';
+}
+function openModal(html){
+  $('#modalRoot').innerHTML = '<div class="overlay" id="modalOverlay"><div class="modal wide" id="modalBox">' + html + '</div></div>';
+  var ov = $('#modalOverlay');
+  ov.addEventListener('click', function(e){ if(e.target === ov) closeModal(); });
+  document.body.style.overflow = 'hidden';
+}
+function closeModal(){
+  $('#modalRoot').innerHTML = '';
+  document.body.style.overflow = '';
+  state.modal = null;
+}
+window.closeModal = closeModal;
+function modalHead(title, sub){
+  return '<div class="modal-head"><div><h2>' + esc(title) + '</h2>' + (sub ? '<div class="small muted" style="margin-top:3px">' + esc(sub) + '</div>' : '') + '</div><button class="modal-close" onclick="closeModal()">×</button></div>';
+}
+function badge(text, cls){ return '<span class="badge ' + (cls || '') + '">' + esc(text) + '</span>'; }
+function deltaHtml(v){
+  if(v === null || v === undefined) return '';
+  var cls = v > 0 ? 'up' : (v < 0 ? 'down' : 'flat');
+  var sign = v > 0 ? '+' : '';
+  return '<span class="delta ' + cls + '">' + sign + v + '%</span>';
+}
+function kpi(label, value, foot, delta){
+  return '<div class="card kpi"><div class="label">' + esc(label) + '</div><div class="value">' + value + (delta !== undefined ? deltaHtml(delta) : '') + '</div>' + (foot ? '<div class="foot">' + foot + '</div>' : '') + '</div>';
+}
+function barList(obj, limit, emptyText){
+  var entries = [];
+  if(obj) for(var k in obj) if(Object.prototype.hasOwnProperty.call(obj,k)) entries.push([k, Number(obj[k]) || 0]);
+  entries.sort(function(a,b){ return b[1] - a[1]; });
+  entries = entries.slice(0, limit || 8);
+  if(!entries.length) return '<div class="empty">' + esc(emptyText || 'Немає даних') + '</div>';
+  var max = entries[0][1] || 1;
+  return entries.map(function(e){
+    var pct = Math.max(2, Math.round(e[1] * 100 / max));
+    return '<div class="bar-row"><div class="bar-label" title="' + esc(e[0]) + '">' + esc(e[0] || '(порожньо)') + '</div><div class="bar-track"><div class="bar-fill" style="width:' + pct + '%"></div></div><div class="bar-val">' + numFmt(e[1]) + '</div></div>';
+  }).join('');
+}
+function rangeMs(r){
+  var now = Date.now();
+  if(r.key === 'custom') return { from: r.fromMs || (now - 7*86400000), to: r.toMs || now };
+  if(r.key === 'all') return { from: null, to: null };
+  if(r.key === '24h') return { from: now - 86400000, to: now };
+  var days = parseInt(r.key, 10) || 14;
+  return { from: now - days*86400000, to: now };
+}
+function rangeQuery(r){
+  var m = rangeMs(r);
+  var q = [];
+  if(m.from) q.push('from=' + encodeURIComponent(m.from));
+  if(m.to) q.push('to=' + encodeURIComponent(m.to));
+  return q.length ? '?' + q.join('&') : '';
+}
+function rangeDays(r){
+  if(r.key === 'all') return 0;
+  if(r.key === '24h') return 1;
+  if(r.key === 'custom'){
+    var m = rangeMs(r);
+    return Math.max(1, Math.ceil((m.to - m.from) / 86400000));
+  }
+  return parseInt(r.key, 10) || 14;
+}
+function rangeBarHtml(id, r, compact){
+  var opts = [['24h','24 год'],['7d','7 днів'],['14d','14 днів'],['30d','30 днів'],['90d','90 днів'],['all','Усе'],['custom','Свій період']];
+  var html = '<div class="row" style="gap:8px">';
+  html += '<div class="tabs-chips" data-range-tabs="' + id + '">';
+  opts.forEach(function(o){ html += '<button data-key="' + o[0] + '" class="' + (r.key === o[0] ? 'active' : '') + '">' + o[1] + '</button>'; });
+  html += '</div>';
+  if(r.key === 'custom'){
+    var m = rangeMs(r);
+    html += '<input type="datetime-local" id="' + id + '_from" value="' + toLocalInput(m.from) + '" style="width:auto">';
+    html += '<span class="muted small">—</span>';
+    html += '<input type="datetime-local" id="' + id + '_to" value="' + toLocalInput(m.to) + '" style="width:auto">';
+    html += '<button class="btn sm primary" id="' + id + '_apply">Застосувати</button>';
+  }
+  html += '</div>';
+  return html;
+}
+function toLocalInput(ms){
+  var d = new Date(ms || Date.now());
+  return d.getFullYear() + '-' + pad2(d.getMonth()+1) + '-' + pad2(d.getDate()) + 'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+function bindRangeBar(id, r, reload){
+  $$('[data-range-tabs="' + id + '"] button').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      r.key = btn.getAttribute('data-key');
+      if(r.key !== 'custom'){ r.fromMs = null; r.toMs = null; }
+      reload();
+    });
+  });
+  var apply = $('#' + id + '_apply');
+  if(apply) apply.addEventListener('click', function(){
+    var f = $('#' + id + '_from').value;
+    var t = $('#' + id + '_to').value;
+    r.fromMs = f ? new Date(f).getTime() : Date.now() - 7*86400000;
+    r.toMs = t ? new Date(t).getTime() : Date.now();
+    reload();
+  });
+}
+
+/* ---------- chart ---------- */
+function buildChart(series, metric){
+  if(!series || !series.length) return '<div class="empty">Немає даних для графіка</div>';
+  var W = 1000, H = 260, padL = 46, padR = 16, padT = 18, padB = 34;
+  var values = series.map(function(p){ return Number(p[metric]) || 0; });
+  var max = Math.max.apply(null, values.concat([1]));
+  var stepX = series.length > 1 ? (W - padL - padR) / (series.length - 1) : 0;
+  var pts = values.map(function(v, i){
+    var x = padL + i * stepX;
+    var y = padT + (H - padT - padB) * (1 - v / max);
+    return [x, y];
+  });
+  var line = pts.map(function(p, i){ return (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1); }).join(' ');
+  var area = line + ' L' + pts[pts.length-1][0].toFixed(1) + ' ' + (H-padB) + ' L' + pts[0][0].toFixed(1) + ' ' + (H-padB) + ' Z';
+  var grid = '';
+  for(var g = 0; g <= 4; g++){
+    var gy = padT + (H - padT - padB) * g / 4;
+    var gv = Math.round(max * (1 - g/4));
+    grid += '<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W-padR) + '" y2="' + gy.toFixed(1) + '" stroke="#1b2a40" stroke-width="1"/>';
+    grid += '<text x="' + (padL-7) + '" y="' + (gy+4).toFixed(1) + '" text-anchor="end" font-size="10" fill="#657896">' + esc(gv) + '</text>';
+  }
+  var labels = '';
+  var labelEvery = Math.max(1, Math.ceil(series.length / 8));
+  for(var i = 0; i < series.length; i += labelEvery){
+    var lx = padL + i * stepX;
+    labels += '<text x="' + lx.toFixed(1) + '" y="' + (H-10) + '" text-anchor="middle" font-size="10" fill="#657896">' + esc(series[i].label || '') + '</text>';
+  }
+  var dots = '';
+  if(series.length <= 48){
+    pts.forEach(function(p, i){
+      dots += '<circle cx="' + p[0].toFixed(1) + '" cy="' + p[1].toFixed(1) + '" r="2.6" fill="#38bdf8" stroke="#0b1320" stroke-width="1"><title>' + esc((series[i].label || '') + ': ' + numFmt(values[i])) + '</title></circle>';
+    });
+  }
+  return '<div class="chart-box"><svg viewBox="0 0 ' + W + ' ' + H + '" role="img">' +
+    '<defs><linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#38bdf8" stop-opacity=".34"/><stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/></linearGradient></defs>' +
+    grid + '<path d="' + area + '" fill="url(#areaGrad)"/>' +
+    '<path d="' + line + '" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>' +
+    dots + labels + '</svg></div>';
+}
+
+/* ---------- navigation ---------- */
+function setTab(tab, skipHash){
+  if(!TITLES[tab]) tab = 'overview';
+  state.tab = tab;
+  $$('#nav button').forEach(function(b){ b.classList.toggle('active', b.getAttribute('data-tab') === tab); });
+  $('#pageTitle').textContent = TITLES[tab];
+  $('#pageSub').textContent = SUBS[tab];
+  if(!skipHash) { try { history.replaceState(null, '', '#' + tab); } catch(e){} }
+  loadTab();
+}
+function loadTab(){
+  if(state.tab === 'overview') loadOverview();
+  else if(state.tab === 'users') loadUsers();
+  else if(state.tab === 'answers') loadAnswers();
+  else if(state.tab === 'releases') loadReleases();
+  else if(state.tab === 'restrictions') loadRestrictions();
+  else if(state.tab === 'archive') loadArchive();
+}
+$$('#nav button').forEach(function(b){
+  b.addEventListener('click', function(){ setTab(b.getAttribute('data-tab')); });
+});
+$('#refreshBtn').addEventListener('click', function(){ loadTab(); });
+$('#sideRefresh').addEventListener('click', function(e){ e.preventDefault(); loadTab(); });
+window.addEventListener('hashchange', function(){
+  var t = location.hash.replace('#','');
+  if(TITLES[t] && t !== state.tab) setTab(t, true);
+});
+
+/* ================= OVERVIEW ================= */
+function loadOverview(){
+  setLoading();
+  var rangeKey = state.overviewRange.key;
+  if(rangeKey === 'custom'){
+    var m = rangeMs(state.overviewRange);
+    state.overviewRange.fromMs = m.from; state.overviewRange.toMs = m.to;
+  }
+  api('/api/admin/overview' + rangeQuery(state.overviewRange)).then(function(d){
+    state.overview = d;
+    paintOverview();
+    var rel = (d.releases || []).filter(function(r){ return r.active; })[0];
+    $('#navRelease').textContent = rel ? ('v' + rel.version) : '';
+  }).catch(showError);
+}
+function paintOverview(){
+  var d = state.overview; if(!d) return;
+  var t = d.totals, p = d.period, pt = p.totals, dl = p.delta || {};
+  var html = '';
+  html += '<div class="stack">';
+  html += '<div class="card"><div class="row between" style="align-items:flex-start"><div><h2>Період</h2><div class="hint">' + esc(d.range.label) + ' · оновлено ' + esc(fmtDate(Date.parse(d.generatedAt))) + '</div></div>' + rangeBarHtml('ovrange', state.overviewRange) + '</div></div>';
+  html += '<div class="grid g5">' +
+    kpi('Усього користувачів', numFmt(t.installs), 'активні: ' + numFmt(t.activeToday) + ' сьогодні · ' + numFmt(t.active7d) + ' за 7д · ' + numFmt(t.active30d) + ' за 30д') +
+    kpi('Відповідей усього', numFmt(t.answers), 'помилок: ' + numFmt(t.errors) + ' · ' + t.errorRatePct + '%') +
+    kpi('Токенів усього', numFmt(t.tokensTotal), 'пошук у ' + t.searchUsedPct + '% відповідей') +
+    kpi('Сер. час відповіді', fmtDur(t.avgDurationMs), 'медіана ' + fmtDur(t.medianDurationMs) + ' · p95 ' + fmtDur(t.p95DurationMs)) +
+    kpi('Нових сьогодні', numFmt(t.newToday), 'запусків усього: ' + numFmt(t.launches)) +
+  '</div>';
+  html += '<div class="grid g5">' +
+    kpi('Активні за період', numFmt(pt.activeUsers), 'нових: ' + numFmt(pt.installsNew), dl.activeUsers) +
+    kpi('Відповіді за період', numFmt(pt.answers), 'запитів: ' + numFmt(pt.requests) + (dl.answers !== undefined ? '' : ''), dl.answers) +
+    kpi('Помилки за період', numFmt(pt.errors), pt.errorRatePct + '% від запитів', dl.errors) +
+    kpi('Токени за період', numFmt(pt.tokensTotal), '≈ ' + numFmt(pt.avgTokensPerRequest) + ' на відповідь', dl.tokensTotal) +
+    kpi('Швидкість', fmtDur(pt.medianDurationMs), 'сер. ' + fmtDur(pt.avgDurationMs) + ' · p95 ' + fmtDur(pt.p95DurationMs)) +
+  '</div>';
+  var metrics = [['success','Відповіді'],['requests','Запити'],['errors','Помилки'],['tokens','Токени'],['users','Активні']];
+  html += '<div class="card"><div class="section-head"><div><h2>Динаміка</h2><div class="hint">' + esc(p.range.bucket) + ' · ' + esc(p.range.bucketMs >= 86400000 ? 'день' : (p.range.bucketMs >= 3600000 ? 'година' : 'хвилина')) + '</div></div><div class="tabs-chips" id="chartTabs">';
+  metrics.forEach(function(m){ html += '<button data-metric="' + m[0] + '" class="' + (state.chartMetric === m[0] ? 'active' : '') + '">' + m[1] + '</button>'; });
+  html += '</div></div><div id="chartArea">' + buildChart(p.rateSeries, state.chartMetric) + '</div>';
+  html += '<div class="row small muted" style="margin-top:10px;gap:16px"><span>Пік/год: <b>' + numFmt(p.peaks.hour && p.peaks.hour.count) + '</b></span><span>Пік/день: <b>' + numFmt(p.peaks.day && p.peaks.day.count) + '</b></span><span>Сер. запитів/активного: <b>' + pt.avgRequestsPerActiveUser + '</b></span></div></div>';
+
+  html += '<div class="grid g2">';
+  html += '<div class="card"><div class="section-head"><div><h2>Воронка</h2><div class="hint">від встановлення до першої відповіді</div></div></div>';
+  var fun = d.funnel;
+  [['Встановили', fun.installs, 100], ['Дозвіл поверх вікон', fun.overlay, fun.overlayPct], ['Запуск помічника', fun.started, fun.startedPct], ['Отримали відповідь', fun.answered, fun.answeredPct]].forEach(function(x){
+    html += '<div class="bar-row"><div class="bar-label">' + x[0] + '</div><div class="bar-track"><div class="bar-fill" style="width:' + Math.max(2,Math.round(x[2])) + '%"></div></div><div class="bar-val">' + numFmt(x[1]) + ' · ' + x[2] + '%</div></div>';
+  });
+  html += '</div>';
+  html += '<div class="card"><div class="section-head"><div><h2>Повернення</h2><div class="hint">користувачі, що повернулись наступного дня</div></div></div>';
+  html += '<div class="grid g2">' + kpi('На 1-й день', d.retention.d1Pct + '%', 'база: ' + numFmt(d.retention.d1Base)) + kpi('На 7-й день', d.retention.d7Pct + '%', 'база: ' + numFmt(d.retention.d7Base)) + '</div>';
+  html += '<hr class="sep"><div class="row small muted"><span>Android: <b>' + numFmt(d.platform.android) + '</b></span><span>iOS: <b>' + numFmt(d.platform.ios) + '</b></span><span>Інші: <b>' + numFmt(d.platform.other) + '</b></span></div></div>';
+  html += '</div>';
+
+  html += '<div class="card"><div class="section-head"><div><h2>Останні відповіді</h2><div class="hint">свіжі запити користувачів</div></div><button class="btn sm ghost" id="goAnswers">Усі відповіді →</button></div>';
+  if(!d.recentAnswers || !d.recentAnswers.length) html += '<div class="empty">Ще немає відповідей</div>';
+  else {
+    html += '<div class="stack" style="gap:8px">';
+    d.recentAnswers.forEach(function(a){
+      var ok = a.status === 'success';
+      html += '<div class="list-item"><div class="row between"><div style="min-width:0;flex:1"><div class="question-snippet">' + esc(a.question || (ok ? '(без тексту питання)' : (a.error || 'Помилка'))) + '</div>';
+      html += '<div class="answer-line">' + (ok ? ('<b>' + esc(a.answerLetter || '') + '</b> ' + esc(a.answerText || '')) : ('<span style="color:#fda4af">' + esc(a.error || 'error') + '</span>')) + '</div></div>';
+      html += '<div style="text-align:right;flex:0 0 auto"><div class="small">' + badge(ok ? 'ok' : 'error', ok ? 'ok' : 'danger') + '</div><div class="small muted" style="margin-top:4px">' + esc(a.device || '') + ' · v' + esc(a.appVersion || '—') + '</div><div class="small muted">' + esc(fmtDate(a.ts)) + ' · ' + fmtDur(a.durationMs) + '</div></div></div></div>';
+    });
+    html += '</div>';
+  }
+  html += '</div>';
+
+  html += '<div class="grid g3">';
+  html += '<div class="card"><h2>Пристрої</h2><div class="hint" style="margin-bottom:10px">за користувачами</div>' + barList(d.byDevice, 8, 'Немає пристроїв') + '</div>';
+  html += '<div class="card"><h2>Версії застосунку</h2><div class="hint" style="margin-bottom:10px">за користувачами</div>' + barList(d.byVersion, 8, 'Немає версій') + '</div>';
+  html += '<div class="card"><h2>Країни</h2><div class="hint" style="margin-bottom:10px">за користувачами</div>' + barList(d.byCountry, 8, 'Немає країн') + '</div>';
+  html += '</div>';
+
+  html += '<div class="grid g3">';
+  html += '<div class="card"><h2>Режими</h2><div class="hint" style="margin-bottom:10px">відповіді за весь час</div>' + barList(d.byMode, 8, 'Немає даних') + '</div>';
+  html += '<div class="card"><h2>Помилки</h2><div class="hint" style="margin-bottom:10px">за весь час</div>' + barList(d.byError, 8, 'Помилок немає') + '</div>';
+  html += '<div class="card"><h2>Активність за годинами</h2><div class="hint" style="margin-bottom:10px">запити за період (Київ)</div>' + hourBars(p.byHour) + '</div>';
+  html += '</div>';
+
+  html += '<div class="grid g2">';
+  var rel = (d.releases || []).filter(function(r){ return r.active; })[0];
+  html += '<div class="card"><div class="section-head"><div><h2>Роздача оновлень</h2><div class="hint">активний реліз для застосунку</div></div><button class="btn sm ghost" id="goReleases">Керувати →</button></div>';
+  if(rel) html += '<div class="row" style="gap:10px;margin-top:6px">' + badge('v' + rel.version, 'ok') + '<b>' + esc(rel.title || 'Без заголовка') + '</b></div><div class="small muted" style="margin-top:6px">Опубліковано ' + esc(fmtDate(rel.publishedAt)) + ' · завантажень: ' + numFmt(rel.downloads) + ' · ' + fmtBytes(rel.size) + '</div>';
+  else html += '<div class="empty" style="margin-top:8px">Активного релізу немає. <button class="btn sm primary" id="goReleases2" style="margin-left:8px">Завантажити APK</button></div>';
+  html += '</div>';
+  var hist = d.history || {};
+  var legacy = hist.legacy || {};
+  html += '<div class="card"><div class="section-head"><div><h2>Архівна історія</h2><div class="hint">старі дані збережено, ключі й провайдери приховані</div></div><button class="btn sm ghost" id="goArchive">Архів →</button></div>';
+  html += '<div class="grid g3" style="margin-top:6px">' + kpi('Запитів старого пулу', numFmt(legacy.requests || 0), 'успішних: ' + numFmt(legacy.success || 0)) + kpi('Токенів старого пулу', numFmt((legacy.tokensIn || 0) + (legacy.tokensOut || 0)), 'вхід ' + numFmt(legacy.tokensIn || 0) + ' · вихід ' + numFmt(legacy.tokensOut || 0)) + kpi('Подій у базі', numFmt(hist.eventsCount || 0), 'з ' + esc(fmtDate(hist.eventsMinTs).slice(0,10)) + ' по ' + esc(fmtDate(hist.eventsMaxTs).slice(0,10))) + '</div></div>';
+  html += '</div>';
+
+  html += '</div>';
+  $('#view').innerHTML = html;
+  bindRangeBar('ovrange', state.overviewRange, loadOverview);
+  $$('#chartTabs button').forEach(function(b){
+    b.addEventListener('click', function(){
+      state.chartMetric = b.getAttribute('data-metric');
+      $$('#chartTabs button').forEach(function(x){ x.classList.toggle('active', x === b); });
+      $('#chartArea').innerHTML = buildChart(state.overview.period.rateSeries, state.chartMetric);
+    });
+  });
+  var ga = $('#goAnswers'); if(ga) ga.addEventListener('click', function(){ setTab('answers'); });
+  var gr = $('#goReleases'); if(gr) gr.addEventListener('click', function(){ setTab('releases'); });
+  var gr2 = $('#goReleases2'); if(gr2) gr2.addEventListener('click', function(){ setTab('releases'); });
+  var gar = $('#goArchive'); if(gar) gar.addEventListener('click', function(){ setTab('archive'); });
+}
+function hourBars(arr){
+  if(!arr || !arr.length) return '<div class="empty">Немає даних</div>';
+  var max = Math.max.apply(null, arr.map(function(x){ return x.requests; }).concat([1]));
+  var html = '<div style="display:flex;align-items:flex-end;gap:3px;height:96px">';
+  arr.forEach(function(x){
+    var h = Math.round((x.requests || 0) * 100 / max);
+    html += '<div title="' + pad2(x.hour) + ':00 — ' + numFmt(x.requests) + ' запитів" style="flex:1;min-width:4px;height:' + Math.max(3,h) + '%;background:linear-gradient(180deg,#38bdf8,#1e6f96);border-radius:4px 4px 0 0"></div>';
+  });
+  html += '</div><div class="row small muted" style="justify-content:space-between;margin-top:4px"><span>00</span><span>06</span><span>12</span><span>18</span><span>23</span></div>';
+  return html;
+}
+
+/* ================= USERS ================= */
+function loadUsers(){
+  setLoading();
+  var u = state.users;
+  var q = '?page=' + u.page + '&search=' + encodeURIComponent(u.search) + '&status=' + encodeURIComponent(u.status) + '&platform=' + encodeURIComponent(u.platform) + '&version=' + encodeURIComponent(u.version) + '&sort=' + encodeURIComponent(u.sort);
+  api('/api/admin/users' + q).then(function(d){ u.data = d; paintUsers(); }).catch(showError);
+}
+function paintUsers(){
+  var u = state.users, d = u.data;
+  var html = '<div class="stack">';
+  html += '<div class="card"><div class="filters">';
+  html += '<div class="field f4"><label>Пошук</label><input type="text" id="uSearch" placeholder="ID, пристрій, країна, версія…" value="' + esc(u.search) + '"></div>';
+  html += '<div class="field f2"><label>Статус</label><select id="uStatus"><option value="all"' + (u.status==='all'?' selected':'') + '>Усі</option><option value="active"' + (u.status==='active'?' selected':'') + '>Активні</option><option value="banned"' + (u.status==='banned'?' selected':'') + '>Заблоковані</option><option value="limited"' + (u.status==='limited'?' selected':'') + '>З лімітом</option><option value="with_answers"' + (u.status==='with_answers'?' selected':'') + '>З відповідями</option></select></div>';
+  html += '<div class="field f2"><label>Платформа</label><select id="uPlatform"><option value="all"' + (u.platform==='all'?' selected':'') + '>Усі</option><option value="android"' + (u.platform==='android'?' selected':'') + '>Android</option><option value="ios"' + (u.platform==='ios'?' selected':'') + '>iOS</option></select></div>';
+  html += '<div class="field f2"><label>Версія</label><input type="text" id="uVersion" placeholder="напр. 2.1.2" value="' + esc(u.version) + '"></div>';
+  html += '<div class="field f2"><label>Сортування</label><select id="uSort"><option value="last_desc"' + (u.sort==='last_desc'?' selected':'') + '>Остання активність</option><option value="first_desc"' + (u.sort==='first_desc'?' selected':'') + '>Новіші</option><option value="answers_desc"' + (u.sort==='answers_desc'?' selected':'') + '>Більше відповідей</option><option value="tokens_desc"' + (u.sort==='tokens_desc'?' selected':'') + '>Більше токенів</option><option value="errors_desc"' + (u.sort==='errors_desc'?' selected':'') + '>Більше помилок</option><option value="active_days_desc"' + (u.sort==='active_days_desc'?' selected':'') + '>Більше днів активності</option></select></div>';
+  html += '<div class="field f2" style="align-self:end"><button class="btn sm" id="uReset">Скинути</button></div>';
+  html += '</div></div>';
+  html += '<div class="card"><div class="section-head"><div><h2>Користувачі <span class="muted small">(' + numFmt(d.total) + ')</span></h2><div class="hint">Натисніть на рядок, щоб відкрити картку й керувати доступом</div></div></div>';
+  if(!d.users.length) html += '<div class="empty">Нічого не знайдено</div>';
+  else {
+    html += '<div class="table-wrap"><table><thead><tr><th>Користувач</th><th>Пристрій</th><th>Країна</th><th>Версія</th><th>Остання активність</th><th>Відповіді</th><th>Токени</th><th>Статус</th></tr></thead><tbody>';
+    d.users.forEach(function(x){
+      var st = x.banned ? badge('заблоковано','danger') : (x.dailyLimit > 0 ? badge('ліміт ' + x.dailyLimit,'warn') : badge('активний','ok'));
+      html += '<tr class="clickable" data-user="' + esc(x.id) + '"><td><div class="mono small">' + esc(x.idShort) + '…</div><div class="small muted">' + esc(x.platform === 'ios' ? 'iOS' : 'Android') + ' · ' + x.activeDays + ' дн. активності</div></td><td><div>' + esc(x.device) + '</div><div class="small muted">' + esc(x.rawDevice) + '</div></td><td>' + esc(x.country || '—') + '</td><td class="nowrap">' + esc(x.appVersion || '—') + '</td><td class="nowrap"><div>' + esc(fmtDate(x.lastTs)) + '</div><div class="small muted">' + esc(ago(x.lastTs)) + '</div></td><td>' + numFmt(x.answers) + '<div class="small muted">помилок: ' + numFmt(x.errors) + '</div></td><td>' + numFmt(x.tokens) + '</td><td>' + st + '</td></tr>';
+    });
+    html += '</tbody></table></div>';
+  }
+  html += '<div class="pager"><div class="small muted">Сторінка ' + d.page + ' з ' + d.pages + ' · усього ' + numFmt(d.total) + '</div><div class="row"><button class="btn sm" id="uPrev"' + (d.page <= 1 ? ' disabled' : '') + '>← Назад</button><button class="btn sm" id="uNext"' + (d.page >= d.pages ? ' disabled' : '') + '>Далі →</button></div></div>';
+  html += '</div></div>';
+  $('#view').innerHTML = html;
+  var searchTimer = null;
+  function apply(){ u.page = 1; loadUsers(); }
+  $('#uSearch').addEventListener('input', function(){ u.search = this.value; if(searchTimer) clearTimeout(searchTimer); searchTimer = setTimeout(apply, 350); });
+  $('#uSearch').addEventListener('keydown', function(e){ if(e.key === 'Enter'){ if(searchTimer) clearTimeout(searchTimer); apply(); } });
+  $('#uStatus').addEventListener('change', function(){ u.status = this.value; apply(); });
+  $('#uPlatform').addEventListener('change', function(){ u.platform = this.value; apply(); });
+  $('#uVersion').addEventListener('change', function(){ u.version = this.value.trim(); apply(); });
+  $('#uSort').addEventListener('change', function(){ u.sort = this.value; apply(); });
+  $('#uReset').addEventListener('click', function(){ state.users = { page:1, search:'', status:'all', platform:'all', version:'', sort:'last_desc', data:null }; loadUsers(); });
+  $('#uPrev').addEventListener('click', function(){ if(u.page > 1){ u.page--; loadUsers(); } });
+  $('#uNext').addEventListener('click', function(){ if(u.data && u.page < u.data.pages){ u.page++; loadUsers(); } });
+  $$('[data-user]').forEach(function(tr){ tr.addEventListener('click', function(){ openUser(tr.getAttribute('data-user')); }); });
+}
+function statusBadge(x){
+  if(!x) return badge('активний','ok');
+  if(x.banned) return badge('заблоковано','danger');
+  if(x.dailyLimit > 0) return badge('ліміт ' + x.dailyLimit,'warn');
+  return badge('активний','ok');
+}
+function openUser(id){
+  openModal('<div class="loading">Завантаження картки…</div>');
+  api('/api/admin/user?id=' + encodeURIComponent(id)).then(function(d){
+    state.modal = d;
+    paintUserModal(d);
+  }).catch(function(e){ openModal(modalHead('Помилка','') + '<div class="empty">' + esc(e.message || e) + '</div>'); });
+}
+function paintUserModal(d){
+  var x = d.user || {};
+  var html = modalHead(x.device || x.idShort || 'Користувач', (x.id || d.id));
+  html += '<div class="row" style="margin-bottom:12px">' + statusBadge(d.access) + (x.appVersion ? badge('v' + x.appVersion, 'info') : '') + (x.platform ? badge(x.platform, 'purple') : '') + (x.country ? badge(x.country, '') : '') + '<button class="btn sm ghost" data-copy="' + esc(d.id) + '">Копіювати ID</button></div>';
+  html += '<div class="grid g4" style="margin-bottom:12px">' +
+    kpi('Відповіді', numFmt(x.answers || 0), 'помилок: ' + numFmt(x.errors || 0)) +
+    kpi('Токени', numFmt(x.tokens || 0), 'середньо: ' + fmtDur(x.avgDurationMs || 0)) +
+    kpi('Активність', numFmt(x.activeDays || 0) + ' дн.', 'запусків: ' + numFmt(x.launches || 0)) +
+    kpi('Перший візит', x.firstSeen || '—', 'останній: ' + (x.lastSeen || '—')) +
+  '</div>';
+  html += '<div class="row" style="margin-bottom:12px"><button class="btn sm danger" id="umBan">Заблокувати</button><button class="btn sm" id="umUnban">Розблокувати</button><button class="btn sm" id="umLimit">Ліміт на день</button><button class="btn sm ghost" id="umClear">Скинути доступ</button></div>';
+  html += '<div id="userActionPanel"></div>';
+  html += '<div class="grid g2" style="margin-top:12px"><div class="card"><h3>Налаштування</h3>';
+  var settings = x.settings || {};
+  var keys = Object.keys(settings);
+  if(!keys.length) html += '<div class="small muted" style="margin-top:8px">Немає збережених налаштувань</div>';
+  else { html += '<div class="kv" style="margin-top:8px">'; keys.forEach(function(k){ html += '<div class="k">' + esc(k) + '</div><div class="mono small">' + esc(settings[k]) + '</div>'; }); html += '</div>'; }
+  html += '</div><div class="card"><h3>Доступ</h3><div class="kv" style="margin-top:8px"><div class="k">Заблоковано</div><div>' + (d.access && d.access.banned ? 'так' : 'ні') + '</div><div class="k">Причина</div><div>' + esc((d.access && d.access.reason) || '—') + '</div><div class="k">Денний ліміт</div><div>' + ((d.access && d.access.dailyLimit) || 0) + '</div><div class="k">Оновлено</div><div>' + esc(d.access && d.access.updatedAt ? fmtDate(d.access.updatedAt) : '—') + '</div></div></div></div>';
+  html += '<div class="card" style="margin-top:12px"><h3>Хронологія <span class="muted small">(' + d.timeline.length + ')</span></h3><div class="timeline" style="margin-top:10px;max-height:360px;overflow:auto">';
+  if(!d.timeline.length) html += '<div class="empty">Подій немає</div>';
+  d.timeline.slice(0, 120).forEach(function(t){
+    var cls = t.kind === 'error' ? 'danger' : (t.kind === 'answer' ? 'ok' : (t.kind === 'launch' ? 'info' : ''));
+    html += '<div class="tl-item"><div class="tl-time">' + esc(fmtDate(t.ts)) + '</div><div><div class="row" style="gap:6px"><span class="tl-title">' + esc(t.title) + '</span>' + (t.kind === 'answer' ? badge('відповідь', 'ok') : (t.kind === 'error' ? badge('помилка', 'danger') : '')) + '</div>';
+    if(t.kind === 'answer'){
+      if(t.ansLetter || t.ansText) html += '<div class="tl-detail"><b>' + esc(t.ansLetter || '') + '</b> ' + esc(t.ansText || '') + (t.durationMs ? ' · ' + fmtDur(t.durationMs) : '') + (t.tokens ? ' · ' + numFmt(t.tokens) + ' ток.' : '') + '</div>';
+      if(t.detail) html += '<div class="tl-detail">' + esc(t.detail) + '</div>';
+      if(t.explanation) html += '<div class="tl-detail">' + esc(t.explanation) + '</div>';
+    } else if(t.detail || t.error){
+      html += '<div class="tl-detail">' + esc(t.detail || t.error) + '</div>';
+    }
+    html += '</div></div>';
+  });
+  html += '</div></div>';
+  openModal(html);
+  $$('[data-copy]', $('#modalBox')).forEach(function(b){ b.addEventListener('click', function(){ copyText(b.getAttribute('data-copy')); }); });
+  function reloadUser(){ var uid = (state.modal && state.modal.id) || d.id; openUser(uid); if(state.users.data) loadUsers(); }
+  $('#umUnban').addEventListener('click', function(){
+    api('/api/admin/control', { json: { action: 'unban', installId: d.id } }).then(function(){ toast('Користувача розблоковано', 'ok'); reloadUser(); }).catch(function(e){ toast(e.message, 'err'); });
+  });
+  $('#umClear').addEventListener('click', function(){
+    api('/api/admin/control', { json: { action: 'clear', installId: d.id } }).then(function(){ toast('Доступ скинуто', 'ok'); reloadUser(); }).catch(function(e){ toast(e.message, 'err'); });
+  });
+  $('#umBan').addEventListener('click', function(){ showUserActionPanel('ban', d); });
+  $('#umLimit').addEventListener('click', function(){ showUserActionPanel('limit', d); });
+}
+function showUserActionPanel(kind, d){
+  var panel = $('#userActionPanel');
+  if(kind === 'ban' && !(state.restrictions && state.restrictions.data)){
+    api('/api/admin/restrictions').then(function(res){ state.restrictions.data = res; showUserActionPanel(kind, d); }).catch(function(e){ toast(e.message, 'err'); });
+    return;
+  }
+  var html = '';
+  if(kind === 'ban'){
+    var presets = (state.restrictions && state.restrictions.data && state.restrictions.data.presets || []).filter(function(p){ return p.kind === 'ban'; });
+    html += '<div class="card" style="border-color:rgba(251,113,133,.35)"><h3>Заблокувати користувача</h3><div class="field" style="margin-top:8px"><label>Швидкий текст (пресет)</label><select id="banPreset"><option value="">— свій текст —</option>';
+    presets.forEach(function(p,i){ html += '<option value="' + i + '">' + esc(p.name) + '</option>'; });
+    html += '</select></div><div class="field" style="margin-top:8px"><label>Причина (показується користувачу)</label><textarea id="banReason" placeholder="Опишіть причину…">' + esc((d.access && d.access.reason) || '') + '</textarea></div><div class="row" style="margin-top:10px"><button class="btn sm danger" id="banConfirm">Заблокувати</button><button class="btn sm ghost" id="banCancel">Скасувати</button></div></div>';
+  } else {
+    var presetsL = [0, 10, 20, 50, 100, 200, 500];
+    html += '<div class="card" style="border-color:rgba(251,191,36,.35)"><h3>Денний ліміт відповідей</h3><div class="small muted">0 = без ліміту. Ліміт діє для цього встановлення.</div><div class="row" style="margin-top:9px">';
+    presetsL.forEach(function(v){ html += '<button class="btn sm" data-limit="' + v + '">' + (v === 0 ? 'Без ліміту' : v) + '</button>'; });
+    html += '</div><div class="row" style="margin-top:9px"><input type="number" id="limitCustom" min="0" style="width:140px" value="' + ((d.access && d.access.dailyLimit) || 0) + '"><button class="btn sm primary" id="limitConfirm">Застосувати</button><button class="btn sm ghost" id="limitCancel">Скасувати</button></div></div>';
+  }
+  panel.innerHTML = html;
+  var cancel = $('#' + (kind === 'ban' ? 'banCancel' : 'limitCancel'));
+  if(cancel) cancel.addEventListener('click', function(){ panel.innerHTML = ''; });
+  if(kind === 'ban'){
+    var reasonEl = $('#banReason');
+    var sel = $('#banPreset');
+    if(sel) sel.addEventListener('change', function(){
+      if(sel.value === '') return;
+      var p = presets[Number(sel.value)]; if(p) reasonEl.value = p.body || '';
+    });
+    $('#banConfirm').addEventListener('click', function(){
+      var reason = reasonEl.value.trim();
+      if(!reason && !confirm('Заблокувати без тексту причини?')) return;
+      api('/api/admin/control', { json: { action: 'ban', installId: d.id, reason: reason } }).then(function(){ toast('Користувача заблоковано', 'ok'); openUser(d.id); if(state.users.data) loadUsers(); }).catch(function(e){ toast(e.message, 'err'); });
+    });
+  } else {
+    $$('[data-limit]').forEach(function(b){ b.addEventListener('click', function(){ $('#limitCustom').value = b.getAttribute('data-limit'); }); });
+    $('#limitConfirm').addEventListener('click', function(){
+      var lim = parseInt($('#limitCustom').value, 10) || 0;
+      api('/api/admin/control', { json: { action: 'set_limit', installId: d.id, dailyLimit: lim } }).then(function(){ toast('Ліміт оновлено', 'ok'); openUser(d.id); if(state.users.data) loadUsers(); }).catch(function(e){ toast(e.message, 'err'); });
+    });
+  }
+}
+
+/* ================= ANSWERS / EVENTS ================= */
+function loadAnswers(){
+  setLoading();
+  var a = state.answers;
+  var m = rangeMs(state.answersRange);
+  var q = '?kind=' + encodeURIComponent(a.kind) + '&page=' + a.page + '&search=' + encodeURIComponent(a.search) + '&status=' + encodeURIComponent(a.kind === 'answers' ? a.status : 'all') + '&platform=' + encodeURIComponent(a.platform) + '&mode=' + encodeURIComponent(a.mode) + '&version=' + encodeURIComponent(a.version) + '&eventType=' + encodeURIComponent(a.kind === 'events' ? a.eventType : '');
+  if(m.from) q += '&from=' + encodeURIComponent(m.from);
+  if(m.to) q += '&to=' + encodeURIComponent(m.to);
+  api('/api/admin/answers' + q).then(function(d){ a.data = d; paintAnswers(); }).catch(showError);
+}
+function paintAnswers(){
+  var a = state.answers, d = a.data;
+  var days = rangeDays(state.answersRange);
+  var html = '<div class="stack">';
+  html += '<div class="card"><div class="row between" style="margin-bottom:10px"><div class="tabs-chips" id="ansKind"><button data-kind="answers" class="' + (a.kind==='answers'?'active':'') + '">Відповіді</button><button data-kind="events" class="' + (a.kind==='events'?'active':'') + '">Усі події</button></div>' + rangeBarHtml('ansrange', state.answersRange) + '</div>';
+  html += '<div class="filters">';
+  html += '<div class="field f4"><label>Пошук</label><input type="text" id="aSearch" placeholder="питання, відповідь, ID, пристрій…" value="' + esc(a.search) + '"></div>';
+  if(a.kind === 'answers'){
+    html += '<div class="field f2"><label>Статус</label><select id="aStatus"><option value="all"' + (a.status==='all'?' selected':'') + '>Усі</option><option value="success"' + (a.status==='success'?' selected':'') + '>Успішні</option><option value="error"' + (a.status==='error'?' selected':'') + '>Помилки</option></select></div>';
+  } else {
+    html += '<div class="field f2"><label>Подія</label><select id="aEvent"><option value="">Усі</option>';
+    ['install','app_open','overlay_allowed','assistant_started','answer_success','answer_error','prep_used','setting_change','icon_changed','bubble_color_changed','stealth_changed'].forEach(function(ev){ html += '<option value="' + ev + '"' + (a.eventType===ev?' selected':'') + '>' + ev + '</option>'; });
+    html += '</select></div>';
+  }
+  html += '<div class="field f2"><label>Платформа</label><select id="aPlatform"><option value=""' + (!a.platform?' selected':'') + '>Усі</option><option value="android"' + (a.platform==='android'?' selected':'') + '>Android</option><option value="ios"' + (a.platform==='ios'?' selected':'') + '>iOS</option></select></div>';
+  html += '<div class="field f2"><label>Режим</label><input type="text" id="aMode" placeholder="напр. MAX" value="' + esc(a.mode) + '"></div>';
+  html += '<div class="field f2"><label>Версія</label><input type="text" id="aVersion" placeholder="напр. 2.1.2" value="' + esc(a.version) + '"></div>';
+  html += '</div>';
+  html += '<hr class="sep"><div class="row between"><div class="row"><a class="btn sm ghost" href="' + withToken('/api/export?type=answers&format=csv&days=' + days) + '">Експорт відповідей CSV</a><a class="btn sm ghost" href="' + withToken('/api/export?type=answers&format=json&days=' + days) + '">JSON</a><a class="btn sm ghost" href="' + withToken('/api/export?type=events&format=json&days=' + days) + '">Усі події JSON</a></div><div class="small muted">' + (d.total ? ('Знайдено: ' + numFmt(d.total)) : '') + '</div></div>';
+  html += '</div>';
+  html += '<div class="card"><div class="section-head"><div><h2>' + (a.kind === 'answers' ? 'Відповіді' : 'Журнал подій') + ' <span class="muted small">(' + numFmt(d.total) + ')</span></h2><div class="hint">' + (a.kind === 'answers' ? 'Натисніть на рядок, щоб побачити повне питання й варіанти' : 'Усі події, крім налаштувань-знімків') + '</div></div></div>';
+  if(!d.rows.length) html += '<div class="empty">Нічого не знайдено</div>';
+  else if(a.kind === 'answers'){
+    html += '<div class="stack" style="gap:8px">';
+    d.rows.forEach(function(r, idx){
+      var ok = r.status === 'success';
+      html += '<div class="list-item clickable" data-row="' + idx + '" style="cursor:pointer"><div class="row between"><div style="min-width:0;flex:1"><div class="question-snippet">' + esc(r.question || (ok ? '(без тексту питання)' : (r.error || 'Помилка'))) + '</div>';
+      html += '<div class="answer-line">' + (ok
+        ? ('<b>' + esc(r.answerLetter || '') + '</b> ' + esc(r.answerText || '') + (r.explanation ? ' — ' + esc(r.explanation.slice(0,160)) : ''))
+        : ('<span style="color:#fda4af">' + esc(r.error || 'error') + '</span>')) + '</div>';
+      html += '<div class="small muted" style="margin-top:4px">' + esc(r.device || 'unknown') + ' · v' + esc(r.appVersion || '—') + ' · ' + esc(r.platform) + (r.mode ? ' · ' + esc(r.mode) : '') + ' · ID ' + esc(r.installShort) + '…</div></div>';
+      html += '<div style="text-align:right;flex:0 0 auto"><div>' + badge(ok ? 'успіх' : 'помилка', ok ? 'ok' : 'danger') + '</div><div class="small muted" style="margin-top:4px">' + esc(fmtDate(r.ts)) + '</div><div class="small muted">' + fmtDur(r.durationMs) + (r.tokens ? ' · ' + numFmt(r.tokens) + ' ток.' : '') + (r.confidence != null ? ' · conf ' + r.confidence : '') + '</div></div></div></div>';
+    });
+    html += '</div>';
+  } else {
+    html += '<div class="table-wrap"><table><thead><tr><th>Час</th><th>Подія</th><th>Користувач</th><th>Пристрій</th><th>Деталі</th></tr></thead><tbody>';
+    d.rows.forEach(function(r, idx){
+      var detail = r.event === 'answer_success' ? (r.answerLetter + ' ' + r.answerText + (r.question ? ' · ' + r.question : '')) :
+        (r.event === 'answer_error' ? (r.error || 'error') :
+        (r.event === 'setting_change' ? (r.settingKey + ' = ' + r.settingValue) :
+        (r.event === 'settings_snapshot' ? '' : (r.mode || r.error || ''))));
+      html += '<tr class="clickable" data-row="' + idx + '"><td class="nowrap small">' + esc(fmtDate(r.ts)) + '</td><td>' + badge(r.event, r.event === 'answer_error' ? 'danger' : (r.event === 'answer_success' ? 'ok' : 'info')) + '</td><td class="mono small">' + esc(r.installShort) + '…</td><td class="small">' + esc(r.device || '') + '<div class="muted">v' + esc(r.appVersion || '—') + '</div></td><td class="small pre">' + esc(String(detail).slice(0, 220)) + '</td></tr>';
+    });
+    html += '</tbody></table></div>';
+  }
+  html += '<div class="pager"><div class="small muted">Сторінка ' + d.page + ' з ' + d.pages + '</div><div class="row"><button class="btn sm" id="aPrev"' + (d.page <= 1 ? ' disabled' : '') + '>← Назад</button><button class="btn sm" id="aNext"' + (d.page >= d.pages ? ' disabled' : '') + '>Далі →</button></div></div></div>';
+  html += '</div>';
+  $('#view').innerHTML = html;
+  bindRangeBar('ansrange', state.answersRange, function(){ state.answers.page = 1; loadAnswers(); });
+  $$('#ansKind button').forEach(function(b){ b.addEventListener('click', function(){ a.kind = b.getAttribute('data-kind'); a.page = 1; loadAnswers(); }); });
+  var st = null;
+  function apply(){ a.page = 1; loadAnswers(); }
+  $('#aSearch').addEventListener('input', function(){ a.search = this.value; if(st) clearTimeout(st); st = setTimeout(apply, 350); });
+  $('#aSearch').addEventListener('keydown', function(e){ if(e.key === 'Enter'){ if(st) clearTimeout(st); apply(); } });
+  var sSel = $('#aStatus'); if(sSel) sSel.addEventListener('change', function(){ a.status = this.value; apply(); });
+  var eSel = $('#aEvent'); if(eSel) eSel.addEventListener('change', function(){ a.eventType = this.value; apply(); });
+  $('#aPlatform').addEventListener('change', function(){ a.platform = this.value; apply(); });
+  $('#aMode').addEventListener('change', function(){ a.mode = this.value.trim(); apply(); });
+  $('#aVersion').addEventListener('change', function(){ a.version = this.value.trim(); apply(); });
+  $('#aPrev').addEventListener('click', function(){ if(a.page > 1){ a.page--; loadAnswers(); } });
+  $('#aNext').addEventListener('click', function(){ if(a.data && a.page < a.data.pages){ a.page++; loadAnswers(); } });
+  $$('[data-row]').forEach(function(el){
+    el.addEventListener('click', function(){
+      var row = a.data.rows[Number(el.getAttribute('data-row'))];
+      if(row) openEventModal(row);
+    });
+  });
+}
+function openEventModal(r){
+  var ok = r.status === 'success';
+  var html = modalHead(r.event === 'answer_success' ? 'Відповідь' : (r.event === 'answer_error' ? 'Помилка' : r.event), fmtDate(r.ts) + ' · ' + r.device + ' · v' + (r.appVersion || '—'));
+  html += '<div class="row" style="margin-bottom:12px">' + badge(ok ? 'успіх' : (r.status === 'error' ? 'помилка' : 'подія'), ok ? 'ok' : (r.status === 'error' ? 'danger' : 'info')) + badge(r.platform, 'purple') + (r.mode ? badge(r.mode, '') : '') + (r.searchUsed ? badge('пошук', 'warn') : '') + '</div>';
+  if(r.question){
+    html += '<div class="card"><div class="label small muted">Питання</div><div class="pre" style="margin-top:6px;font-weight:600">' + esc(r.question) + '</div></div>';
+  }
+  if(r.options && r.options.length){
+    html += '<div class="card" style="margin-top:10px"><div class="label small muted">Варіанти</div>';
+    r.options.forEach(function(o,i){ html += '<div style="padding:5px 0;border-bottom:1px solid rgba(28,42,63,.4)"><b>' + esc(String.fromCharCode(65 + Math.min(i,25)) + ')') + '</b> ' + esc(o) + '</div>'; });
+    html += '</div>';
+  }
+  if(ok){
+    html += '<div class="card" style="margin-top:10px"><div class="label small muted">Відповідь</div><div style="font-size:19px;font-weight:800;margin-top:6px">' + esc(r.answerLetter || '') + ' ' + esc(r.answerText || '') + '</div>' + (r.explanation ? '<div class="small muted pre" style="margin-top:8px">' + esc(r.explanation) + '</div>' : '') + '</div>';
+  }
+  if(r.error) html += '<div class="card" style="margin-top:10px;border-color:rgba(251,113,133,.35)"><div class="label small muted">Помилка</div><div style="margin-top:6px;color:#fda4af">' + esc(r.error) + '</div></div>';
+  html += '<div class="grid g3" style="margin-top:10px">' + kpi('Час відповіді', fmtDur(r.durationMs)) + kpi('Токени', numFmt(r.tokens), 'вхід ' + numFmt(r.promptTokens) + ' · вихід ' + numFmt(r.completionTokens)) + kpi('Впевненість', r.confidence == null ? '—' : String(r.confidence)) + '</div>';
+  html += '<div class="kv" style="margin-top:12px"><div class="k">Install ID</div><div class="mono small">' + esc(r.installId) + ' <button class="btn sm ghost" data-copy="' + esc(r.installId) + '">Копіювати</button></div><div class="k">Пристрій</div><div>' + esc(r.rawDevice) + '</div><div class="k">Країна</div><div>' + esc(r.country || '—') + '</div><div class="k">Android / iOS</div><div>' + esc(r.android || '—') + '</div>' + (r.settingKey ? '<div class="k">' + esc(r.settingKey) + '</div><div class="pre small">' + esc(r.settingValue) + '</div>' : '') + '</div>';
+  openModal(html);
+  $$('[data-copy]', $('#modalBox')).forEach(function(b){ b.addEventListener('click', function(){ copyText(b.getAttribute('data-copy')); }); });
+}
+
+/* ================= RELEASES ================= */
+function emptyReleaseForm(settings){
+  return { id: null, platform: 'android', version: '', versionCode: '', title: '', notes: '', showLater: true, showTelegram: true, showBanner: true, telegramUrl: (settings && settings.defaultTgUrl) || 'https://t.me/qrewsolver', mirrorGithub: false, presetName: '', active: false, file: null, inspect: null };
+}
+function loadReleases(){
+  setLoading();
+  api('/api/admin/releases').then(function(d){
+    state.releases.data = d;
+    if(!state.releases.form) state.releases.form = emptyReleaseForm(d.settings);
+    paintReleases();
+  }).catch(showError);
+}
+function syncReleaseFormFromDom(){
+  var f = state.releases.form; if(!f) return;
+  function val(id){ var el = $('#' + id); return el ? el.value : ''; }
+  function chk(id){ var el = $('#' + id); return el ? !!el.checked : false; }
+  f.version = val('relVersion').trim();
+  f.versionCode = val('relVersionCode').trim();
+  f.title = val('relTitle');
+  f.notes = val('relNotes');
+  f.telegramUrl = val('relTgUrl').trim();
+  f.showLater = chk('relShowLater');
+  f.showTelegram = chk('relShowTelegram');
+  f.showBanner = chk('relShowBanner');
+  f.mirrorGithub = chk('relMirror');
+}
+function releasePreviewHtml(f){
+  var ver = f.version || 'X.Y.Z';
+  var title = (f.title || '').trim() || ('Доступне оновлення Solver ' + ver);
+  var notes = (f.notes || '').trim() || 'Встановіть нову версію застосунку, щоб отримати виправлення й покращення.';
+  var html = '<div class="preview-dialog"><div class="pd-title">' + esc(title) + '</div><div class="pd-text">' + esc(notes) + '</div><div class="preview-actions"><span class="primary">Оновити</span>';
+  if(f.showTelegram) html += '<span class="link">Деталі в Telegram</span>';
+  if(f.showLater) html += '<span>Пізніше</span>';
+  html += '</div></div>';
+  return html;
+}
+function updateReleasePreview(){
+  syncReleaseFormFromDom();
+  var el = $('#relPreview'); if(el) el.innerHTML = releasePreviewHtml(state.releases.form);
+  var urlInput = $('#relTgUrl'); if(urlInput) urlInput.disabled = !state.releases.form.showTelegram;
+}
+function paintReleases(){
+  var data = state.releases.data; if(!data) return;
+  var f = state.releases.form || emptyReleaseForm(data.settings);
+  var active = data.releases.filter(function(r){ return r.active; })[0] || null;
+  var html = '<div class="stack">';
+  if(active){
+    html += '<div class="card" style="border-color:rgba(52,211,153,.32)"><div class="row between" style="align-items:flex-start"><div><div class="row">' + badge('активний реліз', 'ok') + badge('v' + active.version, 'info') + badge('versionCode ' + (active.versionCode || '—'), '') + '</div><h2 style="margin-top:8px;font-size:18px">' + esc(active.title || ('Solver ' + active.version)) + '</h2><div class="small muted" style="margin-top:3px">Опубліковано ' + esc(fmtDate(active.publishedAt)) + ' · ' + fmtBytes(active.size) + ' · завантажень: ' + numFmt(active.downloads) + '</div></div><div class="row"><a class="btn sm" href="' + withToken('/api/update/apk/' + active.id) + '">APK</a><button class="btn sm" data-rel-edit="' + active.id + '">Редагувати</button><button class="btn sm danger" data-rel-deactivate="' + active.id + '">Зняти з роздачі</button></div></div>';
+    html += '<div class="small pre" style="margin-top:10px;color:#cbd8ee">' + esc(active.notes || '') + '</div>';
+    html += '<div class="row small muted" style="margin-top:10px;gap:14px"><span>Кнопка «Пізніше»: <b>' + (active.options.showLater ? 'увімкнена' : 'вимкнена') + '</b></span><span>Telegram: <b>' + (active.options.showTelegram ? 'увімкнено' : 'вимкнено') + '</b></span><span>Банер: <b>' + (active.options.showBanner ? 'увімкнено' : 'вимкнено') + '</b></span>' + (active.githubReleaseUrl ? '<a href="' + esc(active.githubReleaseUrl) + '" target="_blank">GitHub release ↗</a>' : '') + '</div></div>';
+  } else {
+    html += '<div class="card"><div class="row between"><div><h2>Активного релізу немає</h2><div class="hint">Завантажте APK нижче й опублікуйте — застосунок побачить оновлення при наступній перевірці.</div></div>' + badge('роздача вимкнена', 'warn') + '</div></div>';
+  }
+
+  html += '<div class="split-2">';
+  html += '<div class="card"><div class="section-head"><div><h2>' + (f.id ? ('Редагування v' + esc(f.version)) : 'Новий реліз') + '</h2><div class="hint">APK зберігається на сервері та віддається застосунку напряму</div></div>' + (f.id ? '<button class="btn sm ghost" id="relNewBtn">+ Новий</button>' : '') + '</div>';
+  html += '<div class="stack" style="gap:12px">';
+  html += '<div><div class="field"><label>APK-файл' + (f.id ? ' (замінити, необовʼязково)' : '') + '</label><div class="dropzone' + (state.releases.file ? ' has' : '') + '" id="relDrop"><div id="relFileLabel">' + (state.releases.file ? ('<b>' + esc(state.releases.file.name) + '</b><div class="file-meta">' + fmtBytes(state.releases.file.size) + '</div>') : '<b>Натисніть, щоб вибрати APK</b><div class="file-meta">Версія та versionCode визначаться автоматично з AndroidManifest</div>') + '</div></div></div>';
+  if(state.releases.inspect){
+    var ins = state.releases.inspect;
+    html += '<div class="file-meta">Пакет: <b>' + esc(ins.packageName || 'не визначено') + '</b> · versionName: <b>' + esc(ins.versionName || '—') + '</b> · versionCode: <b>' + esc(ins.versionCode || '—') + '</b> · SHA-256: <span class="mono">' + esc((ins.sha256 || '').slice(0,16)) + '…</span></div>';
+  }
+  html += '</div>';
+  html += '<div class="grid g2"><div class="field"><label>Версія (versionName)</label><input type="text" id="relVersion" placeholder="2.1.3" value="' + esc(f.version) + '"></div><div class="field"><label>versionCode</label><input type="number" id="relVersionCode" min="1" placeholder="13" value="' + esc(f.versionCode) + '"></div></div>';
+  html += '<div class="field"><label>Заголовок вікна оновлення</label><input type="text" id="relTitle" placeholder="Напр. Solver 2.1.3 — виправлення" value="' + esc(f.title) + '"></div>';
+  html += '<div class="field"><label>Текст оновлення</label><textarea id="relNotes" rows="6" placeholder="Що нового…">' + esc(f.notes) + '</textarea></div>';
+  html += '<div class="row" style="align-items:flex-end"><div class="field" style="flex:1;min-width:200px"><label>Пресет тексту</label><select id="relPresetSel"><option value="">— оберіть пресет —</option>';
+  data.presets.filter(function(p){ return p.kind === 'release'; }).forEach(function(p){ html += '<option value="' + p.id + '">' + esc(p.name) + '</option>'; });
+  html += '</select></div><button class="btn sm" id="relApplyPreset">Застосувати</button><button class="btn sm ghost" id="relSavePresetOpen">Зберегти як пресет</button></div>';
+  html += '<div id="relSavePresetRow" style="display:none"><div class="row"><input type="text" id="relPresetName" placeholder="Назва пресета" style="flex:1;min-width:160px"><button class="btn sm primary" id="relSavePreset">Зберегти</button></div><div class="small muted" style="margin-top:5px">Пресет замінює <b>{version}</b> на поточну версію. Порожній заголовок пресета не змінює ваш заголовок.</div></div>';
+  html += '<hr class="sep">';
+  html += '<div class="grid g2"><label class="check"><input type="checkbox" id="relShowLater"' + (f.showLater ? ' checked' : '') + '><span><b>Кнопка «Пізніше»</b><span>Вимкнення робить вікно обовʼязковим</span></span></label><label class="check"><input type="checkbox" id="relShowTelegram"' + (f.showTelegram ? ' checked' : '') + '><span><b>Кнопка «Деталі в Telegram»</b><span>Показувати посилання в діалозі</span></span></label></div>';
+  html += '<div class="grid g2"><label class="check"><input type="checkbox" id="relShowBanner"' + (f.showBanner ? ' checked' : '') + '><span><b>Банер на головній</b><span>Тихе нагадування про оновлення</span></span></label><label class="check"' + (data.settings.githubMirrorAvailable ? '' : ' style="opacity:.55"') + '><input type="checkbox" id="relMirror"' + (f.mirrorGithub ? ' checked' : '') + (data.settings.githubMirrorAvailable ? '' : ' disabled') + '><span><b>Дзеркало GitHub</b><span>' + (data.settings.githubMirrorAvailable ? 'Створити release для старих версій' : 'Потрібен GITHUB_TOKEN на сервері') + '</span></span></label></div>';
+  html += '<div class="field"><label>Посилання Telegram</label><input type="text" id="relTgUrl" placeholder="https://t.me/qrewsolver" value="' + esc(f.telegramUrl) + '"></div>';
+  html += '<div class="row">';
+  if(!f.id){
+    html += '<button class="btn primary" id="relPublish">Опублікувати зараз</button><button class="btn" id="relDraft">Зберегти чернетку</button>';
+  } else {
+    html += '<button class="btn primary" id="relSave">' + (f.active ? 'Зберегти зміни' : 'Зберегти й опублікувати') + '</button>';
+    html += '<button class="btn" id="relSaveDraft">' + (f.active ? 'Зберегти як чернетку (зняти з роздачі)' : 'Зберегти чернетку') + '</button>';
+  }
+  html += '</div></div></div>';
+  html += '<div class="card"><div class="section-head"><div><h2>Попередній перегляд</h2><div class="hint">так виглядатиме діалог у застосунку</div></div></div><div id="relPreview" style="display:flex;justify-content:center">' + releasePreviewHtml(f) + '</div>';
+  html += '<hr class="sep"><div class="section-head"><div><h2>Пресети</h2><div class="hint">можна змінювати й видаляти власні</div></div></div><div class="stack" style="gap:6px">';
+  data.presets.filter(function(p){ return p.kind === 'release'; }).forEach(function(p){
+    html += '<div class="list-item"><div class="row between"><div><b>' + esc(p.name) + '</b> ' + (p.builtin ? badge('вбудований','') : badge('свій','purple')) + '<div class="small muted" style="margin-top:3px">' + esc(p.title || 'без заголовка') + '</div></div>' + (p.builtin ? '' : '<button class="btn sm ghost" data-del-preset="' + p.id + '">Видалити</button>') + '</div></div>';
+  });
+  html += '</div></div></div>';
+
+  html += '<div class="card"><div class="section-head"><div><h2>Історія релізів</h2><div class="hint">активним може бути лише один реліз на платформу</div></div></div>';
+  if(!data.releases.length) html += '<div class="empty">Релізів ще немає</div>';
+  else {
+    html += '<div class="table-wrap"><table><thead><tr><th>Версія</th><th>Статус</th><th>Заголовок</th><th>Розмір</th><th>Завантажень</th><th>Дата</th><th></th></tr></thead><tbody>';
+    data.releases.forEach(function(r){
+      html += '<tr><td><b>v' + esc(r.version) + '</b><div class="small muted">code ' + (r.versionCode || '—') + '</div></td><td>' + (r.active ? badge('активний','ok') : (r.publishedAt ? badge('архів','') : badge('чернетка','warn'))) + '</td><td><div class="truncate" style="max-width:260px">' + esc(r.title || '—') + '</div><div class="small muted">' + esc(r.presetName || '') + '</div></td><td class="nowrap">' + fmtBytes(r.size) + '</td><td>' + numFmt(r.downloads) + '</td><td class="nowrap small">' + esc(fmtDate(r.createdAt)) + '</td><td><div class="row" style="gap:5px;flex-wrap:nowrap"><a class="btn sm ghost" href="' + withToken('/api/update/apk/' + r.id) + '">APK</a><button class="btn sm" data-rel-edit="' + r.id + '">Редагувати</button>' + (r.active ? '<button class="btn sm" data-rel-deactivate="' + r.id + '">Зняти</button>' : '<button class="btn sm" data-rel-activate="' + r.id + '">Активувати</button>') + '<button class="btn sm danger" data-rel-delete="' + r.id + '">✕</button></div></td></tr>';
+    });
+    html += '</tbody></table></div>';
+  }
+  html += '</div></div></div>';
+  $('#view').innerHTML = html;
+  bindReleaseEvents();
+  updateReleasePreview();
+}
+function bindReleaseEvents(){
+  var data = state.releases.data;
+  var drop = $('#relDrop');
+  if(drop) drop.addEventListener('click', function(){ $('#apkFileInput').value = ''; $('#apkFileInput').click(); });
+  var inp = $('#apkFileInput');
+  inp.onchange = function(){
+    var file = inp.files && inp.files[0];
+    if(!file) return;
+    state.releases.file = file;
+    state.releases.inspect = null;
+    paintReleases();
+    var fd = new FormData();
+    fd.append('file', file);
+    toast('Читаю метадані APK…');
+    api('/api/admin/apk/inspect', { method: 'POST', body: fd }).then(function(res){
+      state.releases.inspect = res;
+      var f = state.releases.form;
+      if(!f.version && res.versionName) f.version = res.versionName;
+      if(!f.versionCode && res.versionCode) f.versionCode = String(res.versionCode);
+      paintReleases();
+      toast(res.packageName === 'com.testhelper.app' ? 'APK розпізнано: v' + res.versionName : (res.packageName ? ('Пакет: ' + res.packageName) : 'Метадані не прочитано — заповніть вручну'), res.packageName === 'com.testhelper.app' ? 'ok' : '');
+    }).catch(function(e){ toast(e.message, 'err'); });
+  };
+  ['relVersion','relVersionCode','relTitle','relNotes','relTgUrl'].forEach(function(id){
+    var el = $('#' + id); if(el) el.addEventListener('input', updateReleasePreview);
+  });
+  ['relShowLater','relShowTelegram','relShowBanner'].forEach(function(id){
+    var el = $('#' + id); if(el) el.addEventListener('change', updateReleasePreview);
+  });
+  var applyP = $('#relApplyPreset');
+  if(applyP) applyP.addEventListener('click', function(){
+    var sel = $('#relPresetSel'); var pid = parseInt(sel && sel.value, 10) || 0;
+    var p = data.presets.filter(function(x){ return x.id === pid; })[0];
+    if(!p){ toast('Оберіть пресет', 'err'); return; }
+    syncReleaseFormFromDom();
+    var f = state.releases.form;
+    var ver = f.version || '';
+    if(p.title) f.title = p.title.replace(/\{version\}/g, ver || '');
+    f.notes = (p.body || '').replace(/\{version\}/g, ver || '');
+    f.presetName = p.name;
+    paintReleases();
+    var ta = $('#relNotes'); if(ta){ ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+    toast('Пресет застосовано: ' + p.name, 'ok');
+  });
+  var openSave = $('#relSavePresetOpen');
+  if(openSave) openSave.addEventListener('click', function(){ var row = $('#relSavePresetRow'); if(row) row.style.display = row.style.display === 'none' ? 'block' : 'none'; });
+  var saveP = $('#relSavePreset');
+  if(saveP) saveP.addEventListener('click', function(){
+    syncReleaseFormFromDom();
+    var f = state.releases.form;
+    var name = ($('#relPresetName') && $('#relPresetName').value || '').trim();
+    if(!name){ toast('Вкажіть назву пресета', 'err'); return; }
+    api('/api/admin/control', { json: { action: 'save_preset', preset: { kind: 'release', name: name, title: f.title || '', body: f.notes || '' } } }).then(function(){
+      toast('Пресет збережено', 'ok');
+      return api('/api/admin/releases');
+    }).then(function(d){ state.releases.data = d; state.releases.form = f; paintReleases(); }).catch(function(e){ toast(e.message, 'err'); });
+  });
+  $$('[data-del-preset]').forEach(function(b){ b.addEventListener('click', function(){
+    var id = b.getAttribute('data-del-preset');
+    if(!confirm('Видалити пресет?')) return;
+    api('/api/admin/control', { json: { action: 'delete_preset', id: Number(id) } }).then(function(){ toast('Пресет видалено', 'ok'); return api('/api/admin/releases'); }).then(function(d){ state.releases.data = d; paintReleases(); }).catch(function(e){ toast(e.message, 'err'); });
+  }); });
+  var newBtn = $('#relNewBtn');
+  if(newBtn) newBtn.addEventListener('click', function(){ state.releases.form = emptyReleaseForm(data.settings); state.releases.file = null; state.releases.inspect = null; paintReleases(); });
+  function submit(publishMode){
+    syncReleaseFormFromDom();
+    var f = state.releases.form;
+    if(!f.id && !state.releases.file){ toast('Виберіть APK-файл', 'err'); return; }
+    if(!f.version && !state.releases.file){ toast('Вкажіть версію', 'err'); return; }
+    if(state.releases.saving) return;
+    state.releases.saving = true;
+    var buttons = $$('#view .btn'); buttons.forEach(function(b){ b.disabled = true; });
+    var payload = {
+      id: f.id || undefined, version: f.version, versionCode: f.versionCode, title: f.title, notes: f.notes,
+      showLater: f.showLater, showTelegram: f.showTelegram, showBanner: f.showBanner,
+      telegramUrl: f.telegramUrl, mirrorGithub: f.mirrorGithub, presetName: f.presetName || ''
+    };
+    var req;
+    if(state.releases.file){
+      var fd = new FormData();
+      fd.append('file', state.releases.file);
+      if(f.id) fd.append('id', String(f.id));
+      fd.append('platform', 'android');
+      fd.append('version', f.version || '');
+      fd.append('versionCode', f.versionCode || '');
+      fd.append('title', f.title || '');
+      fd.append('notes', f.notes || '');
+      fd.append('showLater', f.showLater ? '1' : '0');
+      fd.append('showTelegram', f.showTelegram ? '1' : '0');
+      fd.append('showBanner', f.showBanner ? '1' : '0');
+      fd.append('telegramUrl', f.telegramUrl || '');
+      fd.append('mirrorGithub', f.mirrorGithub ? '1' : '0');
+      fd.append('presetName', f.presetName || '');
+      fd.append('publish', publishMode ? '1' : '0');
+      req = api('/api/admin/release/upload', { method: 'POST', body: fd });
+    } else {
+      req = api('/api/admin/release/update', { json: {
+        id: f.id, version: f.version, versionCode: f.versionCode, title: f.title, notes: f.notes,
+        options: { showLater: f.showLater, showTelegram: f.showTelegram, showBanner: f.showBanner, telegramUrl: f.telegramUrl },
+        active: publishMode, mirrorGithub: f.mirrorGithub, presetName: f.presetName || ''
+      } });
+    }
+    req.then(function(res){
+      state.releases.saving = false;
+      var mirror = res.mirror;
+      if(mirror && !mirror.ok && !mirror.skipped) toast('GitHub: ' + (mirror.message || 'помилка'), 'err');
+      else toast(f.id ? 'Реліз оновлено' : (publishMode ? 'APK завантажено й опубліковано' : 'Чернетку збережено'), 'ok');
+      state.releases.form = null;
+      state.releases.file = null;
+      state.releases.inspect = null;
+      loadReleases();
+    }).catch(function(e){
+      state.releases.saving = false;
+      buttons.forEach(function(b){ b.disabled = false; });
+      toast(e.message || 'Помилка', 'err');
+    });
+  }
+  var pub = $('#relPublish'); if(pub) pub.addEventListener('click', function(){ submit(true); });
+  var draft = $('#relDraft'); if(draft) draft.addEventListener('click', function(){ submit(false); });
+  var save = $('#relSave'); if(save) save.addEventListener('click', function(){ syncReleaseFormFromDom(); submit(true); });
+  var saveDraft = $('#relSaveDraft'); if(saveDraft) saveDraft.addEventListener('click', function(){ syncReleaseFormFromDom(); submit(false); });
+  function loadReleaseIntoForm(id){
+    var r = data.releases.filter(function(x){ return x.id === Number(id); })[0]; if(!r) return;
+    state.releases.form = { id: r.id, platform: r.platform, version: r.version, versionCode: String(r.versionCode || ''), title: r.title, notes: r.notes, showLater: r.options.showLater !== false, showTelegram: r.options.showTelegram !== false, showBanner: r.options.showBanner !== false, telegramUrl: r.options.telegramUrl || data.settings.defaultTgUrl || '', mirrorGithub: !!r.mirrorGithub, presetName: r.presetName || '', active: !!r.active, file: null, inspect: null };
+    state.releases.file = null; state.releases.inspect = null;
+    paintReleases();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+  $$('[data-rel-edit]').forEach(function(b){ b.addEventListener('click', function(){ loadReleaseIntoForm(b.getAttribute('data-rel-edit')); }); });
+  $$('[data-rel-activate]').forEach(function(b){ b.addEventListener('click', function(){
+    var id = Number(b.getAttribute('data-rel-activate'));
+    api('/api/admin/release/update', { json: { id: id, active: true, mirrorGithub: false } }).then(function(res){ if(res.mirror && !res.mirror.ok && !res.mirror.skipped) toast('GitHub: ' + res.mirror.message, 'err'); else toast('Реліз активовано', 'ok'); loadReleases(); }).catch(function(e){ toast(e.message, 'err'); });
+  }); });
+  $$('[data-rel-deactivate]').forEach(function(b){ b.addEventListener('click', function(){
+    var id = Number(b.getAttribute('data-rel-deactivate'));
+    if(!confirm('Зняти реліз із роздачі? Користувачі перестануть бачити це оновлення.')) return;
+    api('/api/admin/release/update', { json: { id: id, active: false } }).then(function(){ toast('Реліз знято з роздачі', 'ok'); loadReleases(); }).catch(function(e){ toast(e.message, 'err'); });
+  }); });
+  $$('[data-rel-delete]').forEach(function(b){ b.addEventListener('click', function(){
+    var id = Number(b.getAttribute('data-rel-delete'));
+    var r = data.releases.filter(function(x){ return x.id === id; })[0];
+    if(!confirm('Видалити реліз ' + (r ? 'v' + r.version : '') + ' разом із APK? Дію не можна скасувати.')) return;
+    api('/api/admin/release/delete', { json: { id: id } }).then(function(){ toast('Реліз видалено', 'ok'); loadReleases(); }).catch(function(e){ toast(e.message, 'err'); });
+  }); });
+}
+
+/* ================= RESTRICTIONS ================= */
+function loadRestrictions(){
+  setLoading();
+  api('/api/admin/restrictions').then(function(d){
+    state.restrictions.data = d;
+    if(!state.restrictions.blockForm) state.restrictions.blockForm = emptyBlockForm('android');
+    if(!state.restrictions.gateForm) state.restrictions.gateForm = emptyGateForm(d.control);
+    paintRestrictions();
+  }).catch(showError);
+}
+function emptyBlockForm(platform){
+  return { originalVersion: '', version: '', platform: platform || 'android', title: '', message: '', showTelegram: true, allowLater: false, telegramUrl: '', enabled: true };
+}
+function emptyGateForm(ctl){
+  ctl = ctl || {};
+  return {
+    killSwitch: !!ctl.killSwitch, minVersionCode: ctl.minVersionCode || 1, gateTitle: ctl.gateTitle || '',
+    showTg: ctl.showTg !== false, allowOutdatedLater: !!ctl.allowOutdatedLater,
+    tgChannelUrl: ctl.tgChannelUrl || 'https://t.me/qrewsolver',
+    killMessage: ctl.killMessage || ctl.message || '', outdatedMessage: ctl.outdatedMessage || ctl.message || ''
+  };
+}
+function paintRestrictions(){
+  var data = state.restrictions.data; if(!data) return;
+  var bf = state.restrictions.blockForm;
+  var gf = state.restrictions.gateForm;
+  var ctl = data.control || {};
+  var html = '<div class="stack">';
+
+  html += '<div class="card"><div class="section-head"><div><h2>Заблоковані версії</h2><div class="hint">повний контроль тексту, заголовка, кнопок і посилання</div></div>' + badge(data.blockedVersions.length + ' блок(ів)', data.blockedVersions.length ? 'warn' : '') + '</div>';
+  if(!data.blockedVersions.length) html += '<div class="empty">Жодна версія не заблокована</div>';
+  data.blockedVersions.slice().sort(function(a,b){ return String(b.version).localeCompare(String(a.version),undefined,{numeric:true}); }).forEach(function(b){
+    var on = b.enabled !== false;
+    html += '<div class="block-card' + (on ? '' : ' off') + '"><div class="row between" style="align-items:flex-start"><div style="min-width:0"><div class="row">' + badge(b.version, on ? 'danger' : '') + badge(b.platform === 'ios' ? 'iOS' : 'Android', 'purple') + (on ? badge('активний', 'warn') : badge('вимкнено', '')) + '</div><div style="font-weight:700;margin-top:7px">' + esc(b.title || 'Без заголовка') + '</div><div class="small muted pre" style="margin-top:3px">' + esc((b.reason || '').slice(0, 260)) + (b.reason && b.reason.length > 260 ? '…' : '') + '</div><div class="row small muted" style="margin-top:7px;gap:12px"><span>Telegram: <b>' + (b.showTelegram !== false ? 'увімк.' : 'вимк.') + '</b></span><span>«Пізніше»: <b>' + (b.allowLater ? 'увімк.' : 'вимк.') + '</b></span>' + (b.telegramUrl ? '<span>URL: ' + esc(b.telegramUrl) + '</span>' : '') + '<span>оновлено ' + esc(fmtDate(b.updatedAt || b.blockedAt)) + '</span></div></div><div class="row" style="flex-wrap:nowrap"><button class="btn sm" data-block-edit="' + esc(b.version) + '">Редагувати</button><button class="btn sm ghost" data-block-toggle="' + esc(b.version) + '" data-enabled="' + (on ? '0' : '1') + '">' + (on ? 'Вимкнути' : 'Увімкнути') + '</button><button class="btn sm danger" data-block-delete="' + esc(b.version) + '">Видалити</button></div></div></div>';
+  });
+  html += '</div>';
+
+  html += '<div class="split-2">';
+  html += '<div class="card"><div class="section-head"><div><h2>' + (bf.originalVersion ? ('Редагування блоку ' + esc(bf.originalVersion)) : 'Новий блок версії') + '</h2><div class="hint">Текст замінює стандартне повідомлення повністю</div></div>' + (bf.originalVersion ? '<button class="btn sm ghost" id="blkCancelEdit">Новий блок</button>' : '') + '</div>';
+  html += '<div class="stack" style="gap:11px">';
+  html += '<div class="grid g2"><div class="field"><label>Версія</label><input type="text" id="blkVersion" placeholder="2.0.0 або 0.9.0" value="' + esc(bf.version) + '"></div><div class="field"><label>Платформа</label><select id="blkPlatform"><option value="android"' + (bf.platform === 'android' ? ' selected' : '') + '>Android</option><option value="ios"' + (bf.platform === 'ios' ? ' selected' : '') + '>iOS-скрипт</option></select></div></div>';
+  html += '<div class="field"><label>Пресет</label><div class="row"><select id="blkPresetSel" style="flex:1;min-width:160px"><option value="">— оберіть пресет —</option>';
+  data.presets.filter(function(p){ return p.kind === 'block'; }).forEach(function(p){ html += '<option value="' + p.id + '">' + esc(p.name) + (p.builtin ? '' : ' •') + '</option>'; });
+  html += '</select><button class="btn sm" id="blkApplyPreset">Застосувати</button><button class="btn sm ghost" id="blkSavePreset">Зберегти як пресет</button><button class="btn sm ghost" id="blkDelPreset">Видалити пресет</button></div></div>';
+  html += '<div class="field"><label>Заголовок вікна</label><input type="text" id="blkTitle" placeholder="Напр. Потрібне оновлення" value="' + esc(bf.title) + '"></div>';
+  html += '<div class="field"><label>Текст блокування</label><textarea id="blkMessage" rows="5" placeholder="Повний текст для користувача…">' + esc(bf.message) + '</textarea></div>';
+  html += '<div class="grid g2"><label class="check"><input type="checkbox" id="blkShowTg"' + (bf.showTelegram ? ' checked' : '') + '><span><b>Кнопка Telegram</b><span>Показувати кнопку каналу</span></span></label><label class="check"><input type="checkbox" id="blkLater"' + (bf.allowLater ? ' checked' : '') + '><span><b>Кнопка «Пізніше»</b><span>Дозволити закрити повідомлення (iOS та новий Android)</span></span></label></div>';
+  html += '<div class="field"><label>Telegram URL (порожньо = загальний канал)</label><input type="text" id="blkTgUrl" placeholder="' + esc(gf.tgChannelUrl) + '" value="' + esc(bf.telegramUrl) + '"></div>';
+  html += '<label class="check"><input type="checkbox" id="blkEnabled"' + (bf.enabled ? ' checked' : '') + '><span><b>Блок активний</b><span>Зніміть прапорець, щоб зберегти блок вимкненим</span></span></label>';
+  html += '<button class="btn primary" id="blkSave">' + (bf.originalVersion ? 'Зберегти зміни' : 'Заблокувати версію') + '</button>';
+  html += '</div></div>';
+
+  html += '<div class="card"><div class="section-head"><div><h2>Загальні обмеження</h2><div class="hint">kill switch, мінімальна версія та загальні тексти</div></div></div>';
+  html += '<div class="stack" style="gap:11px">';
+  html += '<label class="check"><input type="checkbox" id="gateKill"' + (gf.killSwitch ? ' checked' : '') + '><span><b>Сервіс вимкнено (kill switch)</b><span>Блокує роботу всіх користувачів</span></span></label>';
+  html += '<div class="field"><label>Мінімальний Android versionCode</label><input type="number" id="gateMinVc" min="1" value="' + esc(gf.minVersionCode) + '"><div class="small muted">0 або 1 = без обмеження. Версії з меншим versionCode отримають екран «Потрібне оновлення».</div></div>';
+  html += '<div class="grid g2"><div class="field"><label>Заголовок вікна</label><input type="text" id="gateTitle" placeholder="Напр. Сервіс тимчасово недоступний" value="' + esc(gf.gateTitle) + '"></div><div class="field"><label>Telegram URL</label><input type="text" id="gateTgUrl" value="' + esc(gf.tgChannelUrl) + '"></div></div>';
+  html += '<div class="grid g2"><label class="check"><input type="checkbox" id="gateShowTg"' + (gf.showTg ? ' checked' : '') + '><span><b>Показувати Telegram</b><span>Кнопка каналу у вікнах обмежень</span></span></label><label class="check"><input type="checkbox" id="gateLater"' + (gf.allowOutdatedLater ? ' checked' : '') + '><span><b>«Пізніше» для застарілої версії</b><span>Дозволити закрити екран outdated</span></span></label></div>';
+  html += '<div class="row"><div class="field" style="flex:1;min-width:180px"><label>Пресет загального тексту</label><select id="gatePresetSel"><option value="">— оберіть пресет —</option>';
+  data.presets.filter(function(p){ return p.kind === 'gate'; }).forEach(function(p){ html += '<option value="' + p.id + '">' + esc(p.name) + (p.builtin ? '' : ' •') + '</option>'; });
+  html += '</select></div><div class="field" style="width:170px"><label>Куди застосувати</label><select id="gatePresetTarget"><option value="kill">Kill switch</option><option value="outdated">Застаріла версія</option></select></div><button class="btn sm" id="gateApplyPreset" style="align-self:end">Застосувати</button><button class="btn sm ghost" id="gateSavePreset" style="align-self:end">Зберегти як пресет</button></div>';
+  html += '<div class="field"><label>Текст для kill switch</label><textarea id="gateKillMsg" rows="3">' + esc(gf.killMessage) + '</textarea></div>';
+  html += '<div class="field"><label>Текст для застарілої версії</label><textarea id="gateOutdatedMsg" rows="3">' + esc(gf.outdatedMessage) + '</textarea></div>';
+  html += '<button class="btn primary" id="gateSave">Зберегти загальні налаштування</button>';
+  html += '</div></div></div>';
+
+  html += '<div class="card"><div class="section-head"><div><h2>Історія версій</h2><div class="hint">використання версій користувачами; можна швидко заблокувати</div></div></div>';
+  if(!data.versions || !data.versions.length) html += '<div class="empty">Немає даних про версії</div>';
+  else {
+    html += '<div class="table-wrap"><table><thead><tr><th>Версія</th><th>Платформа</th><th>Користувачі</th><th>Відповіді</th><th>Помилки</th><th>Останній раз</th><th>Стан</th><th></th></tr></thead><tbody>';
+    data.versions.forEach(function(v){
+      html += '<tr><td><b>' + esc(v.version) + '</b></td><td>' + badge(v.platform === 'ios' ? 'iOS' : (v.platform === 'mixed' ? 'змішана' : 'Android'), 'purple') + '</td><td>' + numFmt(v.installs) + '</td><td>' + numFmt(v.answers) + '</td><td>' + numFmt(v.errors) + '</td><td class="small nowrap">' + esc(v.lastSeen) + '</td><td>' + (v.blocked ? badge('заблоковано', 'danger') : badge('активна', 'ok')) + '</td><td><button class="btn sm" data-block-from-version="' + esc(v.version) + '" data-platform="' + esc(v.platform === 'ios' ? 'ios' : 'android') + '">' + (v.blocked ? 'Редагувати блок' : 'Заблокувати') + '</button></td></tr>';
+    });
+    html += '</tbody></table></div>';
+  }
+  html += '</div></div>';
+  $('#view').innerHTML = html;
+  bindRestrictionsEvents();
+}
+function bindRestrictionsEvents(){
+  var data = state.restrictions.data;
+  function syncBlock(){
+    var b = state.restrictions.blockForm;
+    b.version = $('#blkVersion').value.trim();
+    b.platform = $('#blkPlatform').value;
+    b.title = $('#blkTitle').value;
+    b.message = $('#blkMessage').value;
+    b.showTelegram = $('#blkShowTg').checked;
+    b.allowLater = $('#blkLater').checked;
+    b.telegramUrl = $('#blkTgUrl').value.trim();
+    b.enabled = $('#blkEnabled').checked;
+  }
+  function syncGate(){
+    var g = state.restrictions.gateForm;
+    g.killSwitch = $('#gateKill').checked;
+    g.minVersionCode = parseInt($('#gateMinVc').value, 10) || 1;
+    g.gateTitle = $('#gateTitle').value;
+    g.tgChannelUrl = $('#gateTgUrl').value.trim();
+    g.showTg = $('#gateShowTg').checked;
+    g.allowOutdatedLater = $('#gateLater').checked;
+    g.killMessage = $('#gateKillMsg').value;
+    g.outdatedMessage = $('#gateOutdatedMsg').value;
+  }
+  var ap = $('#blkApplyPreset');
+  if(ap) ap.addEventListener('click', function(){
+    var pid = parseInt($('#blkPresetSel').value, 10) || 0;
+    var p = data.presets.filter(function(x){ return x.id === pid; })[0];
+    if(!p){ toast('Оберіть пресет', 'err'); return; }
+    var ver = $('#blkVersion').value.trim() || 'X';
+    $('#blkTitle').value = (p.title || '').replace(/\{version\}/g, ver);
+    $('#blkMessage').value = (p.body || '').replace(/\{version\}/g, ver);
+    syncBlock();
+    toast('Пресет застосовано: ' + p.name, 'ok');
+  });
+  var blkSavePreset = $('#blkSavePreset');
+  if(blkSavePreset) blkSavePreset.addEventListener('click', function(){
+    syncBlock();
+    var b = state.restrictions.blockForm;
+    var name = (window.prompt('Назва пресета для блокування:', '') || '').trim();
+    if(!name) return;
+    api('/api/admin/control', { json: { action: 'save_preset', preset: { kind: 'block', name: name, title: b.title || '', body: b.message || '' } } }).then(function(){
+      toast('Пресет блокування збережено', 'ok');
+      return api('/api/admin/restrictions');
+    }).then(function(d){ state.restrictions.data = d; paintRestrictions(); }).catch(function(e){ toast(e.message, 'err'); });
+  });
+  var blkDelPreset = $('#blkDelPreset');
+  if(blkDelPreset) blkDelPreset.addEventListener('click', function(){
+    var pid = parseInt($('#blkPresetSel').value, 10) || 0;
+    var p = data.presets.filter(function(x){ return x.id === pid; })[0];
+    if(!p){ toast('Оберіть пресет для видалення', 'err'); return; }
+    if(p.builtin){ toast('Вбудований пресет не можна видалити', 'err'); return; }
+    if(!confirm('Видалити пресет «' + p.name + '»?')) return;
+    api('/api/admin/control', { json: { action: 'delete_preset', id: pid } }).then(function(){
+      toast('Пресет видалено', 'ok');
+      return api('/api/admin/restrictions');
+    }).then(function(d){ state.restrictions.data = d; paintRestrictions(); }).catch(function(e){ toast(e.message, 'err'); });
+  });
+  var cancelEdit = $('#blkCancelEdit');
+  if(cancelEdit) cancelEdit.addEventListener('click', function(){ state.restrictions.blockForm = emptyBlockForm('android'); paintRestrictions(); });
+  var saveBlk = $('#blkSave');
+  if(saveBlk) saveBlk.addEventListener('click', function(){
+    syncBlock();
+    var b = state.restrictions.blockForm;
+    if(!b.version){ toast('Вкажіть версію', 'err'); return; }
+    api('/api/admin/control', { json: {
+      action: 'save_block', version: b.version, originalVersion: b.originalVersion || '', platform: b.platform,
+      title: b.title, message: b.message, showTelegram: b.showTelegram, allowLater: b.allowLater,
+      telegramUrl: b.telegramUrl, enabled: b.enabled
+    } }).then(function(){
+      toast('Блок збережено', 'ok');
+      state.restrictions.blockForm = emptyBlockForm(b.platform);
+      return api('/api/admin/restrictions');
+    }).then(function(d){ state.restrictions.data = d; paintRestrictions(); }).catch(function(e){ toast(e.message, 'err'); });
+  });
+  var gs = $('#gateSave');
+  if(gs) gs.addEventListener('click', function(){
+    syncGate();
+    var g = state.restrictions.gateForm;
+    api('/api/admin/control', { json: {
+      action: 'set_gate_settings', killSwitch: g.killSwitch, minVersionCode: g.minVersionCode,
+      gateTitle: g.gateTitle, showTg: g.showTg, allowOutdatedLater: g.allowOutdatedLater,
+      tgChannelUrl: g.tgChannelUrl, killMessage: g.killMessage, outdatedMessage: g.outdatedMessage
+    } }).then(function(){
+      toast('Загальні обмеження збережено', 'ok');
+      return api('/api/admin/restrictions');
+    }).then(function(d){ state.restrictions.data = d; state.restrictions.gateForm = emptyGateForm(d.control); paintRestrictions(); }).catch(function(e){ toast(e.message, 'err'); });
+  });
+  var gap = $('#gateApplyPreset');
+  if(gap) gap.addEventListener('click', function(){
+    var pid = parseInt($('#gatePresetSel').value, 10) || 0;
+    var p = data.presets.filter(function(x){ return x.id === pid; })[0];
+    if(!p){ toast('Оберіть пресет', 'err'); return; }
+    if($('#gatePresetTarget').value === 'kill'){ $('#gateKillMsg').value = p.body || ''; if(!$('#gateTitle').value) $('#gateTitle').value = p.title || ''; }
+    else { $('#gateOutdatedMsg').value = p.body || ''; if(!$('#gateTitle').value) $('#gateTitle').value = p.title || ''; }
+    syncGate();
+    toast('Пресет застосовано: ' + p.name, 'ok');
+  });
+  var gsp = $('#gateSavePreset');
+  if(gsp) gsp.addEventListener('click', function(){
+    syncGate();
+    var g = state.restrictions.gateForm;
+    var target = $('#gatePresetTarget').value;
+    var name = (window.prompt('Назва пресета:', '') || '').trim();
+    if(!name) return;
+    api('/api/admin/control', { json: { action: 'save_preset', preset: { kind: 'gate', name: name, title: g.gateTitle || '', body: target === 'kill' ? (g.killMessage || '') : (g.outdatedMessage || '') } } }).then(function(){
+      toast('Пресет збережено', 'ok');
+      return api('/api/admin/restrictions');
+    }).then(function(d){ state.restrictions.data = d; paintRestrictions(); }).catch(function(e){ toast(e.message, 'err'); });
+  });
+  $$('[data-block-edit]').forEach(function(b){ b.addEventListener('click', function(){
+    var ver = b.getAttribute('data-block-edit');
+    var blk = data.blockedVersions.filter(function(x){ return x.version === ver; })[0]; if(!blk) return;
+    state.restrictions.blockForm = { originalVersion: blk.version, version: blk.version, platform: blk.platform === 'ios' ? 'ios' : 'android', title: blk.title || '', message: blk.reason || '', showTelegram: blk.showTelegram !== false, allowLater: !!blk.allowLater, telegramUrl: blk.telegramUrl || '', enabled: blk.enabled !== false };
+    paintRestrictions();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }); });
+  $$('[data-block-from-version]').forEach(function(b){ b.addEventListener('click', function(){
+    var ver = b.getAttribute('data-block-from-version');
+    var blk = data.blockedVersions.filter(function(x){ return x.version === ver; })[0];
+    if(blk){
+      state.restrictions.blockForm = { originalVersion: blk.version, version: blk.version, platform: blk.platform === 'ios' ? 'ios' : 'android', title: blk.title || '', message: blk.reason || '', showTelegram: blk.showTelegram !== false, allowLater: !!blk.allowLater, telegramUrl: blk.telegramUrl || '', enabled: blk.enabled !== false };
+      paintRestrictions();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    state.restrictions.blockForm = emptyBlockForm(b.getAttribute('data-platform') || 'android');
+    state.restrictions.blockForm.version = ver;
+    paintRestrictions();
+    var el = $('#blkVersion'); if(el){ el.scrollIntoView({ behavior: 'smooth', block: 'center' }); el.focus(); }
+  }); });
+  $$('[data-block-toggle]').forEach(function(b){ b.addEventListener('click', function(){
+    api('/api/admin/control', { json: { action: 'toggle_block', version: b.getAttribute('data-block-toggle'), enabled: b.getAttribute('data-enabled') === '1' } }).then(function(){ return api('/api/admin/restrictions'); }).then(function(d){ state.restrictions.data = d; paintRestrictions(); }).catch(function(e){ toast(e.message, 'err'); });
+  }); });
+  $$('[data-block-delete]').forEach(function(b){ b.addEventListener('click', function(){
+    var ver = b.getAttribute('data-block-delete');
+    if(!confirm('Видалити блок версії ' + ver + '?')) return;
+    api('/api/admin/control', { json: { action: 'delete_block', version: ver } }).then(function(){ toast('Блок видалено', 'ok'); return api('/api/admin/restrictions'); }).then(function(d){ state.restrictions.data = d; paintRestrictions(); }).catch(function(e){ toast(e.message, 'err'); });
+  }); });
+}
+
+/* ================= ARCHIVE ================= */
+function loadArchive(){
+  setLoading();
+  api('/api/admin/archive').then(function(d){ state.archive = d; paintArchive(); }).catch(showError);
+}
+function paintArchive(){
+  var d = state.archive; if(!d) return;
+  var legacy = d.legacy || {};
+  var html = '<div class="stack">';
+  html += '<div class="card"><div class="section-head"><div><h2>Збереження даних</h2><div class="hint">Усі історичні дані збережено. Старі ключі й провайдери приховані з основного сайту, але доступні лише в архівному експорті для відновлення на запит.</div></div></div>';
+  html += '<div class="grid g5">' +
+    kpi('Архівних ключів', numFmt(legacy.keys || 0), 'приховано з сайту') +
+    kpi('Запитів старого пулу', numFmt(legacy.requests || 0), 'успішних ' + numFmt(legacy.success || 0) + ' · помилок ' + numFmt(legacy.errors || 0)) +
+    kpi('Токенів старого пулу', numFmt(d.tokensTotal || 0), 'вхід ' + numFmt(legacy.tokensIn || 0) + ' · вихід ' + numFmt(legacy.tokensOut || 0)) +
+    kpi('Подій у базі', numFmt(d.eventsCount || 0), 'з ' + esc(fmtDate(d.eventsMinTs).slice(0,10)) + ' по ' + esc(fmtDate(d.eventsMaxTs).slice(0,10))) +
+    kpi('Архівних знімків', numFmt((d.snapshots || []).length), 'збережено в D1') +
+  '</div></div>';
+
+  html += '<div class="grid g2">';
+  html += '<div class="card"><h2>Архівні знімки</h2><div class="hint">Повний JSON-знімок даних, розбитий на частини в D1. Знімок «Усе» включає події.</div>';
+  html += '<div class="row" style="margin-top:10px"><select id="snapScope" style="width:auto"><option value="legacy">Старі дані (ключі, доступ, налаштування)</option><option value="all">Усе разом із подіями (може бути великим)</option></select><input type="text" id="snapTitle" placeholder="Назва знімка (необовʼязково)" style="flex:1;min-width:160px"><button class="btn sm primary" id="snapCreate">Створити знімок</button></div>';
+  html += '<hr class="sep">';
+  if(!d.snapshots || !d.snapshots.length) html += '<div class="empty">Знімків ще немає</div>';
+  else d.snapshots.forEach(function(s){
+    html += '<div class="list-item"><div class="row between"><div><b>' + esc(s.title || ('Знімок #' + s.id)) + '</b> ' + badge(s.kind === 'all' ? 'усе' : 'старі дані', 'purple') + '<div class="small muted" style="margin-top:3px">' + esc(fmtDate(s.createdAt)) + ' · ' + fmtBytes(s.sizeBytes) + ' · частин: ' + s.chunkCount + ' · ❖ ' + esc((s.sha256 || '').slice(0, 16)) + '…</div><div class="small muted">ключів: ' + numFmt(s.meta && s.meta.legacyKeys || 0) + ' · подій: ' + numFmt(s.meta && s.meta.events || 0) + '</div></div><div class="row" style="flex-wrap:nowrap"><a class="btn sm" href="' + withToken('/api/admin/archive/snapshot-download?id=' + s.id) + '">Завантажити</a><button class="btn sm danger" data-snap-del="' + s.id + '">✕</button></div></div></div>';
+  });
+  html += '</div>';
+
+  html += '<div class="card"><h2>Експорт</h2><div class="hint">Завантажити дані у файл (лише для власника)</div>';
+  html += '<div class="stack" style="gap:8px;margin-top:10px">';
+  html += '<a class="btn" href="' + withToken('/api/admin/archive/download?scope=legacy') + '">Повний архів старих даних (JSON)</a>';
+  html += '<a class="btn" href="' + withToken('/api/admin/archive/download?scope=all') + '">Усе разом із подіями (JSON)</a>';
+  html += '<a class="btn ghost" href="' + withToken('/api/export?type=answers&format=csv&days=0') + '">Відповіді CSV</a>';
+  html += '<a class="btn ghost" href="' + withToken('/api/export?type=answers&format=json&days=0') + '">Відповіді JSON</a>';
+  html += '<a class="btn ghost" href="' + withToken('/api/export?type=events&format=json&days=0') + '">Усі події JSON</a>';
+  html += '<a class="btn ghost" href="' + withToken('/api/export?type=settings&format=json&days=0') + '">Налаштування JSON</a>';
+  html += '</div><div class="small muted" style="margin-top:10px">Повний архів містить старі API-ключі. Не публікуйте ці файли.</div></div>';
+  html += '</div>';
+
+  html += '<div class="grid g2">';
+  html += '<div class="card"><h2>Безпека сайту</h2><div class="hint">Пароль для входу в панель. Якщо задано SITE_PASSWORD у воркері, він має пріоритет.</div>';
+  html += '<div class="row" style="margin-top:9px">' + (d.control.sitePasswordConfigured ? badge('пароль сайту задано', 'ok') : badge('пароль сайту не задано', 'warn')) + (d.control.sitePasswordFromEnv ? badge('із SITE_PASSWORD', 'info') : '') + '</div>';
+  html += '<div class="row" style="margin-top:10px"><input type="password" id="sitePassInput" placeholder="Новий пароль сайту" style="flex:1;min-width:160px"><button class="btn sm primary" id="sitePassSave">Зберегти</button>' + (d.control.sitePasswordFromEnv ? '' : '<button class="btn sm danger" id="sitePassClear">Прибрати пароль</button>') + '</div>';
+  html += '<div class="small muted" style="margin-top:8px">Вхід також працює через ADMIN_TOKEN (поле пароля або ?token=…).</div></div>';
+  html += '<div class="card"><h2>Останні дії власника</h2><div class="hint">журнал змін без секретів</div><div style="margin-top:8px;max-height:300px;overflow:auto">';
+  if(!d.actions || !d.actions.length) html += '<div class="empty">Дій ще немає</div>';
+  else d.actions.forEach(function(a){ html += '<div class="audit-item"><div class="small muted">' + esc(fmtDate(a.ts)) + '</div><div><b>' + esc(a.action) + '</b> ' + (a.target ? '<span class="mono small">' + esc(a.target) + '</span>' : '') + '<div class="small muted">' + esc(a.summary || '') + '</div></div></div>'; });
+  html += '</div></div></div>';
+  html += '</div>';
+  $('#view').innerHTML = html;
+  var sc = $('#snapCreate');
+  if(sc) sc.addEventListener('click', function(){
+    sc.disabled = true; sc.textContent = 'Створюю…';
+    api('/api/admin/archive/snapshot', { json: { scope: $('#snapScope').value, title: $('#snapTitle').value.trim() } }).then(function(res){
+      toast('Знімок #' + res.snapshot.id + ' створено', 'ok');
+      loadArchive();
+    }).catch(function(e){ sc.disabled = false; sc.textContent = 'Створити знімок'; toast(e.message, 'err'); });
+  });
+  $$('[data-snap-del]').forEach(function(b){ b.addEventListener('click', function(){
+    if(!confirm('Видалити архівний знімок? Самі дані залишаться в базі.')) return;
+    api('/api/admin/archive/snapshot', { json: { action: 'delete', id: Number(b.getAttribute('data-snap-del')) } }).then(function(){ toast('Знімок видалено', 'ok'); loadArchive(); }).catch(function(e){ toast(e.message, 'err'); });
+  }); });
+  var sps = $('#sitePassSave');
+  if(sps) sps.addEventListener('click', function(){
+    var pass = $('#sitePassInput').value;
+    if(!pass){ toast('Введіть новий пароль', 'err'); return; }
+    api('/api/admin/control', { json: { action: 'set_site_password', password: pass } }).then(function(){ toast('Пароль сайту збережено', 'ok'); loadArchive(); }).catch(function(e){ toast(e.message, 'err'); });
+  });
+  var spc = $('#sitePassClear');
+  if(spc) spc.addEventListener('click', function(){
+    if(!confirm('Прибрати пароль сайту? Вхід залишиться через ADMIN_TOKEN.')) return;
+    api('/api/admin/control', { json: { action: 'clear_site_password' } }).then(function(){ toast('Пароль сайту прибрано', 'ok'); loadArchive(); }).catch(function(e){ toast(e.message, 'err'); });
+  });
+}
+
+/* ---------- boot ---------- */
+var initialTab = location.hash.replace('#','');
+if(TITLES[initialTab]) state.tab = initialTab;
+setTab(state.tab, true);
+})();
+</script>
+</body>
+</html>
+`;
+
+// ---------- admin API helpers ----------
+function parseRangeFromUrl(url) {
+  return {
+    fromMs: parseTimeParam(url.searchParams.get('from') || url.searchParams.get('fromMs')),
+    toMs: parseTimeParam(url.searchParams.get('to') || url.searchParams.get('toMs')),
+    bucket: url.searchParams.get('bucket') || 'auto'
+  };
+}
+async function buildOverview(env, url, accessControl) {
+  const events = await loadSummaryEvents(env);
+  const archiveInfo = await loadArchiveInfo(env);
+  const summary = summarize(events, parseRangeFromUrl(url), accessControl.control.blockedVersions || [], archiveInfo);
+  summary.accessControl = {
+    control: accessControl.control,
+    bans: accessControl.bans
+  };
+  const sitePass = await getSitePassword(env);
+  summary.accessControl.control = {
+    ...accessControl.control,
+    sitePasswordConfigured: !!sitePass,
+    sitePasswordFromEnv: !!(env.SITE_PASSWORD || '').trim()
+  };
+  delete summary.accessControl.control.sitePassword;
+  const releases = await listReleases(env);
+  summary.releases = releases.map(r => ({
+    id: r.id, platform: r.platform, version: r.version, versionCode: r.versionCode,
+    title: r.title, notes: r.notes, active: r.active, publishedAt: r.publishedAt,
+    downloads: r.downloads, size: r.size, sha256: r.sha256, options: r.options
+  }));
+  const recent = await queryEventsPage(env, { kind: 'answers', page: 1, pageSize: 10 });
+  summary.recentAnswers = recent.rows;
+  return summary;
+}
+
+async function handleAdminControl(env, body) {
+  const action = str(body.action, 60);
+  if (action === 'set_min_version') {
+    const v = Math.max(1, parseInt(body.minVersionCode, 10) || 1);
+    await setControlValue(env, 'min_version_code', String(v));
+  } else if (action === 'set_kill_switch') {
+    await setControlValue(env, 'kill_switch', body.enabled ? '1' : '0');
+  } else if (action === 'set_message') {
+    await setControlValue(env, 'gate_message', str(body.message, 1000));
+  } else if (action === 'set_channel') {
+    await setControlValue(env, 'tg_channel_url', str(body.tgChannelUrl, 300));
+  } else if (action === 'set_site_password') {
+    const pass = str(body.password, 100);
+    await setControlValue(env, 'site_password', pass);
+    return { ok: true, sitePasswordConfigured: !!pass };
+  } else if (action === 'clear_site_password') {
+    await setControlValue(env, 'site_password', '');
+    return { ok: true, sitePasswordConfigured: false };
+  } else if (action === 'set_gate_settings') {
+    if (body.killSwitch !== undefined) await setControlValue(env, 'kill_switch', body.killSwitch ? '1' : '0');
+    if (body.minVersionCode !== undefined) await setControlValue(env, 'min_version_code', String(Math.max(1, parseInt(body.minVersionCode, 10) || 1)));
+    if (body.gateTitle !== undefined) await setControlValue(env, 'gate_title', str(body.gateTitle, 160));
+    if (body.showTg !== undefined) await setControlValue(env, 'gate_show_tg', body.showTg ? '1' : '0');
+    if (body.allowOutdatedLater !== undefined) await setControlValue(env, 'gate_allow_later', body.allowOutdatedLater ? '1' : '0');
+    if (body.tgChannelUrl !== undefined) await setControlValue(env, 'tg_channel_url', str(body.tgChannelUrl, 300));
+    if (body.killMessage !== undefined) await setControlValue(env, 'kill_message', str(body.killMessage, 1000));
+    if (body.outdatedMessage !== undefined) await setControlValue(env, 'outdated_message', str(body.outdatedMessage, 1000));
+    if (body.message !== undefined) await setControlValue(env, 'gate_message', str(body.message, 1000));
+  } else if (action === 'block_version' || action === 'save_block') {
+    const version = str(body.version, 30).trim();
+    if (!version) return { error: 'version required', status: 400 };
+    const accessNow = await loadAccessControl(env, true);
+    let list = (accessNow.control.blockedVersions || []).slice();
+    const platform = normalizeBlockPlatform(body.platform) || (isIosVersionValue(version) ? 'ios' : 'android');
+    const existing = list.find(x => String(x.version || '').toLowerCase() === version.toLowerCase());
+    const hasAllow = body.allowLater !== undefined;
+    const originalVersion = str(body.originalVersion, 30).trim().toLowerCase();
+    const entry = serializeBlockedVersion({
+      version, platform,
+      reason: str(body.message != null ? body.message : (body.reason != null ? body.reason : (existing ? existing.reason : '')), 1000).trim(),
+      title: str(body.title != null ? body.title : (existing ? existing.title : ''), 120).trim(),
+      showTelegram: body.showTelegram !== undefined ? !!body.showTelegram : (existing ? existing.showTelegram !== false : true),
+      allowLater: hasAllow ? !!body.allowLater : (existing ? !!existing.allowLater : platform === 'ios'),
+      telegramUrl: str(body.telegramUrl != null ? body.telegramUrl : (existing ? existing.telegramUrl : ''), 300).trim(),
+      enabled: body.enabled !== undefined ? !!body.enabled : (existing ? existing.enabled !== false : true),
+      blockedAt: existing ? (existing.blockedAt || Date.now()) : Date.now(),
+      updatedAt: Date.now()
+    });
+    list = list.filter(x => {
+      const lv = String(x.version || '').toLowerCase();
+      return lv !== version.toLowerCase() && (!originalVersion || lv !== originalVersion);
+    });
+    list.push(entry);
+    await setControlValue(env, 'blocked_versions', JSON.stringify(list));
+    await logAction(env, 'save_block', version, (entry.enabled ? 'block ' : 'disabled block ') + platform + (entry.title ? ' · ' + entry.title : ''));
+  } else if (action === 'unblock_version' || action === 'delete_block') {
+    const version = str(body.version, 30).trim();
+    if (!version) return { error: 'version required', status: 400 };
+    const accessNow = await loadAccessControl(env, true);
+    let list = (accessNow.control.blockedVersions || []).slice();
+    list = list.filter(x => String(x.version || '').toLowerCase() !== version.toLowerCase());
+    await setControlValue(env, 'blocked_versions', JSON.stringify(list));
+    await logAction(env, 'unblock_version', version, 'removed block');
+  } else if (action === 'toggle_block') {
+    const version = str(body.version, 30).trim();
+    if (!version) return { error: 'version required', status: 400 };
+    const accessNow = await loadAccessControl(env, true);
+    let list = (accessNow.control.blockedVersions || []).slice();
+    let changed = false;
+    for (const x of list) {
+      if (String(x.version || '').toLowerCase() === version.toLowerCase()) {
+        x.enabled = body.enabled !== undefined ? !!body.enabled : !(x.enabled !== false);
+        x.updatedAt = Date.now();
+        changed = true;
+      }
+    }
+    if (!changed) return { error: 'block not found', status: 404 };
+    await setControlValue(env, 'blocked_versions', JSON.stringify(list));
+    await logAction(env, 'toggle_block', version, body.enabled ? 'enabled' : 'disabled');
+  } else if (action === 'save_preset') {
+    const res = await savePreset(env, body.preset || body);
+    if (res.error) return { error: res.error, status: 400 };
+    await logAction(env, 'save_preset', str((body.preset || body).kind, 20), str((body.preset || body).name, 80));
+    return { ok: true, preset: res.preset };
+  } else if (action === 'delete_preset') {
+    const ok = await deletePreset(env, body.id);
+    if (!ok) return { error: 'preset not found', status: 404 };
+    await logAction(env, 'delete_preset', String(body.id || ''), 'deleted');
+  } else if (['ban', 'unban', 'set_limit', 'clear'].includes(action)) {
+    const installId = await resolveInstallId(env, body.installId);
+    if (!installId) return { error: 'install not found (use full ID or unique prefix)', status: 400 };
+    if (action === 'ban') {
+      await upsertUserAccess(env, installId, { banned: true, reason: str(body.reason, 500) });
+      await logAction(env, 'ban', installId.slice(0, 12), str(body.reason, 120));
+    } else if (action === 'unban') {
+      await upsertUserAccess(env, installId, { banned: false, reason: '' });
+      await logAction(env, 'unban', installId.slice(0, 12), 'unbanned');
+    } else if (action === 'set_limit') {
+      const lim = Math.max(0, parseInt(body.dailyLimit, 10) || 0);
+      await upsertUserAccess(env, installId, { dailyLimit: lim });
+      await logAction(env, 'set_limit', installId.slice(0, 12), 'limit ' + lim);
+    } else {
+      await deleteUserAccess(env, installId);
+      await logAction(env, 'clear', installId.slice(0, 12), 'access cleared');
+    }
+  } else {
+    return { error: 'unknown action', status: 400 };
+  }
+  return { ok: true };
+}
+
+function parseReleaseFormOptions(source) {
+  const opts = {};
+  if (source.options && typeof source.options === 'object') {
+    Object.assign(opts, source.options);
+  } else if (typeof source.options === 'string' && source.options.trim()) {
+    try { Object.assign(opts, JSON.parse(source.options)); } catch { /* ignore */ }
+  }
+  for (const key of ['showLater', 'showTelegram', 'showBanner']) {
+    if (source[key] !== undefined && source[key] !== null && source[key] !== '') {
+      opts[key] = boolParam(source[key], true);
+    }
+  }
+  if (source.telegramUrl !== undefined && source.telegramUrl !== null) {
+    opts.telegramUrl = str(source.telegramUrl, 300).trim();
+  }
+  return parseReleaseOptions(opts);
+}
+
+async function handleReleaseUpload(env, request, origin) {
+  let form;
+  try { form = await request.formData(); } catch { return { error: 'Очікується multipart/form-data з файлом APK', status: 400 }; }
+  const file = form.get('file');
+  if (!file || typeof file === 'string') return { error: 'Файл APK не вибрано', status: 400 };
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (!bytes.length) return { error: 'Порожній файл', status: 400 };
+  if (bytes.length > MAX_APK_BYTES) return { error: 'APK завеликий (максимум 80 МБ)', status: 413 };
+  if (!(bytes[0] === 0x50 && bytes[1] === 0x4b)) return { error: 'Файл не схожий на APK (ZIP)', status: 400 };
+  const parsed = await parseApkMetadata(bytes);
+  if (parsed.packageName && parsed.packageName !== 'com.testhelper.app') {
+    return { error: 'APK належить іншому застосунку: ' + parsed.packageName + ' (очікується com.testhelper.app)', status: 400 };
+  }
+  const id = parseInt(form.get('id'), 10) || 0;
+  const existing = id ? await getRelease(env, id) : null;
+  if (id && !existing) return { error: 'Реліз не знайдено', status: 400 };
+  let version = str(form.get('version'), 30).trim() || parsed.versionName || '';
+  version = version.replace(/^[vV]/, '');
+  if (!version) return { error: 'Вкажіть версію (versionName) — не вдалося прочитати з APK', status: 400 };
+  if (!/^[0-9A-Za-z._-]{1,30}$/.test(version)) return { error: 'Некоректна версія', status: 400 };
+  const versionCode = parseInt(form.get('versionCode'), 10) || parsed.versionCode || (existing ? existing.versionCode : 0);
+  const title = str(form.get('title') != null ? form.get('title') : (existing ? existing.title : ''), 200).trim();
+  const notes = str(form.get('notes') != null ? form.get('notes') : (existing ? existing.notes : ''), 4000).trim();
+  const platform = normalizeBlockPlatform(form.get('platform')) || 'android';
+  const options = parseReleaseFormOptions({
+    showLater: form.get('showLater'), showTelegram: form.get('showTelegram'), showBanner: form.get('showBanner'),
+    telegramUrl: form.get('telegramUrl'), options: form.get('options') !== null && form.get('options') !== '' ? form.get('options') : (existing ? existing.options : {})
+  });
+  const publish = boolParam(form.get('publish'), false);
+  const presetName = str(form.get('presetName'), 80).trim();
+  const mirrorGithub = boolParam(form.get('mirrorGithub'), false);
+  const sha = await sha256Hex(bytes);
+  const apkName = str(file.name || (existing && existing.apkName) || 'Solver.apk', 120) || 'Solver.apk';
+  const now = Date.now();
+  let releaseId = id;
+  if (!existing) {
+    if (env.DB) {
+      const res = await env.DB.prepare(
+        'INSERT INTO releases (platform, version, version_code, title, notes, apk_name, apk_size, apk_sha256, package_name, active, published_at, created_at, updated_at, options_json, preset_name, mirror_github) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)'
+      ).bind(platform, version, versionCode, title, notes, apkName, bytes.length, sha, parsed.packageName || '', now, now, JSON.stringify(options), presetName, mirrorGithub ? 1 : 0).run();
+      releaseId = (res.meta && res.meta.last_row_id) || 0;
+    } else {
+      releaseId = memoryStore.nextReleaseId++;
+      memoryStore.releases.push({
+        id: releaseId, platform, version, versionCode, title, notes, apkName, size: bytes.length, sha256: sha,
+        packageName: parsed.packageName || '', active: false, publishedAt: 0, createdAt: now, updatedAt: now,
+        downloads: 0, options, presetName, mirrorGithub, githubReleaseUrl: ''
+      });
+    }
+  } else {
+    await updateReleaseFields(env, releaseId, {
+      platform, version, version_code: versionCode, title, notes, apk_name: apkName,
+      apk_size: bytes.length, apk_sha256: sha, package_name: parsed.packageName || '',
+      options_json: JSON.stringify(options), preset_name: presetName, mirror_github: mirrorGithub ? 1 : 0
+    });
+  }
+  try { await storeReleaseChunks(env, releaseId, bytes); } catch (e) {
+    return { error: 'Не вдалося зберегти APK у сховищі', status: 503 };
+  }
+  let release = await getRelease(env, releaseId);
+  let mirror = null;
+  if (publish) {
+    await activateRelease(env, release, true);
+    release = await getRelease(env, releaseId);
+    if (mirrorGithub) {
+      mirror = await mirrorReleaseToGithub(env, release, bytes);
+      if (mirror.ok || mirror.releaseUrl) {
+        await updateReleaseFields(env, releaseId, { github_release_url: mirror.releaseUrl || '' });
+      }
+    }
+    await logAction(env, 'publish_release', 'v' + release.version, (release.title || '') + (mirror ? (mirror.ok ? ' · GitHub OK' : (mirror.skipped ? '' : ' · GitHub: ' + (mirror.message || 'error'))) : ''));
+  } else {
+    if (existing && existing.active) await activateRelease(env, release, false);
+    await logAction(env, 'upload_release', 'v' + release.version, existing ? 'APK replaced (draft)' : 'draft created');
+  }
+  release = await getRelease(env, releaseId);
+  return { ok: true, release, parsed, mirror, apkUrl: origin + '/api/update/apk/' + release.id };
+}
+
+async function handleReleaseUpdate(env, body, origin) {
+  const id = parseInt(body.id, 10) || 0;
+  const release = await getRelease(env, id);
+  if (!release) return { error: 'Реліз не знайдено', status: 404 };
+  const fields = {};
+  if (body.version !== undefined) {
+    const v = str(body.version, 30).trim().replace(/^[vV]/, '');
+    if (!/^[0-9A-Za-z._-]{1,30}$/.test(v)) return { error: 'Некоректна версія', status: 400 };
+    fields.version = v;
+  }
+  if (body.versionCode !== undefined) fields.version_code = parseInt(body.versionCode, 10) || 0;
+  if (body.title !== undefined) fields.title = str(body.title, 200).trim();
+  if (body.notes !== undefined) fields.notes = str(body.notes, 4000).trim();
+  if (body.presetName !== undefined) fields.preset_name = str(body.presetName, 80).trim();
+  if (body.mirrorGithub !== undefined) fields.mirror_github = body.mirrorGithub ? 1 : 0;
+  const optionsChanged = body.options !== undefined || body.showLater !== undefined || body.showTelegram !== undefined ||
+    body.showBanner !== undefined || body.telegramUrl !== undefined;
+  if (optionsChanged) {
+    const options = parseReleaseFormOptions({
+      options: body.options !== undefined ? body.options : release.options,
+      showLater: body.showLater, showTelegram: body.showTelegram, showBanner: body.showBanner, telegramUrl: body.telegramUrl
+    });
+    fields.options_json = JSON.stringify(options);
+  }
+  if (Object.keys(fields).length) await updateReleaseFields(env, id, fields);
+  let updated = await getRelease(env, id);
+  let mirror = null;
+  const wantActive = body.active !== undefined ? !!body.active : updated.active;
+  if (body.active !== undefined) {
+    if (wantActive && !updated.active) {
+      await activateRelease(env, updated, true);
+      updated = await getRelease(env, id);
+      if (body.mirrorGithub || updated.mirrorGithub) {
+        const bytes = await loadReleaseBytes(env, id);
+        if (bytes.length) {
+          mirror = await mirrorReleaseToGithub(env, updated, bytes);
+          if (mirror.ok || mirror.releaseUrl) await updateReleaseFields(env, id, { github_release_url: mirror.releaseUrl || '' });
+        }
+      }
+      await logAction(env, 'activate_release', 'v' + updated.version, updated.title || '');
+    } else if (!wantActive && updated.active) {
+      await activateRelease(env, updated, false);
+      updated = await getRelease(env, id);
+      await logAction(env, 'deactivate_release', 'v' + updated.version, 'removed from distribution');
+    }
+  }
+  updated = await getRelease(env, id);
+  return { ok: true, release: updated, mirror, apkUrl: origin + '/api/update/apk/' + updated.id };
+}
+
+// ---------- scheduled daily digest ----------
+async function sendTelegram(env, text) {
+  if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) return;
+  try {
+    await fetch('https://api.telegram.org/bot' + env.TG_BOT_TOKEN + '/sendMessage', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: env.TG_CHAT_ID, text, disable_web_page_preview: true })
+    });
+  } catch { /* best effort */ }
 }
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
+    const origin = url.origin;
 
     if (request.method === 'OPTIONS') {
       return new Response(null, {
         status: 204,
         headers: {
           'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
+          'Access-Control-Allow-Methods': 'POST, GET, HEAD, OPTIONS',
           'Access-Control-Allow-Headers': 'Content-Type, X-Stats-Token, X-Admin-Token'
         }
       });
     }
 
-    if (path === '/health') return json({ ok: true });
+    if (path === '/health') return json({ ok: true, version: 'stats-v2' });
 
     if (path === '/login' && request.method === 'POST') {
       let form = '';
@@ -4635,279 +4208,47 @@ export default {
       let given = '';
       try { given = new URLSearchParams(form).get('password') || ''; } catch { given = ''; }
       const sitePass = await getSitePassword(env);
-      if (!sitePass || given === sitePass) {
+      const expected = sitePass || (env.ADMIN_TOKEN || '');
+      const ok = expected ? given === expected : true;
+      if (ok) {
         const headers = { Location: '/admin', 'Cache-Control': 'no-store' };
-        if (sitePass) {
-          const token = await sessionCookieValue(env, sitePass);
+        if (expected) {
+          const token = await sessionCookieValue(env, expected);
           headers['Set-Cookie'] = cookieName() + '=' + encodeURIComponent(token) + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000';
         }
         return new Response(null, { status: 303, headers });
       }
-      return new Response(renderLogin(true), { status: 401, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+      return htmlResponse(renderLogin(true), 401);
     }
 
-    if (path === '/api/llm' && request.method === 'POST') {
-      if (!PUBLIC_MODEL_ENDPOINTS) {
-        return json({ error: { message: OWN_KEY_REQUIRED_MESSAGE, code: 'own_key_required' } }, 410);
-      }
-      if (checkToken(request, env, 'x-stats-token', 'token') !== 'ok') {
-        return json({ error: { message: 'unauthorized' } }, 401);
-      }
-      const access = await loadAccessControl(env);
-      const gateBlock = serverAccessBlock(
-        access,
-        str(request.headers.get('X-Solver-Install-Id'), 80),
-        request.headers.get('X-Solver-Version-Code') || '',
-        request.headers.get('X-Solver-App-Version') || '',
-        'android'
-      );
-      if (gateBlock) return json({ error: { message: gateBlock.message, code: gateBlock.code } }, 403, { 'X-Solver-Blocked': gateBlock.code });
-      let body;
-      try { body = await request.json(); } catch { return json({ error: { message: 'invalid json' } }, 400); }
-      if (!body || !Array.isArray(body.messages) || !body.messages.length) {
-        return json({ error: { message: 'messages required' } }, 400);
-      }
-      const promptBody = appendAndroidServerRules(body);
-      const routed = await routeLlm(env, promptBody, undefined, ctx);
-      if (!routed || routed.error || !routed.content) {
-        return json({ error: { message: (routed && routed.error) || 'Сервіс тимчасово недоступний. Спробуйте ще раз.' } }, 502, {
-          'X-Solver-Provider': 'none', 'X-Solver-Provider-Code': '-1'
-        });
-      }
-      let finalRouted = routed;
-      let rawContent = routed.content;
-      let usage = routed.usage || {};
-      let searched = false;
-      try {
-        const refined = await autoSearchRefine(env, promptBody, routed.content, ctx, {});
-        if (refined && refined.routed) {
-          finalRouted = refined.routed;
-          rawContent = refined.content;
-          usage = accUsage(usage, refined.routed.usage);
-          searched = true;
-        }
-      } catch { /* search refinement must never break solving */ }
-      let contentOut = normalizeAndroidLlmContent(rawContent);
-      if (searched) {
-        try {
-          const o = JSON.parse(contentOut);
-          if (o && typeof o === 'object') {
-            o.needs_search = false;
-            if (typeof o.search_query === 'string') o.search_query = '';
-            contentOut = JSON.stringify(o);
-          }
-        } catch { /* keep normalized content as is */ }
-      }
-      const u = usage || {};
-      const promptTokens = u.prompt_tokens || 0;
-      const completionTokens = u.completion_tokens || 0;
-      const totalTokens = u.total_tokens || (promptTokens + completionTokens);
-      const out = {
-        id: 'solver-' + Date.now().toString(36),
-        object: 'chat.completion',
-        created: Math.floor(Date.now() / 1000),
-        model: finalRouted.model,
-        choices: [{ index: 0, message: { role: 'assistant', content: contentOut }, finish_reason: finalRouted.finish || 'stop' }],
-        usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: totalTokens }
-      };
-      const code = (KEY_PROVIDERS[finalRouted.provider] && KEY_PROVIDERS[finalRouted.provider].code) || -1;
-      return json(out, 200, {
-        'X-Solver-Provider': finalRouted.provider,
-        'X-Solver-Provider-Code': String(code),
-        'X-Solver-Key-Id': String(finalRouted.keyId || '')
+    if (path === '/logout') {
+      return new Response(null, {
+        status: 303,
+        headers: { Location: '/admin', 'Set-Cookie': cookieName() + '=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0', 'Cache-Control': 'no-store' }
       });
     }
 
-    if (path === '/api/search' && request.method === 'POST') {
+    if ((path === '/api/llm' || path === '/api/search' || path === '/api/gateway/solve' || path === '/api/gateway/search') && request.method === 'POST') {
       if (!PUBLIC_MODEL_ENDPOINTS) {
-        return json({ error: OWN_KEY_REQUIRED_MESSAGE, code: 'own_key_required', results: [] }, 410);
+        if (path === '/api/search') return json({ error: OWN_KEY_REQUIRED_MESSAGE, code: 'own_key_required', results: [] }, 410);
+        return json({ error: { message: OWN_KEY_REQUIRED_MESSAGE, code: 'own_key_required' } }, 410);
       }
-      if (checkToken(request, env, 'x-stats-token', 'token') !== 'ok') {
-        return json({ error: 'unauthorized' }, 401);
-      }
-      const access = await loadAccessControl(env);
-      const gateBlock = serverAccessBlock(
-        access,
-        str(request.headers.get('X-Solver-Install-Id'), 80),
-        request.headers.get('X-Solver-Version-Code') || '',
-        request.headers.get('X-Solver-App-Version') || '',
-        'android'
-      );
-      if (gateBlock) return json({ error: gateBlock.message, code: gateBlock.code }, 403, { 'X-Solver-Blocked': gateBlock.code });
-      let body;
-      try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
-      const found = await searchViaPool(env, str(body && body.query, 300), Math.min(5, Math.max(1, parseInt(body && body.numResults, 10) || 2)), ctx);
-      if (found.error) return json({ error: found.error, results: [] }, 200);
-      return json(found.data || { results: [] });
-    }
-
-    // iOS userscript gateway (worker/worker.js forwards /solve here). The
-    // scoring prompt lives here so the iOS worker only forwards the payload.
-    if ((path === '/api/gateway/solve' || path === '/api/gateway/search') && request.method === 'POST') {
-      if (!PUBLIC_MODEL_ENDPOINTS) {
-        return json({ error: OWN_KEY_REQUIRED_MESSAGE, code: 'own_key_required' }, 410);
-      }
-      const expected = (env.GATEWAY_TOKEN || env.STATS_TOKEN || '').trim();
-      const given = (request.headers.get('X-Gateway-Token') || '').trim();
-      if (expected && given !== expected) return json({ error: 'unauthorized' }, 401);
-      let body;
-      try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
-      {
-        const access = await loadAccessControl(env);
-        const rawVersion = str(body && (body.version || body.appVersion), 30);
-        const gateBlock = serverAccessBlock(
-          access,
-          str(body && (body.installId || body.install_id), 80),
-          0,
-          normalizeIosVersion(rawVersion),
-          'ios'
-        );
-        if (gateBlock) return json({ error: gateBlock.message, code: gateBlock.code }, 403, { 'X-Solver-Blocked': gateBlock.code });
-      }
-      if (path === '/api/gateway/search') {
-        const query = str(body && body.query, 300);
-        if (!query) return json({ error: 'query required' }, 400);
-        const found = await searchViaPool(env, query, Math.min(5, Math.max(1, parseInt(body && body.numResults, 10) || 2)), ctx);
-        if (found.error) return json({ error: found.error, results: [] }, 200);
-        return json(found.data || { results: [] });
-      }
-      const rawOptions = Array.isArray(body && body.options) ? body.options.map(o => String(o).slice(0, 300)).slice(0, 26) : [];
-      const options = cleanGatewayOptions(rawOptions);
-      const labeledOptions = gatewayLabeledOptions(rawOptions);
-      const promptMap = gatewayPromptOptions(rawOptions).map;
-      const promptOptions = promptMap.map(i => options[i]);
-      const question = str(body && body.question, 4000);
-      const pageText = str(body && body.text, 4000);
-      const searchText = str(body && body.searchText, 2500);
-      const thinking = str(body && body.thinking, 20);
-      if (!question && !pageText) return json({ error: 'question required' }, 400);
-      const stepHint = thinking === 'fast'
-        ? ' Keep the solution to 1–2 short steps for easy questions, but never skip the calculation.'
-        : thinking === 'deep'
-          ? ' Be especially thorough: verify the result, domain and every option before answering.'
-          : '';
-      const system =
-        'You are an expert Ukrainian school tutor and a precise quiz solver. The user sends a question extracted from a test web page, ' +
-        'plus all visible options in order (there may be MANY options: 8, 10, 12 or more — use indexes up to the full list and letters A–Z for positions 0..25; never stop at A–H or А–Г). Reply with ONE valid JSON object only, no markdown, no text outside JSON. Put "solution" FIRST: ' +
-        '{"solution":"step-by-step solution","index":0,"indexes":[0],"letters":["A"],"letter":"A","text":"exact correct answer text","confidence":0.9,"needs_search":false,"search_query":"","explanation":"one short sentence in Ukrainian"}. ' +
-        'STEP 1 — Read the question and EVERY option carefully, including signs, exponents, fractions, parentheses, negative numbers, decimal commas and Ukrainian letters. ' +
-        'STEP 2 — Write a real solution in "solution" (2–6 short numbered steps; in Ukrainian if the test is Ukrainian; never guess).' + stepHint + ' ' +
-        'For math: show the actual calculation — common denominators, exponent rules (aᵐ·aⁿ=aᵐ⁺ⁿ, (aᵐ)ⁿ=aᵐⁿ, a⁻ⁿ=1/aⁿ, (a/b)⁻ⁿ=(b/a)ⁿ), simplification, solving the equation, checking the domain (denominator ≠ 0; reject extraneous roots), then substitute back and verify. Compare every option with your computed result. Checks: 5⁰=1; (−a) even power is positive; (x²−4)/(x−2)=0 has only ONE root x=−2; 0,00072=7,2·10⁻⁴; 45 600=4,56·10⁴. ' +
-        'For Ukrainian language: apply the exact rule and check EVERY word in EVERY option. Apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об\'єм, подвір\'я, в\'ялий, бур\'як, комп\'ютер, черв\'як, з\'їсти, під\'їхати, роз\'яснення; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути). Soft sign ь (більярд, сільський, близько, льон, сьогодні; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик). Doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя, ніччю; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). Watch straight-quote traps: осв"ячений, рив"єра, прем"єра are wrong; check each word separately. ' +
-        'For literature/history/facts: identify the exact work/event and verify that similar options are not traps. ' +
-        'For English: check tense/time markers, agreement and the whole sentence. Re-read the question and verify EVERY option before finalizing; if the first answer fails verification, correct it before returning JSON. ' +
-        'STEP 3 — Choose the final answer. In a multiple-choice test there is always at least one correct option: never answer that none of the options is correct or return empty indexes for an option-based question. index is the 0-based position of the first correct option (-1 only if there are no options / a typed answer is needed); indexes lists ALL correct positions (multiple-select asks for several); letters/letter are A,B,C,D... for positions 0,1,2,3...; text copies the exact correct option text(s), or the typed answer for open questions, joined by " • " if several. For matching tasks use pairs like "1-В. Листя • 2-А. Море" and letters like ["1-В","2-А"]. ' +
-        'DEFAULT TO SINGLE CHOICE: unless the question/options explicitly say several answers are correct (e.g. "кілька правильних відповідей", "оберіть усі", "select all", multiple-select/checkboxes), return exactly ONE index (the single best option) in index/indexes — never several/all options just because several look plausible. ' +
-        'confidence: 0.98–1.0 only for a fully verified unambiguous answer (never 0.90+ for a guess); 0.70–0.85 when there is any doubt, ambiguity or possible trap; 0.50–0.69 when guessing. Web search is available and encouraged for factual questions (literature, history, dates, names, geography, science facts, quotes, current events): if you are not 100% sure from memory, set needs_search: true with a precise short self-contained search_query — do not leave it empty (never for pure math/grammar calculations). If web search results are provided, use them to verify and correct the answer. ' +
-        'For any other task type do your best instead of refusing. Use the page text only to identify the current question.';
-      const lines = [];
-      if (question) lines.push('Question: ' + question);
-      if (promptOptions.length) { lines.push('Options in order:'); promptOptions.forEach((o, i) => lines.push((i + 1) + ') ' + o)); }
-      if (searchText) lines.push('\nWeb search results:\n' + searchText);
-      else if (pageText) lines.push('\nPage text (context):\n' + pageText);
-      lines.push('\nReturn the final JSON only.' + (searchText ? ' needs_search=false now.' : ''));
-      const maxTokens = Math.max(900, Math.min(2600, parseInt(body && body.maxTokens, 10) || 1200));
-      const gwBody = { messages: [{ role: 'system', content: system }, { role: 'user', content: lines.join('\n') }], max_tokens: maxTokens };
-      const routed = await routeLlm(env, gwBody, undefined, ctx);
-      if (!routed || routed.error || !routed.content) {
-        return json({ error: (routed && routed.error) || 'Сервіс тимчасово недоступний. Спробуйте ще раз.' }, 502, {
-          'X-Solver-Provider': 'none', 'X-Solver-Provider-Code': '-1'
-        });
-      }
-      let finalRouted = routed;
-      let rawContent = routed.content;
-      let gwUsage = routed.usage || {};
-      let searched = false;
-      try {
-        const refined = await autoSearchRefine(env, gwBody, routed.content, ctx, { fallbackQuestion: question, numResults: 3 });
-        if (refined && refined.routed) {
-          finalRouted = refined.routed;
-          rawContent = refined.content;
-          gwUsage = accUsage(gwUsage, refined.routed.usage);
-          searched = true;
-        }
-      } catch { /* search refinement must never break solving */ }
-      const cands = extractJsonCandidates(rawContent);
-      const answer = cands.find(o => o && (o.indexes !== undefined || o.index !== undefined || o.text || o.letter)) || cands[0];
-      if (!answer) return json({ error: 'Не вдалося розібрати відповідь. Спробуйте ще раз.' }, 502);
-      const letterList = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-      const parseIndex = v => (typeof v === 'string' && /^\d+$/.test(v.trim())) ? Number(v.trim()) : v;
-      let modelIndexes = [];
-      if (Array.isArray(answer.indexes)) {
-        modelIndexes = answer.indexes.map(parseIndex).filter(i => Number.isInteger(i) && i >= 0 && i < promptOptions.length);
-      }
-      if (!modelIndexes.length && answer.index !== undefined) {
-        const one = parseIndex(answer.index);
-        if (Number.isInteger(one) && one >= 0 && one < promptOptions.length) modelIndexes = [one];
-      }
-      // Prefer the exact option text if the model copied it (fixes the
-      // "letter D but text says B formula" mismatch when model confuses the
-      // leading "D =" in a formula with the option label).
-      let indexes = [];
-      if (promptOptions.length && answer.text) {
-        const byText = matchOptionIndexesByText(answer.text, promptOptions);
-        if (byText.length) indexes = byText;
-      }
-      if (!indexes.length && modelIndexes.length) indexes = modelIndexes;
-      if (!indexes.length && promptOptions.length) {
-        const rawLetters = [];
-        if (Array.isArray(answer.letters)) rawLetters.push(...answer.letters);
-        if (typeof answer.letter === 'string') rawLetters.push(...answer.letter.split(/[\s,;]+/));
-        const fromLetters = [];
-        for (const l of rawLetters) {
-          const t = String(l || '').trim().toUpperCase();
-          if (t.length === 1 && letterList.includes(t)) {
-            const li = letterList.indexOf(t);
-            if (li >= 0 && li < promptOptions.length) fromLetters.push(li);
-          }
-        }
-        if (fromLetters.length) indexes = [...new Set(fromLetters)].sort((a, b) => a - b);
-      }
-      indexes = [...new Set(indexes)].sort((a, b) => a - b);
-      const multiCue = hasMultipleChoiceCue(question) || hasMultipleChoiceCue(pageText);
-      if (indexes.length > 1 && promptOptions.length >= 2 && !multiCue && indexes.length >= promptOptions.length) {
-        indexes = [indexes[0]];
-      }
-      const rawIndexes = indexes.map(i => promptMap[i]).filter(i => Number.isInteger(i));
-      const lettersOut = rawIndexes.length ? gatewayLettersForIndexes(rawOptions, rawIndexes, labeledOptions) : [];
-      const textOut = rawIndexes.length ? rawIndexes.map(i => options[i]).join(' • ') : (answer.text || '');
-      const u = gwUsage || {};
-      const code = (KEY_PROVIDERS[finalRouted.provider] && KEY_PROVIDERS[finalRouted.provider].code) || -1;
-      return json({
-        index: rawIndexes.length ? rawIndexes[0] : -1,
-        indexes: rawIndexes,
-        letters: lettersOut.length ? lettersOut : ((!rawOptions.length && Array.isArray(answer.letters)) ? answer.letters : []),
-        letter: lettersOut.length ? lettersOut.join(', ') : ((!rawOptions.length && answer.letter) ? answer.letter : ''),
-        text: textOut,
-        confidence: typeof answer.confidence === 'number' ? answer.confidence : 0,
-        needs_search: searched ? false : !!answer.needs_search,
-        search_query: searched ? '' : (answer.search_query || ''),
-        explanation: answer.explanation || '',
-        usage: { prompt_tokens: u.prompt_tokens || 0, completion_tokens: u.completion_tokens || 0, total_tokens: u.total_tokens || 0 }
-      }, 200, { 'X-Solver-Provider': finalRouted.provider, 'X-Solver-Provider-Code': String(code) });
     }
 
     if (path === '/event' && request.method === 'POST') {
-      if (checkToken(request, env, 'x-stats-token', 'token') !== 'ok') {
-        return json({ error: 'unauthorized' }, 401);
-      }
+      if (checkToken(request, env, 'x-stats-token', 'token') !== 'ok') return json({ error: 'unauthorized' }, 401);
       let body;
       try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
       const event = str(body.event, 40);
       const installId = str(body.installId || body.install_id, 80);
-      if (!ALLOWED_EVENTS.has(event) || installId.length < 6) {
-        return json({ error: 'invalid event' }, 400);
-      }
+      if (!ALLOWED_EVENTS.has(event) || installId.length < 6) return json({ error: 'invalid event' }, 400);
       const device = body.device || {};
       const data = body.data || {};
       const cfCountry = request.headers.get('cf-ipcountry') || (request.cf && request.cf.country) || '';
       const entry = {
-        install_id: installId,
-        event,
-        ts: Date.now(),
+        install_id: installId, event, ts: Date.now(),
         country: str(body.country || cfCountry, 4).toUpperCase(),
-        manufacturer: str(device.manufacturer, 40),
-        model: str(device.model, 60),
+        manufacturer: str(device.manufacturer, 40), model: str(device.model, 60),
         android: str(device.android, 20),
         app_version: str(device.appVersion || device.app_version, 20),
         mode: str(data.mode, 30),
@@ -4922,42 +4263,29 @@ export default {
         answer_letter: str(data.answerLetter, 40),
         explanation: str(data.explanation, 240),
         setting_key: str(data.settingKey, 40),
-        setting_value: (data.settingKey
-          ? str(data.settingValue, 200)
-          : JSON.stringify(data.settings || {}).slice(0, 2000)),
-        tokens: num(data.tokens),
-        prompt_tokens: num(data.promptTokens),
-        completion_tokens: num(data.completionTokens),
-        options_count: num(data.optionsCount)
+        setting_value: data.settingKey ? str(data.settingValue, 200) : JSON.stringify(data.settings || {}).slice(0, 2000),
+        tokens: num(data.tokens), prompt_tokens: num(data.promptTokens),
+        completion_tokens: num(data.completionTokens), options_count: num(data.optionsCount)
       };
-      // Test/owner/emulator/browser devices must never enter the public
-      // statistics database at all (future events are dropped silently; the
-      // app still gets {ok:true} so telemetry stays fire-and-forget).
-      if (isInternalDevice(entry.manufacturer, entry.model)) {
-        return json({ ok: true, ignored: 'internal' });
-      }
+      if (isInternalDevice(entry.manufacturer, entry.model)) return json({ ok: true, ignored: 'internal' });
       {
         const access = await loadAccessControl(env);
         const evVer = String(entry.app_version || '').trim().toLowerCase();
         const blockedV = (access.control.blockedVersions || []).find(b => {
+          if (b.enabled === false) return false;
           const bv = String(b.version || '').trim();
           const bp = normalizeBlockPlatform(b.platform);
-          if (isIosVersionValue(evVer)) {
-            return bp !== 'android' && normalizeIosVersion(bv) === normalizeIosVersion(evVer);
-          }
+          if (isIosVersionValue(evVer)) return bp !== 'android' && normalizeIosVersion(bv) === normalizeIosVersion(evVer);
           if (bp === 'ios' || isIosVersionValue(bv)) return false;
           return bv.toLowerCase() === evVer;
         });
         if (blockedV) return json({ ok: true, ignored: 'version_blocked' });
       }
       const migrateFrom = str(body.migrateFrom || body.migrate_from, 80);
-      if (migrateFrom.length >= 6 && migrateFrom !== installId) {
-        await migrateInstallId(env, migrateFrom, installId);
-      }
+      if (migrateFrom.length >= 6 && migrateFrom !== installId) await migrateInstallId(env, migrateFrom, installId);
       queueEvent(env, entry, ctx);
-      if (event === 'install' && !isInternalDevice(entry.manufacturer, entry.model)) {
-        await sendTelegram(env,
-          'Новая установка Solver\ninstall: ' + installId.slice(0, 6) + '\n' +
+      if (event === 'install') {
+        await sendTelegram(env, 'Новая установка Solver\ninstall: ' + installId.slice(0, 6) + '\n' +
           [entry.manufacturer, entry.model].filter(Boolean).join(' ') +
           ' · Android ' + entry.android + ' · v' + entry.app_version);
       }
@@ -4971,177 +4299,290 @@ export default {
       const access = await loadAccessControl(env);
       const platform = normalizeBlockPlatform(url.searchParams.get('platform')) || 'android';
       const decision = accessDecision(access, installId, vc, vn, platform);
-      const keys = PUBLIC_MODEL_ENDPOINTS ? await loadAllKeys(env) : [];
-      decision.llmGateway = PUBLIC_MODEL_ENDPOINTS && keys.some(k => k.enabled && k.provider !== 'exa');
-      decision.searchGateway = PUBLIC_MODEL_ENDPOINTS && keys.some(k => k.enabled && k.provider === 'exa');
+      decision.llmGateway = false;
+      decision.searchGateway = false;
       return json(decision);
     }
 
-    if (path === '/api/admin/control' && request.method === 'POST') {
-      const gate = await adminGate(request, env);
-      if (gate !== 'ok') return json({ error: 'unauthorized' }, 401);
-      let body;
-      try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
-      const action = str(body.action, 40);
-      let keyTestResult = null;
-      let keyTests = null;
-      try {
-        if (action === 'set_min_version') {
-          const v = Math.max(1, parseInt(body.minVersionCode, 10) || 1);
-          await setControlValue(env, 'min_version_code', String(v));
-        } else if (action === 'set_kill_switch') {
-          await setControlValue(env, 'kill_switch', body.enabled ? '1' : '0');
-        } else if (action === 'set_message') {
-          await setControlValue(env, 'gate_message', str(body.message, 500));
-        } else if (action === 'set_channel') {
-          await setControlValue(env, 'tg_channel_url', str(body.tgChannelUrl, 200));
-        } else if (action === 'set_site_password') {
-          const pass = str(body.password, 100);
-          await setControlValue(env, 'site_password', pass);
-          return json({ ok: true, sitePasswordConfigured: !!pass });
-        } else if (action === 'block_version' || action === 'unblock_version') {
-          const version = str(body.version, 30).trim();
-          if (!version) return json({ error: 'version required' }, 400);
-          const accessNow = await loadAccessControl(env, true);
-          let list = (accessNow.control.blockedVersions || []).slice();
-          if (action === 'block_version') {
-            const reason = str(body.message != null ? body.message : body.reason, 500).trim();
-            let platform = normalizeBlockPlatform(body.platform);
-            if (!platform) platform = isIosVersionValue(version) ? 'ios' : 'android';
-            list = list.filter(x => String(x.version || '').toLowerCase() !== version.toLowerCase());
-            list.push({ version, platform, reason, blockedAt: Date.now() });
-          } else {
-            list = list.filter(x => String(x.version || '').toLowerCase() !== version.toLowerCase());
-          }
-          await setControlValue(env, 'blocked_versions', JSON.stringify(list));
-        } else if (action === 'test_all_keys') {
-          const rows = await loadPoolRows(env, true);
-          const tests = [];
-          for (let i = 0; i < rows.length; i += 4) {
-            const chunk = rows.slice(i, i + 4);
-            const res = await Promise.all(chunk.map(async r => ({
-              id: r.id, provider: r.provider,
-              providerLabel: (KEY_PROVIDERS[r.provider] || {}).label || r.provider,
-              label: r.label || '', masked: maskKey(r.api_key),
-              test: await testKeyRow(env, r)
-            })));
-            tests.push(...res);
-          }
-          keyTests = tests;
-        } else if (action === 'reset_all_keys') {
-          const rows = await loadPoolRows(env, true);
-          for (const r of rows) {
-            await patchKeyRow(env, r.id, { cooldown_until: 0, cooldown_reason: '' });
-            resetKeyRuntime(r.id);
-          }
-        } else if (action === 'add_key') {
-          const provider = str(body.provider, 20);
-          if (!KEY_PROVIDERS[provider]) return json({ error: 'unknown provider' }, 400);
-          const raw = String(body.apiKey || '').trim();
-          if (!raw) return json({ error: 'apiKey required' }, 400);
-          const keys = raw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean).slice(0, 50);
-          let added = 0;
-          for (const one of keys) {
-            if (one.length < 8) continue;
-            await addKeyRow(env, provider, str(body.label, 60), one);
-            added++;
-          }
-          if (!added) return json({ error: 'key is too short' }, 400);
-          return json({ ok: true, added: added, keyPool: await publicKeyPool(env) });
-        } else if (['delete_key', 'toggle_key', 'reset_key', 'test_key'].includes(action)) {
-          const id = parseInt(body.id, 10) || 0;
-          const rows = await loadAllKeys(env);
-          const row = rows.find(r => r.id === id);
-          if (!row) return json({ error: 'key not found' }, 404);
-          if (action === 'delete_key') {
-            await deleteKeyRow(env, id);
-          } else if (action === 'toggle_key') {
-            await patchKeyRow(env, id, { enabled: body.enabled ? 1 : 0 });
-          } else if (action === 'reset_key') {
-            await patchKeyRow(env, id, { cooldown_until: 0, cooldown_reason: '' });
-            resetKeyRuntime(id);
-          } else if (action === 'test_key') {
-            keyTestResult = await testKeyRow(env, row);
-          }
-        } else if (['ban', 'unban', 'set_limit', 'clear'].includes(action)) {
-          const installId = await resolveInstallId(env, body.installId);
-          if (!installId) return json({ error: 'install not found (use full ID or unique prefix)' }, 400);
-          if (action === 'ban') {
-            await upsertUserAccess(env, installId, { banned: true, reason: str(body.reason, 300) });
-          } else if (action === 'unban') {
-            await upsertUserAccess(env, installId, { banned: false, reason: '' });
-          } else if (action === 'set_limit') {
-            const lim = Math.max(0, parseInt(body.dailyLimit, 10) || 0);
-            await upsertUserAccess(env, installId, { dailyLimit: lim });
-          } else {
-            await deleteUserAccess(env, installId);
-          }
-        } else {
-          return json({ error: 'unknown action' }, 400);
-        }
-      } catch (e) {
-        return json({ error: 'storage unavailable' }, 503);
-      }
+    if (path === '/api/update' && request.method === 'GET') {
+      const platform = normalizeBlockPlatform(url.searchParams.get('platform')) || 'android';
+      const vc = parseInt(url.searchParams.get('vc') || url.searchParams.get('versionCode') || '0', 10) || 0;
+      const vn = (url.searchParams.get('vn') || url.searchParams.get('versionName') || url.searchParams.get('version') || '').trim().replace(/^[vV]/, '');
+      const access = await loadAccessControl(env);
+      const tgDefault = access.control.tgChannelUrl || 'https://t.me/qrewsolver';
+      const all = await listReleases(env);
+      const candidates = all.filter(r => r.platform === platform && r.active && r.size > 0);
+      candidates.sort((a, b) => (b.versionCode || 0) - (a.versionCode || 0) || compareVersions(b.version, a.version) || (b.publishedAt || 0) - (a.publishedAt || 0));
+      const latest = candidates[0] || null;
+      const hasUpdate = !!(latest && isReleaseNewer(latest, vc, vn));
       return json({
-        ok: true, test: keyTestResult, tests: keyTests,
-        accessControl: await loadAccessControl(env, true),
-        keyPool: await publicKeyPool(env, true)
+        hasUpdate,
+        current: { platform, version: vn, versionCode: vc },
+        latestVersion: latest ? latest.version : '',
+        release: hasUpdate ? serializeClientRelease(origin, latest, tgDefault) : null
       });
     }
 
-    if (path === '/api/export') {
-      const gate = await adminGate(request, env);
-      if (gate !== 'ok') return json({ error: 'unauthorized' }, 401);
-      const typeParam = url.searchParams.get('type');
-      const type = ['answers', 'events', 'settings'].includes(typeParam) ? typeParam : 'answers';
-      const format = url.searchParams.get('format') === 'csv' ? 'csv' : 'json';
-      const days = Math.min(3650, Math.max(0, parseInt(url.searchParams.get('days') || '0', 10) || 0));
-      const payload = exportPayload(await loadEvents(env), type, days);
-      const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
-      const fname = 'solver-' + type + '-' + stamp + '.' + format;
-      if (format === 'csv' && type === 'answers') {
-        return new Response(answersCsv(payload), {
-          headers: {
-            'Content-Type': 'text/csv; charset=utf-8',
-            'Content-Disposition': 'attachment; filename="' + fname + '"'
-          }
-        });
+    if (path.startsWith('/api/update/apk/') && (request.method === 'GET' || request.method === 'HEAD')) {
+      const id = parseInt(path.slice('/api/update/apk/'.length), 10) || 0;
+      const release = await getRelease(env, id);
+      if (!release) return json({ error: 'release not found' }, 404);
+      if (!release.active) {
+        const gate = await adminGate(request, env);
+        if (gate !== 'ok') return json({ error: 'release not active' }, 404);
       }
-      return new Response(JSON.stringify(payload, null, 1), {
-        headers: {
-          'Content-Type': 'application/json; charset=utf-8',
-          'Content-Disposition': 'attachment; filename="' + fname + '"'
-        }
-      });
+      const bytes = await loadReleaseBytes(env, id);
+      if (!bytes.length) return json({ error: 'apk missing' }, 404);
+      if (release.active && request.method === 'GET') {
+        try {
+          if (env.DB) await env.DB.prepare('UPDATE releases SET downloads = downloads + 1 WHERE id = ?').bind(id).run();
+          else { const rel = memoryStore.releases.find(r => r.id === id); if (rel) rel.downloads = (rel.downloads || 0) + 1; }
+        } catch { /* best effort */ }
+      }
+      const headers = {
+        'Content-Type': 'application/vnd.android.package-archive',
+        'Content-Length': String(bytes.length),
+        'Content-Disposition': 'attachment; filename="Solver.apk"',
+        'Cache-Control': 'public, max-age=300',
+        'Access-Control-Allow-Origin': '*',
+        'ETag': '"' + (release.sha256 || release.id) + '"'
+      };
+      return new Response(request.method === 'HEAD' ? null : bytes, { status: 200, headers });
     }
 
-    if (path === '/admin' || path === '/' || path === '/api/summary') {
+    // ---------- admin routes ----------
+    const isAdminPage = path === '/admin' || path === '/admin/' || path === '/';
+    const isAdminApi = path.startsWith('/api/admin/') || path === '/api/summary' || path === '/api/export';
+    if (isAdminPage || isAdminApi) {
       const gate = await adminGate(request, env);
       if (gate !== 'ok') {
-        if (path === '/api/summary') return json({ error: 'unauthorized' }, 401);
-        return new Response(renderLogin(url.searchParams.get('e') === '1'), {
-          status: 401,
-          headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
+        if (isAdminPage) return htmlResponse(renderLogin(url.searchParams.get('e') === '1'), 401);
+        return json({ error: 'unauthorized' }, 401);
+      }
+      if (isAdminPage) return htmlResponse(ADMIN_PAGE);
+
+      if (path === '/api/export') {
+        const typeParam = url.searchParams.get('type');
+        const type = ['answers', 'events', 'settings'].includes(typeParam) ? typeParam : 'answers';
+        const format = url.searchParams.get('format') === 'csv' ? 'csv' : 'json';
+        const days = Math.min(3650, Math.max(0, parseInt(url.searchParams.get('days') || '0', 10) || 0));
+        const payload = exportPayload(await loadEventsForExport(env), type, days);
+        const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+        const fname = 'solver-' + type + '-' + stamp + '.' + format;
+        if (format === 'csv' && type === 'answers') {
+          return new Response(answersCsv(payload), {
+            headers: {
+              'Content-Type': 'text/csv; charset=utf-8',
+              'Content-Disposition': 'attachment; filename="' + fname + '"',
+              'Cache-Control': 'no-store'
+            }
+          });
+        }
+        return new Response(JSON.stringify(payload, null, 1), {
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="' + fname + '"',
+            'Cache-Control': 'no-store'
+          }
         });
       }
-      await flushPoolStats(env).catch(() => {});
-      const accessControl = await loadAccessControl(env, true);
-      const rangeOpts = {
-        fromMs: parseTimeParam(url.searchParams.get('from') || url.searchParams.get('fromMs')),
-        toMs: parseTimeParam(url.searchParams.get('to') || url.searchParams.get('toMs')),
-        bucket: url.searchParams.get('bucket') || 'auto'
-      };
-      const summary = summarize(await loadEvents(env), rangeOpts, accessControl.control.blockedVersions || []);
-      summary.accessControl = accessControl;
-      const sitePass = await getSitePassword(env);
-      summary.accessControl.control.sitePasswordConfigured = !!sitePass;
-      delete summary.accessControl.control.sitePassword;
-      summary.providerLimits = await loadProviderLimits(env);
-      summary.keyPool = await publicKeyPool(env, true);
-      if (path === '/api/summary') return json(summary);
-      return new Response(renderDashboard(summary, url.searchParams.get('token') || '', url.searchParams), {
-        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
-      });
+
+      if (path === '/api/summary' || path === '/api/admin/overview') {
+        const accessControl = await loadAccessControl(env, true);
+        return json(await buildOverview(env, url, accessControl));
+      }
+
+      if (path === '/api/admin/users') {
+        const accessControl = await loadAccessControl(env, true);
+        const events = await loadSummaryEvents(env);
+        const users = buildUserList(events, accessControl);
+        return json(queryUsersList(users, {
+          search: url.searchParams.get('search') || '',
+          status: url.searchParams.get('status') || 'all',
+          platform: url.searchParams.get('platform') || 'all',
+          version: url.searchParams.get('version') || '',
+          sort: url.searchParams.get('sort') || 'last_desc',
+          page: url.searchParams.get('page') || '1',
+          pageSize: url.searchParams.get('pageSize') || '40'
+        }));
+      }
+
+      if (path === '/api/admin/user') {
+        const accessControl = await loadAccessControl(env, true);
+        const installId = await resolveInstallId(env, url.searchParams.get('id') || url.searchParams.get('installId'));
+        if (!installId) return json({ error: 'install not found' }, 404);
+        const detail = await loadUserDetail(env, installId, accessControl);
+        return json({ id: installId, ...detail });
+      }
+
+      if (path === '/api/admin/answers' || path === '/api/admin/events') {
+        const kindParam = url.searchParams.get('kind') === 'events' || path === '/api/admin/events' ? 'events' : 'answers';
+        return json(await queryEventsPage(env, {
+          kind: kindParam,
+          page: url.searchParams.get('page') || '1',
+          pageSize: url.searchParams.get('pageSize') || '30',
+          search: url.searchParams.get('search') || '',
+          status: url.searchParams.get('status') || 'all',
+          from: url.searchParams.get('from') || '',
+          to: url.searchParams.get('to') || '',
+          mode: url.searchParams.get('mode') || '',
+          version: url.searchParams.get('version') || '',
+          platform: url.searchParams.get('platform') || '',
+          eventType: url.searchParams.get('eventType') || ''
+        }));
+      }
+
+      if (path === '/api/admin/releases' && request.method === 'GET') {
+        const releases = await listReleases(env);
+        const presets = await loadPresets(env);
+        const access = await loadAccessControl(env, true);
+        return json({
+          releases,
+          presets,
+          settings: {
+            githubMirrorAvailable: !!env.GITHUB_TOKEN,
+            defaultTgUrl: access.control.tgChannelUrl || 'https://t.me/qrewsolver',
+            tgShowEnabled: access.control.showTg !== false
+          }
+        });
+      }
+
+      if (path === '/api/admin/apk/inspect' && request.method === 'POST') {
+        let form;
+        try { form = await request.formData(); } catch { return json({ error: 'Потрібен файл APK' }, 400); }
+        const file = form.get('file');
+        if (!file || typeof file === 'string') return json({ error: 'Файл APK не вибрано' }, 400);
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (!bytes.length || bytes.length > MAX_APK_BYTES) return json({ error: 'Некоректний розмір файлу' }, 400);
+        const parsed = await parseApkMetadata(bytes);
+        return json({
+          ok: true,
+          apkName: str(file.name || 'Solver.apk', 120),
+          size: bytes.length,
+          sha256: await sha256Hex(bytes),
+          ...parsed
+        });
+      }
+
+      if (path === '/api/admin/release/upload' && request.method === 'POST') {
+        const result = await handleReleaseUpload(env, request, origin);
+        if (result.error) return json({ error: result.error }, result.status || 400);
+        return json(result);
+      }
+
+      if (path === '/api/admin/release/update' && request.method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
+        const result = await handleReleaseUpdate(env, body, origin);
+        if (result.error) return json({ error: result.error }, result.status || 400);
+        return json(result);
+      }
+
+      if (path === '/api/admin/release/delete' && request.method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
+        const id = parseInt(body.id, 10) || 0;
+        const release = await getRelease(env, id);
+        if (!release) return json({ error: 'Реліз не знайдено' }, 404);
+        await deleteRelease(env, id);
+        await logAction(env, 'delete_release', 'v' + release.version, release.title || '');
+        return json({ ok: true });
+      }
+
+      if (path === '/api/admin/restrictions' && request.method === 'GET') {
+        const access = await loadAccessControl(env, true);
+        const events = await loadSummaryEvents(env);
+        const summary = summarize(events, {}, access.control.blockedVersions || [], null);
+        const presets = await loadPresets(env);
+        const sitePass = await getSitePassword(env);
+        return json({
+          control: {
+            ...access.control,
+            sitePasswordConfigured: !!sitePass,
+            sitePasswordFromEnv: !!(env.SITE_PASSWORD || '').trim()
+          },
+          blockedVersions: access.control.blockedVersions || [],
+          versions: summary.versions,
+          presets
+        });
+      }
+
+      if (path === '/api/admin/control' && request.method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
+        const result = await handleAdminControl(env, body);
+        if (result.error && result.status) return json({ error: result.error }, result.status);
+        if (result.error) return json({ error: result.error }, 400);
+        try { result.accessControl = await loadAccessControl(env, true); } catch { /* ignore */ }
+        return json(result);
+      }
+
+      if (path === '/api/admin/archive' && request.method === 'GET') {
+        const info = await loadArchiveInfo(env);
+        const access = await loadAccessControl(env, true);
+        const sitePass = await getSitePassword(env);
+        return json({
+          ...info,
+          control: {
+            tgChannelUrl: access.control.tgChannelUrl || 'https://t.me/qrewsolver',
+            sitePasswordConfigured: !!sitePass,
+            sitePasswordFromEnv: !!(env.SITE_PASSWORD || '').trim()
+          },
+          actions: await loadAudit(env, 60),
+          exports: {
+            answersCsv: '/api/export?type=answers&format=csv&days=0',
+            answersJson: '/api/export?type=answers&format=json&days=0',
+            eventsJson: '/api/export?type=events&format=json&days=0',
+            settingsJson: '/api/export?type=settings&format=json&days=0'
+          }
+        });
+      }
+
+      if (path === '/api/admin/archive/snapshot' && request.method === 'POST') {
+        let body = {};
+        try { body = await request.json(); } catch { body = {}; }
+        if (body.action === 'delete') {
+          const ok = await deleteArchiveSnapshot(env, body.id);
+          if (!ok) return json({ error: 'Знімок не знайдено' }, 404);
+          await logAction(env, 'delete_archive_snapshot', String(body.id || ''), 'deleted');
+          return json({ ok: true });
+        }
+        try {
+          const snap = await createArchiveSnapshot(env, body);
+          await logAction(env, 'create_archive_snapshot', String(snap.id), snap.title + ' · ' + snap.sizeBytes + ' B');
+          return json({ ok: true, snapshot: snap });
+        } catch (e) {
+          return json({ error: 'Не вдалося створити архівний знімок' }, 503);
+        }
+      }
+
+      if (path === '/api/admin/archive/download' && request.method === 'GET') {
+        const scope = url.searchParams.get('scope') === 'all' ? 'all' : (url.searchParams.get('scope') === 'events' ? 'events' : 'legacy');
+        const payload = await buildArchivePayload(env, scope);
+        const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+        return new Response(JSON.stringify(payload, null, 1), {
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="solver-archive-' + scope + '-' + stamp + '.json"',
+            'Cache-Control': 'no-store'
+          }
+        });
+      }
+
+      if (path === '/api/admin/archive/snapshot-download' && request.method === 'GET') {
+        const id = parseInt(url.searchParams.get('id'), 10) || 0;
+        const text = await loadArchiveSnapshotText(env, id);
+        if (!text) return json({ error: 'Знімок не знайдено' }, 404);
+        return new Response(text, {
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="solver-archive-snapshot-' + id + '.json"',
+            'Cache-Control': 'no-store'
+          }
+        });
+      }
+
+      return json({ error: 'not found' }, 404);
     }
 
     return json({ error: 'not found' }, 404);
@@ -5150,8 +4591,8 @@ export default {
   async scheduled(controller, env, ctx) {
     ctx.waitUntil((async () => {
       if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) return;
-      const events = await loadEvents(env);
-      const s = summarize(events, {}, []);
+      const events = await loadSummaryEvents(env);
+      const s = summarize(events, {}, [], null);
       const y = s.series[s.series.length - 2] || { answers: 0, opens: 0, errors: 0, day: '' };
       await sendTelegram(env,
         'Solver — статистика за вчора (' + y.day + ')\n' +
