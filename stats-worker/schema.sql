@@ -1,7 +1,7 @@
 -- Solver analytics schema for Cloudflare D1.
 -- Fresh installs: run this whole file in the D1 console.
 -- Existing databases: run migration.sql, migration2.sql, migration3.sql,
--- migration4.sql, then migration5.sql in order BEFORE deploying the worker.
+-- migration4.sql, migration5.sql, then migration6.sql in order BEFORE deploying the worker.
 
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -226,3 +226,30 @@ CREATE TABLE IF NOT EXISTS admin_actions (
   target TEXT DEFAULT '',
   summary TEXT DEFAULT ''
 );
+
+-- One-time promo codes for premium access (e.g. Telegram giveaway winners).
+-- `code` is the human-readable form (SOLVER-XXXX-XXXX-XXXX), `code_norm` is
+-- uppercase alphanumeric-only for tolerant matching. Codes are single-use.
+CREATE TABLE IF NOT EXISTS promo_codes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL,
+  code_norm TEXT NOT NULL UNIQUE,
+  label TEXT DEFAULT '',
+  source TEXT DEFAULT '',
+  duration_days INTEGER DEFAULT 30,
+  created_at INTEGER NOT NULL,
+  used_by TEXT DEFAULT '',
+  used_at INTEGER DEFAULT 0,
+  revoked INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_promo_codes_used ON promo_codes(used_by);
+
+-- Active premium entitlements keyed by the app's stable install_id.
+CREATE TABLE IF NOT EXISTS premium_entitlements (
+  install_id TEXT PRIMARY KEY,
+  premium_until INTEGER NOT NULL DEFAULT 0,
+  source TEXT DEFAULT '',
+  code_norm TEXT DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_premium_entitlements_until ON premium_entitlements(premium_until);

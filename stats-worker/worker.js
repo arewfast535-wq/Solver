@@ -2,18 +2,20 @@
 //
 // Routes:
 //   POST /event                    collect one analytics event from the app
-//   GET  /api/config               gate decision (kill switch, bans, version blocks)
+//   GET  /api/config               gate decision (kill switch, bans, version blocks, premium)
+//   POST /api/promo/redeem         activate a one-time premium promo code for an install
+//   POST /api/premium/solve        premium server-pool solve (active entitlement only)
 //   GET  /api/update               in-app update check (latest active APK release)
 //   GET  /api/update/apk/:id       APK download for the in-app installer
 //   GET  /admin                    owner dashboard (new SPA)
 //   GET  /api/summary              dashboard JSON (alias: /api/admin/overview)
 //   GET  /api/export               answers/events/settings export (json/csv)
-//   GET  /api/admin/*              dashboard data + owner actions
+//   GET  /api/admin/*              dashboard data + owner actions (incl. promo codes)
 //   GET  /health
 //   POST /api/llm, /api/search, /api/gateway/* -> 410 (BYOK-only)
 //
 // Deploy: paste this file into a Cloudflare Worker, bind D1 as DB,
-// run schema.sql (fresh) or migration.sql..migration5.sql (existing DB).
+// run schema.sql (fresh) or migration.sql..migration6.sql (existing DB).
 // Secrets: ADMIN_TOKEN, STATS_TOKEN, SITE_PASSWORD (optional),
 //          TG_BOT_TOKEN / TG_CHAT_ID (optional), GITHUB_TOKEN (optional mirror).
 // Without a DB binding it falls back to in-memory storage (local testing only).
@@ -140,7 +142,10 @@ const memoryStore = {
   archiveChunks: new Map(),
   nextSnapshotId: 1,
   audit: [],
-  nextAuditId: 1
+  nextAuditId: 1,
+  promoCodes: [],
+  nextPromoId: 1,
+  premiumEntitlements: new Map()
 };
 
 // ---------- event ingestion (buffered batch writes) ----------
@@ -500,6 +505,247 @@ async function resolveInstallId(env, token) {
   const fromEvents = [...new Set(memoryStore.events.map(e => e.install_id).filter(id => id && id.startsWith(wanted)))];
   if (fromEvents.length === 1) return fromEvents[0];
   return wanted.length >= 36 ? wanted : '';
+}
+
+// ---------- promo codes & premium entitlements ----------
+// Codes are one-time, personal and grant `duration_days` of premium access
+// (server-pool answers) to the redeeming install_id. App input treats any
+// SOLVER-… string as a promo code; provider keys are never sent here.
+const PROMO_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+const PROMO_PREFIX = 'SOLVER';
+const PROMO_DEFAULT_DAYS = 30;
+const PROMO_MAX_GENERATE = 100;
+const PROMO_MAX_IMPORT = 300;
+
+function normalizePromoCode(raw) {
+  return String(raw == null ? '' : raw).toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+function formatPromoCode(raw) {
+  const norm = normalizePromoCode(raw);
+  if (!norm) return '';
+  if (norm.startsWith(PROMO_PREFIX)) {
+    const body = norm.slice(PROMO_PREFIX.length);
+    const groups = body.match(/.{1,4}/g) || [];
+    return PROMO_PREFIX + (groups.length ? '-' + groups.join('-') : '');
+  }
+  return (norm.match(/.{1,4}/g) || []).join('-');
+}
+function canonicalPromoNorm(raw) {
+  let norm = normalizePromoCode(raw);
+  if (!norm) return '';
+  if (!norm.startsWith(PROMO_PREFIX)) norm = PROMO_PREFIX + norm;
+  if (!/^SOLVER[A-Z0-9]{4,32}$/.test(norm)) return '';
+  return norm;
+}
+function randomPromoCodeNorm() {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  let body = '';
+  for (let i = 0; i < bytes.length; i++) body += PROMO_ALPHABET[bytes[i] & 31];
+  return PROMO_PREFIX + body;
+}
+function promoDays(v) {
+  const n = parseInt(v, 10);
+  if (!isFinite(n) || n <= 0) return PROMO_DEFAULT_DAYS;
+  return Math.min(3650, Math.max(1, n));
+}
+function mapPromoRow(r) {
+  return {
+    id: r.id,
+    code: r.code || formatPromoCode(r.code_norm),
+    codeNorm: r.code_norm || normalizePromoCode(r.code),
+    label: r.label || '',
+    source: r.source || '',
+    durationDays: r.duration_days || PROMO_DEFAULT_DAYS,
+    createdAt: r.created_at || 0,
+    usedBy: r.used_by || '',
+    usedAt: r.used_at || 0,
+    revoked: !!r.revoked
+  };
+}
+function mapEntitlementRow(r) {
+  return {
+    installId: r.install_id,
+    premiumUntil: r.premium_until || 0,
+    source: r.source || '',
+    codeNorm: r.code_norm || '',
+    updatedAt: r.updated_at || 0
+  };
+}
+async function listPromoCodes(env) {
+  if (env.DB) {
+    try {
+      const { results } = await env.DB.prepare('SELECT * FROM promo_codes ORDER BY id DESC LIMIT 1000').all();
+      return (results || []).map(mapPromoRow);
+    } catch { /* table may not be migrated yet */ }
+  }
+  return memoryStore.promoCodes.slice().sort((a, b) => b.id - a.id).map(c => ({ ...c }));
+}
+async function getPromoByNorm(env, norm) {
+  if (!norm) return null;
+  if (env.DB) {
+    try {
+      const row = await env.DB.prepare('SELECT * FROM promo_codes WHERE code_norm = ?').bind(norm).first();
+      if (row) return mapPromoRow(row);
+      return memoryStore.promoCodes.find(c => c.codeNorm === norm) ? { ...memoryStore.promoCodes.find(c => c.codeNorm === norm) } : null;
+    } catch { /* fall through */ }
+  }
+  const row = memoryStore.promoCodes.find(c => c.codeNorm === norm);
+  return row ? { ...row } : null;
+}
+async function insertPromoCode(env, item) {
+  const now = item.createdAt || Date.now();
+  const row = {
+    code: formatPromoCode(item.norm),
+    codeNorm: item.norm,
+    label: str(item.label, 80),
+    source: str(item.source, 40) || 'admin',
+    durationDays: promoDays(item.durationDays),
+    createdAt: now,
+    usedBy: '',
+    usedAt: 0,
+    revoked: false
+  };
+  if (env.DB) {
+    try {
+      await env.DB.prepare(
+        'INSERT INTO promo_codes (code, code_norm, label, source, duration_days, created_at, used_by, used_at, revoked) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, \'\', 0, 0)'
+      ).bind(row.code, row.codeNorm, row.label, row.source, row.durationDays, row.createdAt).run();
+      return { row };
+    } catch (e) {
+      if (/UNIQUE|constraint/i.test(String((e && e.message) || e))) return { duplicate: true };
+      // Fall through to memory only if the table is missing (local/not migrated).
+      if (!/no such table/i.test(String((e && e.message) || e))) return { error: 'db_error' };
+    }
+  }
+  if (memoryStore.promoCodes.some(c => c.codeNorm === row.codeNorm)) return { duplicate: true };
+  const stored = { id: memoryStore.nextPromoId++, ...row };
+  memoryStore.promoCodes.push(stored);
+  return { row: { ...stored } };
+}
+async function claimPromoCode(env, norm, installId, now) {
+  if (env.DB) {
+    try {
+      const res = await env.DB.prepare(
+        'UPDATE promo_codes SET used_by = ?, used_at = ? WHERE code_norm = ? AND revoked = 0 AND (used_by IS NULL OR used_by = \'\')'
+      ).bind(installId, now, norm).run();
+      const changes = (res && res.meta && typeof res.meta.changes === 'number') ? res.meta.changes : 0;
+      if (changes > 0) return true;
+      // If the DB has the row but the update made no changes, it's used/revoked.
+      const existing = await env.DB.prepare('SELECT id FROM promo_codes WHERE code_norm = ?').bind(norm).first();
+      if (existing) return false;
+    } catch { /* fall through to memory if table is absent */ }
+  }
+  const row = memoryStore.promoCodes.find(c => c.codeNorm === norm);
+  if (!row || row.revoked || row.usedBy) return false;
+  row.usedBy = installId;
+  row.usedAt = now;
+  return true;
+}
+async function getPromoById(env, id) {
+  const pid = parseInt(id, 10) || 0;
+  if (!pid) return null;
+  if (env.DB) {
+    try {
+      const row = await env.DB.prepare('SELECT * FROM promo_codes WHERE id = ?').bind(pid).first();
+      if (row) return mapPromoRow(row);
+      const mem = memoryStore.promoCodes.find(c => c.id === pid);
+      return mem ? { ...mem } : null;
+    } catch { /* fall through */ }
+  }
+  const mem = memoryStore.promoCodes.find(c => c.id === pid);
+  return mem ? { ...mem } : null;
+}
+async function setPromoRevoked(env, id, revoked) {
+  const pid = parseInt(id, 10) || 0;
+  if (!pid) return false;
+  const flag = revoked ? 1 : 0;
+  if (env.DB) {
+    try {
+      const res = await env.DB.prepare('UPDATE promo_codes SET revoked = ? WHERE id = ?').bind(flag, pid).run();
+      const changes = (res && res.meta && typeof res.meta.changes === 'number') ? res.meta.changes : 0;
+      const mem = memoryStore.promoCodes.find(c => c.id === pid);
+      if (mem) mem.revoked = !!revoked;
+      return changes > 0;
+    } catch { /* fall through */ }
+  }
+  const mem = memoryStore.promoCodes.find(c => c.id === pid);
+  if (!mem) return false;
+  mem.revoked = !!revoked;
+  return true;
+}
+async function getPremiumEntitlement(env, installId) {
+  const id = str(installId, 80);
+  if (!id) return null;
+  if (env.DB) {
+    try {
+      const row = await env.DB.prepare(
+        'SELECT install_id, premium_until, source, code_norm, updated_at FROM premium_entitlements WHERE install_id = ?'
+      ).bind(id).first();
+      if (row) return mapEntitlementRow(row);
+      const mem = memoryStore.premiumEntitlements.get(id);
+      return mem ? { ...mem } : null;
+    } catch { /* fall through */ }
+  }
+  const mem = memoryStore.premiumEntitlements.get(id);
+  return mem ? { ...mem } : null;
+}
+async function grantPremiumDays(env, installId, days, codeNorm, now) {
+  const id = str(installId, 80);
+  const addDays = promoDays(days);
+  const existing = await getPremiumEntitlement(env, id);
+  const prevUntil = existing ? (existing.premiumUntil || 0) : 0;
+  const base = Math.max(now, prevUntil);
+  const premiumUntil = base + addDays * 24 * 60 * 60 * 1000;
+  const row = {
+    installId: id,
+    premiumUntil,
+    source: 'promo',
+    codeNorm: codeNorm || '',
+    updatedAt: now
+  };
+  if (env.DB) {
+    try {
+      await env.DB.prepare(
+        'INSERT INTO premium_entitlements (install_id, premium_until, source, code_norm, updated_at) VALUES (?, ?, ?, ?, ?) ' +
+        'ON CONFLICT(install_id) DO UPDATE SET premium_until = excluded.premium_until, source = excluded.source, code_norm = excluded.code_norm, updated_at = excluded.updated_at'
+      ).bind(row.installId, row.premiumUntil, row.source, row.codeNorm, row.updatedAt).run();
+      memoryStore.premiumEntitlements.set(id, { ...row });
+      return { premiumUntil, extended: prevUntil > now, previousUntil: prevUntil };
+    } catch { /* fall through */ }
+  }
+  memoryStore.premiumEntitlements.set(id, { ...row });
+  return { premiumUntil, extended: prevUntil > now, previousUntil: prevUntil };
+}
+async function endPremiumEntitlement(env, installId, now) {
+  const id = str(installId, 80);
+  if (!id) return false;
+  if (env.DB) {
+    try {
+      const res = await env.DB.prepare('UPDATE premium_entitlements SET premium_until = ?, updated_at = ? WHERE install_id = ?')
+        .bind(now, now, id).run();
+      const changes = (res && res.meta && typeof res.meta.changes === 'number') ? res.meta.changes : 0;
+      memoryStore.premiumEntitlements.delete(id);
+      return changes > 0;
+    } catch { /* fall through */ }
+  }
+  return memoryStore.premiumEntitlements.delete(id);
+}
+async function listPremiumEntitlements(env) {
+  if (env.DB) {
+    try {
+      const { results } = await env.DB.prepare(
+        'SELECT install_id, premium_until, source, code_norm, updated_at FROM premium_entitlements ORDER BY premium_until DESC LIMIT 1000'
+      ).all();
+      return (results || []).map(mapEntitlementRow);
+    } catch { /* fall through */ }
+  }
+  return Array.from(memoryStore.premiumEntitlements.values()).map(x => ({ ...x })).sort((a, b) => b.premiumUntil - a.premiumUntil);
+}
+async function isPremiumActiveFor(env, installId, now) {
+  const ent = await getPremiumEntitlement(env, installId);
+  return !!(ent && ent.premiumUntil > (now || Date.now()));
 }
 
 // ---------- presets ----------
@@ -1542,6 +1788,1407 @@ async function deleteArchiveSnapshot(env, id) {
   return false;
 }
 
+// ---------- premium server pool (active promo entitlement only) ----------
+// Restored from the pre-v2 pool (worker-before-redesign.js) but reachable
+// ONLY through POST /api/premium/solve after an active entitlement check.
+// Keys live in D1 llm_keys; provider/key details are never returned to clients.
+const memoryPoolKeys = [];
+const STRONG_MODEL = 'openai/gpt-6-luna-pro';
+const KEY_PROVIDERS = {
+  gemini: {
+    label: 'Google Gemini', code: 96, hint: 'AQ....',
+    endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+    dailyLimits: {
+      'gemini-3.5-flash-lite': 500,
+      'gemini-3.1-flash-lite': 500,
+      'gemini-3-flash-preview': 20
+    },
+    rpmByModel: {
+      'gemini-3.5-flash-lite': 14,
+      'gemini-3.1-flash-lite': 14,
+      'gemini-3-flash-preview': 5
+    },
+    quotaTz: 'America/Los_Angeles'
+  },
+  groq: {
+    label: 'Groq', code: 97, hint: 'gsk_...',
+    endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+    dailyLimits: { 'qwen/qwen3.8-27b': 80, 'openai/gpt-oss-120b': 100, 'openai/gpt-oss-20b': 100 },
+    rpmByModel: { 'qwen/qwen3.8-27b': 25, 'openai/gpt-oss-120b': 25, 'openai/gpt-oss-20b': 25 }
+  },
+  dlnew: {
+    label: 'DL.new', code: 95, hint: 'dl.new key',
+    endpoint: 'https://api.dl.new/v1/chat/completions',
+    dailyLimits: {},
+    rpmByModel: { 'deepseek/deepseek-v4.1-flash-1017': 30 }
+  },
+  vaaya: {
+    label: 'Vaaya', code: 91, hint: 'vaaya key',
+    endpoint: 'https://vaaya.ai/api/llm/v1/chat/completions',
+    dailyLimits: {},
+    rpmByModel: {
+      'google/gemma-4-26b-a4b-it:free': 15,
+      'deepseek/deepseek-v4-flash:free': 15,
+      'openai/gpt-oss-120b:free': 15
+    }
+  },
+  nvidia: {
+    label: 'NVIDIA NIM', code: 98, hint: 'nvapi-...',
+    endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
+    dailyLimits: {},
+    rpmByModel: { 'qwen/qwen4-35b-a3b': 25 }
+  },
+  openrouter: {
+    label: 'OpenRouter', code: 99, hint: 'sk-or-v1-...',
+    endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+    dailyLimits: {},
+    rpmByModel: {
+      [STRONG_MODEL]: 25,
+      'qwen/qwen4-35b-a3b': 25,
+      'deepseek/deepseek-v4.1-flash-1214': 25
+    }
+  },
+  zai: {
+    label: 'Z.ai (GLM Flash)', code: 100, hint: 'z.ai key',
+    endpoint: 'https://api.z.ai/api/paas/v4/chat/completions',
+    dailyLimits: {},
+    rpmByModel: { 'glm-4.7-flash': 30, 'glm-4.5-flash': 30, 'glm-4.6v-flash': 30 }
+  },
+  cloudflare: {
+    label: 'Cloudflare Workers AI', code: 101, hint: 'API token (Workers AI)',
+    endpoint: 'https://api.cloudflare.com/client/v4/accounts/9fed7e7fc453e18ee0320979d7f801aa/ai/v1/chat/completions',
+    dailyLimits: {},
+    rpmByModel: { '@cf/meta/llama-3.3-70b-instruct-fp8-fast': 30 }
+  },
+  requesty: {
+    label: 'Requesty (free router)', code: 102, hint: 'Requesty key',
+    endpoint: 'https://router.requesty.ai/v1/chat/completions',
+    dailyLimits: {},
+    rpmByModel: {
+      'nvidia/nemotron-3.5-lightning-30b-a3b': 20,
+      'google/gemma-4-31b-it': 20
+    }
+  },
+  github: {
+    label: 'GitHub Models', code: 103, hint: 'fine-grained PAT models:read',
+    endpoint: 'https://models.github.ai/inference/chat/completions',
+    dailyLimits: {},
+    rpmByModel: { 'openai/gpt-4o': 10, 'openai/gpt-4.1': 10 }
+  },
+  exa: { label: 'Exa (веб-пошук)', code: 0, searchOnly: true, hint: 'exa key' }
+};
+
+// Premium entitlement promises DeepSeek V4.1 Flash 1214 first; the rest is a
+// silent fallback chain so one exhausted free provider does not break solving.
+const VISION_CHAIN = [
+  ['openrouter', 'deepseek/deepseek-v4.1-flash-1214'],
+  ['dlnew', 'deepseek/deepseek-v4.1-flash-1017'],
+  ['gemini', 'gemini-3.5-flash-lite'],
+  ['gemini', 'gemini-3.1-flash-lite'],
+  ['openrouter', 'qwen/qwen4-35b-a3b'],
+  ['nvidia', 'qwen/qwen4-35b-a3b'],
+  ['zai', 'glm-4.6v-flash'],
+  ['github', 'openai/gpt-4o'],
+  ['requesty', 'google/gemma-4-31b-it'],
+  ['groq', 'qwen/qwen3.8-27b'],
+  ['gemini', 'gemini-3-flash-preview'],
+  ['vaaya', 'google/gemma-4-26b-a4b-it:free']
+];
+const TEXT_CHAIN = [
+  ['openrouter', 'deepseek/deepseek-v4.1-flash-1214'],
+  ['dlnew', 'deepseek/deepseek-v4.1-flash-1017'],
+  ['gemini', 'gemini-3.5-flash-lite'],
+  ['gemini', 'gemini-3.1-flash-lite'],
+  ['openrouter', 'qwen/qwen4-35b-a3b'],
+  ['nvidia', 'qwen/qwen4-35b-a3b'],
+  ['zai', 'glm-4.7-flash'],
+  ['github', 'openai/gpt-4o'],
+  ['cloudflare', '@cf/meta/llama-3.3-70b-instruct-fp8-fast'],
+  ['requesty', 'nvidia/nemotron-3.5-lightning-30b-a3b'],
+  ['groq', 'openai/gpt-oss-120b'],
+  ['groq', 'qwen/qwen3.8-27b'],
+  ['groq', 'openai/gpt-oss-20b'],
+  ['vaaya', 'deepseek/deepseek-v4-flash:free'],
+  ['gemini', 'gemini-3-flash-preview']
+];
+const MAX_GATEWAY_ATTEMPTS = 40;
+const MAX_MODEL_ATTEMPTS = 4;
+const GATEWAY_DEADLINE_MS = 32000;
+const POOL_CACHE_TTL_MS = 6000;
+const POOL_FLUSH_DELAY_MS = 700;
+
+function todayUtcKey() { return new Date().toISOString().slice(0, 10); }
+
+function quotaDayKey(provider) {
+  const cfg = provider && KEY_PROVIDERS[provider];
+  const tz = cfg && cfg.quotaTz;
+  if (!tz) return todayUtcKey();
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit'
+    }).formatToParts(new Date());
+    const val = t => (parts.find(p => p.type === t) || {}).value || '';
+    return val('year') + '-' + val('month') + '-' + val('day');
+  } catch { return todayUtcKey(); }
+}
+
+function parseModelUsage(json, provider) {
+  try {
+    const o = JSON.parse(json || '{}');
+    const day = quotaDayKey(provider || '');
+    if (o && o.date === day && o.models && typeof o.models === 'object') return o.models;
+  } catch { /* ignore */ }
+  return {};
+}
+
+const keyRuntime = new Map();
+const poolCache = { rows: [], loadedAt: 0, loading: null };
+const poolFlushState = { inFlight: null, timer: null, lastAt: 0, dirty: false };
+
+function newPending(provider) {
+  return {
+    provider: provider || '',
+    ok: 0, err: 0, tokensIn: 0, tokensOut: 0,
+    lastUsedTs: 0, lastOkTs: 0, lastErrorTs: 0, lastError: '',
+    cooldownUntil: 0, cooldownReason: '',
+    day: '', usage: 0, models: {}
+  };
+}
+
+function getKeyRuntime(id) {
+  let rt = keyRuntime.get(id);
+  if (!rt) {
+    rt = { pending: newPending(), inflight: 0, inflightModels: {}, windows: new Map() };
+    keyRuntime.set(id, rt);
+  }
+  return rt;
+}
+
+function hasPending(rt) {
+  const p = rt && rt.pending;
+  if (!p) return false;
+  return !!(p.ok || p.err || p.tokensIn || p.tokensOut || p.usage ||
+    Object.keys(p.models || {}).length || p.cooldownUntil || p.lastOkTs || p.lastErrorTs || p.lastUsedTs);
+}
+
+function hasAnyPoolPending() {
+  for (const rt of keyRuntime.values()) if (hasPending(rt)) return true;
+  return false;
+}
+
+function ensurePendingDay(p, provider) {
+  const day = quotaDayKey(provider);
+  if (p.day !== day) {
+    p.day = day;
+    p.usage = 0;
+    p.models = {};
+  }
+  if (!p.provider) p.provider = provider || '';
+  return day;
+}
+
+function mergeModels(base, extra) {
+  const out = Object.assign({}, base || {});
+  for (const [m, c] of Object.entries(extra || {})) {
+    if (!c) continue;
+    out[m] = (out[m] || 0) + c;
+  }
+  return out;
+}
+
+function pendingModelsForDay(rt, provider) {
+  const p = rt && rt.pending;
+  if (!p || p.day !== quotaDayKey(provider)) return {};
+  return p.models || {};
+}
+
+function rowModelCounts(row, provider) {
+  const day = quotaDayKey(provider);
+  const base = row.usage_date === day ? parseModelUsage(row.model_usage, provider) : {};
+  const rt = keyRuntime.get(row.id);
+  return mergeModels(base, pendingModelsForDay(rt, provider));
+}
+
+function rowUsageToday(row, provider) {
+  const day = quotaDayKey(provider);
+  const base = row.usage_date === day ? (row.usage_count || 0) : 0;
+  const rt = keyRuntime.get(row.id);
+  const pending = rt && rt.pending && rt.pending.day === day ? (rt.pending.usage || 0) : 0;
+  return base + pending;
+}
+
+function rowCooldown(row) {
+  let base = row.cooldown_until || 0;
+  if (base > 0 && row.cooldown_reason === 'auth' &&
+      /forbidden/i.test(row.last_error || '') &&
+      !/invalid|revoked|api.?key|unauthor|permission|suspend|deactivat/i.test(row.last_error || '')) {
+    base = 0;
+  }
+  const rt = keyRuntime.get(row.id);
+  return Math.max(base, rt && rt.pending ? (rt.pending.cooldownUntil || 0) : 0);
+}
+
+function rowCooldownReason(row) {
+  const rt = keyRuntime.get(row.id);
+  if (rt && rt.pending && rt.pending.cooldownUntil >= (row.cooldown_until || 0) && rt.pending.cooldownReason) {
+    return rt.pending.cooldownReason;
+  }
+  return row.cooldown_reason || '';
+}
+
+async function loadPoolRows(env, force) {
+  const now = Date.now();
+  if (!force && poolCache.rows.length && now - poolCache.loadedAt < POOL_CACHE_TTL_MS) {
+    return poolCache.rows;
+  }
+  if (!force && poolCache.loading) return poolCache.loading;
+  const task = (async () => {
+    if (env.DB) {
+      try {
+        const { results } = await env.DB.prepare('SELECT * FROM llm_keys ORDER BY id').all();
+        const rows = results || [];
+        poolCache.rows = rows;
+        poolCache.loadedAt = Date.now();
+        return rows;
+      } catch {
+        if (poolCache.rows.length) {
+          poolCache.loadedAt = Date.now() - POOL_CACHE_TTL_MS + 1500;
+          return poolCache.rows;
+        }
+        poolCache.loadedAt = Date.now() - POOL_CACHE_TTL_MS + 1500;
+        return [];
+      }
+    }
+    const rows = memoryPoolKeys.slice();
+    poolCache.rows = rows;
+    poolCache.loadedAt = Date.now();
+    return rows;
+  })();
+  poolCache.loading = task;
+  try { return await task; } finally { if (poolCache.loading === task) poolCache.loading = null; }
+}
+
+function invalidatePoolCache() { poolCache.loadedAt = 0; }
+
+function recordKeySuccess(env, row, durationMs, usage, inputLen, model, ctx) {
+  const now = Date.now();
+  const rt = getKeyRuntime(row.id);
+  const p = rt.pending;
+  ensurePendingDay(p, row.provider);
+  p.ok++;
+  p.tokensIn += (usage && usage.prompt_tokens) || 0;
+  p.tokensOut += (usage && usage.completion_tokens) || 0;
+  p.lastUsedTs = Math.max(p.lastUsedTs, now);
+  p.lastOkTs = Math.max(p.lastOkTs, now);
+  p.usage++;
+  if (model) p.models[model] = (p.models[model] || 0) + 1;
+  schedulePoolFlush(env, ctx, false);
+}
+
+function recordKeyFailure(env, row, reason, cooldownMs, errorText, model, ctx) {
+  const now = Date.now();
+  const rt = getKeyRuntime(row.id);
+  const p = rt.pending;
+  ensurePendingDay(p, row.provider);
+  p.err++;
+  p.lastUsedTs = Math.max(p.lastUsedTs, now);
+  p.lastErrorTs = now;
+  p.lastError = str(errorText, 240);
+  if (cooldownMs > 0) {
+    const until = now + Math.max(0, cooldownMs);
+    if (until > p.cooldownUntil) {
+      p.cooldownUntil = until;
+      p.cooldownReason = str(reason, 40);
+    }
+  }
+  schedulePoolFlush(env, ctx, true);
+}
+
+function mergePendingInto(target, snap) {
+  target.ok += snap.ok || 0;
+  target.err += snap.err || 0;
+  target.tokensIn += snap.tokensIn || 0;
+  target.tokensOut += snap.tokensOut || 0;
+  target.lastUsedTs = Math.max(target.lastUsedTs || 0, snap.lastUsedTs || 0);
+  target.lastOkTs = Math.max(target.lastOkTs || 0, snap.lastOkTs || 0);
+  if ((snap.lastErrorTs || 0) >= (target.lastErrorTs || 0)) {
+    target.lastErrorTs = Math.max(target.lastErrorTs || 0, snap.lastErrorTs || 0);
+    if (snap.lastError) target.lastError = snap.lastError;
+  }
+  if ((snap.cooldownUntil || 0) > (target.cooldownUntil || 0)) {
+    target.cooldownUntil = snap.cooldownUntil;
+    target.cooldownReason = snap.cooldownReason || '';
+  }
+  if (snap.day) {
+    if (!target.day || target.day < snap.day) {
+      target.day = snap.day;
+      target.usage = snap.usage || 0;
+      target.models = Object.assign({}, snap.models || {});
+    } else if (target.day === snap.day) {
+      target.usage += snap.usage || 0;
+      target.models = mergeModels(target.models, snap.models || {});
+    }
+  }
+}
+
+function applySnapshotToRow(row, snap) {
+  if (!row || !snap) return;
+  row.success_count = (row.success_count || 0) + (snap.ok || 0);
+  row.error_count = (row.error_count || 0) + (snap.err || 0);
+  row.tokens_in = (row.tokens_in || 0) + (snap.tokensIn || 0);
+  row.tokens_out = (row.tokens_out || 0) + (snap.tokensOut || 0);
+  row.last_used_ts = Math.max(row.last_used_ts || 0, snap.lastUsedTs || 0);
+  row.last_ok_ts = Math.max(row.last_ok_ts || 0, snap.lastOkTs || 0);
+  const errLatest = (snap.err || 0) > 0 && (snap.lastErrorTs || 0) >= (snap.lastOkTs || 0);
+  const okLatest = (snap.ok || 0) > 0 && (snap.lastOkTs || 0) >= (snap.lastErrorTs || 0);
+  if (errLatest && (snap.lastErrorTs || 0) >= (row.last_error_ts || 0)) {
+    row.last_error_ts = Math.max(row.last_error_ts || 0, snap.lastErrorTs || 0);
+    row.last_error = snap.lastError || row.last_error || '';
+  } else if (okLatest) {
+    row.last_error = '';
+  }
+  if (snap.day) {
+    const provider = row.provider;
+    const baseModels = row.usage_date === snap.day ? parseModelUsage(row.model_usage, provider) : {};
+    const baseCount = row.usage_date === snap.day ? (row.usage_count || 0) : 0;
+    row.usage_date = snap.day;
+    row.usage_count = baseCount + (snap.usage || 0);
+    row.model_usage = JSON.stringify({ date: snap.day, models: mergeModels(baseModels, snap.models || {}) });
+  }
+  if ((snap.cooldownUntil || 0) > (row.cooldown_until || 0)) {
+    row.cooldown_until = snap.cooldownUntil;
+    row.cooldown_reason = snap.cooldownReason || row.cooldown_reason || '';
+  }
+}
+
+function buildKeyUpdateStatement(env, id, snap, baseRow) {
+  const cols = [
+    'success_count = success_count + ?',
+    'error_count = error_count + ?',
+    'tokens_in = tokens_in + ?',
+    'tokens_out = tokens_out + ?',
+    'last_used_ts = MAX(last_used_ts, ?)',
+    'last_ok_ts = MAX(last_ok_ts, ?)',
+    'last_error_ts = MAX(last_error_ts, ?)',
+    "last_error = CASE WHEN ? = 1 THEN ? WHEN ? = 1 THEN '' ELSE last_error END",
+    'cooldown_reason = CASE WHEN ? > cooldown_until THEN ? ELSE cooldown_reason END',
+    'cooldown_until = CASE WHEN ? > cooldown_until THEN ? ELSE cooldown_until END'
+  ];
+  const errLatest = (snap.err || 0) > 0 && (snap.lastErrorTs || 0) >= (snap.lastOkTs || 0);
+  const okLatest = (snap.ok || 0) > 0 && (snap.lastOkTs || 0) >= (snap.lastErrorTs || 0);
+  const binds = [
+    snap.ok || 0, snap.err || 0, snap.tokensIn || 0, snap.tokensOut || 0,
+    snap.lastUsedTs || 0, snap.lastOkTs || 0, snap.lastErrorTs || 0,
+    errLatest ? 1 : 0, snap.lastError || '', okLatest ? 1 : 0,
+    snap.cooldownUntil || 0, snap.cooldownReason || '',
+    snap.cooldownUntil || 0, snap.cooldownUntil || 0
+  ];
+  if (snap.day) {
+    const provider = baseRow ? baseRow.provider : (snap.provider || '');
+    const baseModels = baseRow && baseRow.usage_date === snap.day
+      ? parseModelUsage(baseRow.model_usage, provider) : {};
+    const modelsJson = JSON.stringify({ date: snap.day, models: mergeModels(baseModels, snap.models || {}) });
+    cols.push('usage_date = ?');
+    cols.push('usage_count = CASE WHEN usage_date = ? THEN usage_count + ? ELSE ? END');
+    cols.push('model_usage = ?');
+    binds.push(snap.day, snap.day, snap.usage || 0, snap.usage || 0, modelsJson);
+  }
+  binds.push(id);
+  return env.DB.prepare('UPDATE llm_keys SET ' + cols.join(', ') + ' WHERE id = ?').bind(...binds);
+}
+
+async function doFlushPoolStats(env) {
+  const items = [];
+  for (const [id, rt] of keyRuntime.entries()) {
+    if (!hasPending(rt)) continue;
+    const snap = rt.pending;
+    rt.pending = newPending(rt.pending.provider);
+    items.push({ id, rt, snap });
+  }
+  if (!items.length) return true;
+  if (!env.DB) {
+    for (const { id, snap } of items) {
+      const row = memoryPoolKeys.find(k => k.id === id);
+      if (row) applySnapshotToRow(row, snap);
+    }
+    return true;
+  }
+  const cachedRows = poolCache.rows || [];
+  let ok = false;
+  try {
+    const stmts = items.map(({ id, snap }) => {
+      const baseRow = cachedRows.find(r => r.id === id) || memoryPoolKeys.find(r => r.id === id) || null;
+      return buildKeyUpdateStatement(env, id, snap, baseRow);
+    });
+    if (typeof env.DB.batch === 'function') {
+      await env.DB.batch(stmts);
+    } else {
+      for (const st of stmts) await st.run();
+    }
+    ok = true;
+  } catch (_) {
+    ok = false;
+  }
+  if (ok) {
+    for (const { id, snap } of items) {
+      const row = poolCache.rows.find(r => r.id === id) || memoryPoolKeys.find(r => r.id === id);
+      if (row) applySnapshotToRow(row, snap);
+    }
+  } else {
+    for (const { id, snap } of items) {
+      const rt = getKeyRuntime(id);
+      mergePendingInto(rt.pending, snap);
+    }
+  }
+  return ok;
+}
+
+function flushPoolStats(env) {
+  if (poolFlushState.inFlight) return poolFlushState.inFlight;
+  const task = (async () => {
+    try {
+      for (let i = 0; i < 4; i++) {
+        poolFlushState.dirty = false;
+        if (!hasAnyPoolPending() && !poolFlushState.dirty) break;
+        const ok = await doFlushPoolStats(env);
+        if (!ok) break;
+        if (!hasAnyPoolPending() && !poolFlushState.dirty) break;
+      }
+    } catch { /* best effort */ }
+    poolFlushState.lastAt = Date.now();
+  })().finally(() => {
+    if (poolFlushState.inFlight === task) poolFlushState.inFlight = null;
+  });
+  poolFlushState.inFlight = task;
+  return task;
+}
+
+function schedulePoolFlush(env, ctx, urgent) {
+  if (!hasAnyPoolPending()) return;
+  if (poolFlushState.inFlight) {
+    poolFlushState.dirty = true;
+    return;
+  }
+  const now = Date.now();
+  const due = urgent || (now - poolFlushState.lastAt >= POOL_FLUSH_DELAY_MS);
+  if (due) {
+    const p = flushPoolStats(env);
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p.catch(() => {}));
+    else p.catch(() => {});
+    return;
+  }
+  if (poolFlushState.timer) return;
+  const delay = Math.max(50, POOL_FLUSH_DELAY_MS - (now - poolFlushState.lastAt));
+  const wait = new Promise(resolve => {
+    poolFlushState.timer = setTimeout(() => {
+      poolFlushState.timer = null;
+      flushPoolStats(env).catch(() => {}).finally(resolve);
+    }, delay);
+  });
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(wait);
+  else wait.catch(() => {});
+}
+
+function parseRetryDelayMs(text, headers) {
+  try {
+    if (headers) {
+      const ra = headers.get('retry-after') || headers.get('Retry-After');
+      if (ra) {
+        const n = parseFloat(ra);
+        if (isFinite(n)) return n * 1000;
+        const m = String(ra).match(/^[A-Za-z]{3}, (\d{2}) ([A-Za-z]{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/);
+        if (m) {
+          const t = Date.parse(ra);
+          if (isFinite(t)) return Math.max(0, t - Date.now());
+        }
+      }
+    }
+  } catch { /* ignore */ }
+  const s = String(text || '');
+  let m = s.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/);
+  if (m) return Math.round(parseFloat(m[1]) * 1000);
+  m = s.match(/retry in ([0-9dhms.]+)/i) || s.match(/try again in ([0-9dhms.]+)/i);
+  if (m) {
+    let ms = 0, matchedAny = false;
+    for (const part of m[1].matchAll(/(\d+(?:\.\d+)?)(d|h|m|s)/gi)) {
+      matchedAny = true;
+      const v = parseFloat(part[1]);
+      const unit = part[2].toLowerCase();
+      ms += v * (unit === 'd' ? 86400000 : unit === 'h' ? 3600000 : unit === 'm' ? 60000 : 1000);
+    }
+    if (matchedAny && ms > 0) return Math.round(ms);
+  }
+  return 0;
+}
+
+function nextUtcMidnightMs() {
+  const d = new Date();
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+}
+
+function nextQuotaResetMs(provider) {
+  const cfg = provider && KEY_PROVIDERS[provider];
+  if (cfg && cfg.quotaTz === 'America/Los_Angeles') {
+    const d = new Date();
+    const today8 = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 8, 0, 0);
+    return Date.now() < today8 ? today8 : today8 + 24 * 3600 * 1000;
+  }
+  return nextUtcMidnightMs();
+}
+
+function repairJsonEscapes(raw) {
+  const s = String(raw || '');
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (!inString) {
+      out += c;
+      if (c === '"') inString = true;
+      continue;
+    }
+    if (c === '"') { out += c; inString = false; continue; }
+    if (c === '\\') {
+      const next = s[i + 1];
+      if (next === undefined) { out += '\\\\'; continue; }
+      if (next === '"' || next === '\\' || next === '/' || next === 'b' || next === 'f' || next === 'n' || next === 'r' || next === 't') {
+        out += c + next;
+        i++;
+        continue;
+      }
+      if (next === 'u' && /^[0-9a-fA-F]{4}$/.test(s.slice(i + 2, i + 6))) {
+        out += '\\u';
+        i++;
+        continue;
+      }
+      out += '\\\\';
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+function extractJsonCandidates(raw) {
+  const cleaned = String(raw || '').replace(/```json/gi, '').replace(/```/g, '').trim();
+  const out = [];
+  let from = 0;
+  while (true) {
+    const start = cleaned.indexOf('{', from);
+    if (start < 0) break;
+    let depth = 0, inString = false, escaped = false;
+    for (let i = start; i < cleaned.length; i++) {
+      const c = cleaned[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (c === '\\') escaped = true;
+        else if (c === '"') inString = false;
+      } else if (c === '"') inString = true;
+      else if (c === '{') depth++;
+      else if (c === '}') {
+        depth--;
+        if (depth === 0) {
+          const candidate = cleaned.slice(start, i + 1);
+          try { out.push(JSON.parse(candidate)); } catch {
+            try { out.push(JSON.parse(repairJsonEscapes(candidate))); } catch { /* keep scanning */ }
+          }
+          break;
+        }
+      }
+    }
+    from = start + 1;
+  }
+  return out;
+}
+
+function extractFirstJsonObject(raw) {
+  const cleaned = String(raw || '').replace(/```json/gi, '').replace(/```/g, '').trim();
+  let from = 0;
+  while (true) {
+    const start = cleaned.indexOf('{', from);
+    if (start < 0) return null;
+    let depth = 0, inString = false, escaped = false;
+    for (let i = start; i < cleaned.length; i++) {
+      const c = cleaned[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (c === '\\') escaped = true;
+        else if (c === '"') inString = false;
+      } else if (c === '"') inString = true;
+      else if (c === '{') depth++;
+      else if (c === '}') {
+        depth--;
+        if (depth === 0) {
+          const candidate = cleaned.slice(start, i + 1);
+          try { JSON.parse(candidate); return candidate; } catch {
+            const repaired = repairJsonEscapes(candidate);
+            try { JSON.parse(repaired); return repaired; } catch { /* keep scanning */ }
+          }
+          break;
+        }
+      }
+    }
+    from = start + 1;
+  }
+}
+
+const ANDROID_SERVER_RULES = '\n\nCRITICAL SERVER CHECKS (highest priority; apply before answering): ' +
+  'A) ACCURACY PROTOCOL: Read the screen carefully and transcribe the question and EVERY option exactly (numbers, signs, exponents, fractions, punctuation, NOT/EXCEPT/only/all words, units). Do not rely on typical textbook patterns — solve the exact question and options shown. Solve from first principles in "solution" with real step-by-step work, then run an independent verification pass: re-read the question, recheck the calculations/grammar/rules, compare EVERY option, and explicitly eliminate wrong distractors. If two options look plausible, re-read the exact wording for restrictions (NOT/EXCEPT/only/at least) and choose the one that satisfies ALL conditions. For math: show the actual computation and verify by substitution/back-check; for Ukrainian language: apply the exact rule to every word in every option; for English: check tense/time markers, agreement and the whole sentence; for facts/literature/history: verify exact names, dates and works; for matching/ordering: verify every pair/position independently. If the first answer fails verification, correct it before returning JSON. Never answer from a quick guess. ' +
+  'B) OPTION LABELS & NO-LABEL TESTS: Look at the visible option labels on the screen. Tests may have MANY options (8, 10, 12 or more), and the list may extend beyond the visible screen/scroll. Transcribe EVERY visible option in order and use the exact labels as shown across the FULL alphabets: Latin A–Z and Cyrillic А, Б, В, Г, Д, Е, Є, Ж, З, И, І, Ї, Й, К, ... — never stop at А–Г or A–D and never invent a letter if the correct option label is cut off or not visible. If options have visible labels: set "labels_visible":true, put the exact visible label at the start of each options item ("A. text" ... "J. text" or "А. text" ...), use the same script everywhere (Latin labels A/B/C... or Cyrillic labels А/Б/В...; Cyrillic А looks like Latin A and Cyrillic В looks like Latin B — decide from the other labels and the language of the question/options, not the first glyph alone), and for an answer whose label cannot be determined set letter to "" and put the exact option text in text — do NOT invent a letter (the app will show the answer text in the card). If options have NO visible letter labels at all (for example Vseosvita shows only plain answer text without letters), DO NOT invent visible labels: copy the option texts exactly in order, set "labels_visible":false; the server will number the options by order for the app (Latin for English tests, Cyrillic for Ukrainian tests). Always add "label_script":"latin" or "label_script":"cyrillic". ' +
+  'C) SINGLE CHOICE BY DEFAULT: Unless the task explicitly allows several answers (text like "кілька правильних відповідей", "оберіть усі", "select all", checkboxes/multiple-select), it is single-choice: return EXACTLY ONE answers entry — the single best option, placed FIRST — and set "selection_mode":"single". Never return all options or several alternative answers because several look plausible; pick the single most likely correct option. Use "selection_mode":"multiple" only for an explicitly multiple-answer question, and "selection_mode":"matching" for matching/ordering tasks (one entry per pair/position). ' +
+  'D) HONEST CONFIDENCE & SEARCH: Set confidence only after verification: 0.98–1.0 only for a fully verified, unambiguous answer (never 0.90+ for a guess); 0.70–0.85 when there is any doubt, ambiguity or possible trap; 0.50–0.69 when guessing. Web search is available and encouraged for factual questions (literature, history, dates, names, geography, science facts, quotes, current events): if you are not 100% sure from memory, set needs_search:true with a precise short self-contained search_query — do not leave search_query empty (never for pure math/grammar calculations). If web search results are provided in the user message, use them to verify and correct the answer; do not ignore them. ' +
+  'E) Keep all requested answer fields; label_script, labels_visible and selection_mode are required metadata fields (the server uses them and removes them before showing the answer).';
+
+const OPTION_LATIN_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+const OPTION_CYRILLIC_ALPHABET = ['А', 'Б', 'В', 'Г', 'Д', 'Е', 'Є', 'Ж', 'З', 'И', 'І', 'Ї', 'Й', 'К', 'Л', 'М', 'Н', 'О', 'П', 'Р', 'С', 'Т', 'У', 'Ф', 'Х', 'Ц', 'Ч', 'Ш', 'Щ', 'Ь', 'Ю', 'Я'];
+const APK_LATIN_ALPHABET = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+const APK_CYRILLIC_ALPHABET = ['А', 'Б', 'В', 'Г', 'Д', 'Е', 'Ж', 'З', 'Є', 'И', 'І'];
+
+function hasMultipleChoiceCue(text) {
+  return /(кілька\s+правильн|декілька\s+правильн|оберіть\s+(усі|всі|кілька)|виберіть\s+(усі|всі|кілька)|усі\s+правильн|всі\s+правильн|select\s+all|choose\s+all|all\s+that\s+apply|multiple\s+(answers?|choice|correct)|more\s+than\s+one|several\s+(correct|answers)|checkbox)/i.test(String(text || ''));
+}
+
+function normalizeScriptName(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (/^(lat|latin|english|en\b)/.test(s)) return 'latin';
+  if (/^(cyr|cyrillic|ukr|ukrainian|uk\b|ua\b)/.test(s)) return 'cyrillic';
+  return '';
+}
+
+function splitOptionLabel(raw) {
+  const t = String(raw == null ? '' : raw).trim();
+  if (!t) return { label: '', script: '', text: '' };
+  const c = t[0];
+  let script = '';
+  if (/[A-Za-z]/.test(c)) script = 'latin';
+  else if (/[А-Яа-яІіЇїЄєҐґ]/.test(c)) script = 'cyrillic';
+  if (!script) return { label: '', script: '', text: t };
+  if (t.length > 1 && !/[\s\.\)\:\—\-–]/.test(t[1])) return { label: '', script: '', text: t };
+  let rest = t.slice(1);
+  if (rest) rest = rest.replace(/^[\s\.\)\:\—\-–]+/, '');
+  return { label: c.toUpperCase(), script, text: rest.trim() };
+}
+
+function detectSequentialLabelScript(options) {
+  if (!Array.isArray(options) || options.length < 2) return '';
+  for (const script of ['latin', 'cyrillic']) {
+    const alphabet = script === 'latin' ? OPTION_LATIN_ALPHABET : OPTION_CYRILLIC_ALPHABET;
+    let matched = 0;
+    let labeled = 0;
+    let anyWrong = false;
+    for (let i = 0; i < options.length; i++) {
+      const sp = splitOptionLabel(options[i]);
+      if (!sp.label) continue;
+      labeled++;
+      if (sp.script === script && sp.label === alphabet[i]) matched++;
+      else anyWrong = true;
+    }
+    if (labeled >= 2 && matched >= 2 && !anyWrong) return script;
+  }
+  return '';
+}
+
+function countLettersInValue(value, out) {
+  if (Array.isArray(value)) { value.forEach(v => countLettersInValue(v, out)); return; }
+  if (typeof value !== 'string') return;
+  for (const ch of value) {
+    if (ch >= '\u0400' && ch <= '\u04FF') out.cyr++;
+    else if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) out.lat++;
+  }
+}
+
+function optionLabelStats(options) {
+  const stats = { lat: 0, cyr: 0, latStrong: 0, cyrStrong: 0 };
+  for (const o of (options || [])) {
+    const sp = splitOptionLabel(o);
+    if (!sp.label) continue;
+    if (sp.script === 'latin') {
+      stats.lat++;
+      if (/[DFGJ-NP-Z]/.test(sp.label)) stats.latStrong++;
+    } else if (sp.script === 'cyrillic') {
+      stats.cyr++;
+      if (/[БГДЄЖЗИІЇЙЛФЦЧШЩЬЮЯ]/.test(sp.label)) stats.cyrStrong++;
+    }
+  }
+  return stats;
+}
+
+function inferLabelScript(obj, options) {
+  const meta = normalizeScriptName(obj && obj.label_script);
+  const seq = detectSequentialLabelScript(options);
+  if (seq) return seq;
+  const stats = optionLabelStats(options);
+  if (stats.cyrStrong > 0 && stats.latStrong === 0) return 'cyrillic';
+  if (stats.latStrong > 0 && stats.cyrStrong === 0) return 'latin';
+  const metaLabelsRaw = obj && obj.labels_visible;
+  const metaSaysNoLabels = metaLabelsRaw === false || metaLabelsRaw === 'false';
+  const textCounts = { cyr: 0, lat: 0 };
+  countLettersInValue(obj && obj.question, textCounts);
+  countLettersInValue(options || [], textCounts);
+  if (metaSaysNoLabels && textCounts.cyr !== textCounts.lat && (textCounts.cyr > 0 || textCounts.lat > 0)) {
+    return textCounts.cyr > textCounts.lat ? 'cyrillic' : 'latin';
+  }
+  if (meta) return meta;
+  if (textCounts.cyr !== textCounts.lat && (textCounts.cyr > 0 || textCounts.lat > 0)) {
+    return textCounts.cyr > textCounts.lat ? 'cyrillic' : 'latin';
+  }
+  const letterCounts = { cyr: 0, lat: 0 };
+  countLettersInValue(obj && obj.letter, letterCounts);
+  countLettersInValue(obj && obj.letters, letterCounts);
+  if (Array.isArray(obj && obj.answers)) {
+    for (const a of obj.answers) if (a) countLettersInValue(a.letter, letterCounts);
+  }
+  if (letterCounts.cyr > letterCounts.lat && letterCounts.cyr > 0) return 'cyrillic';
+  if (letterCounts.lat > letterCounts.cyr && letterCounts.lat > 0) return 'latin';
+  if (stats.cyr > stats.lat) return 'cyrillic';
+  if (stats.lat > stats.cyr) return 'latin';
+  return '';
+}
+
+function labelMatchesExpected(sp, expected, script) {
+  if (!sp || !sp.label || !expected) return false;
+  return sp.label === expected || convertLabelToken(sp.label, script) === expected;
+}
+
+function convertLabelToken(ch, target) {
+  if (!target) return ch;
+  if (target === 'latin') {
+    const idx = OPTION_CYRILLIC_ALPHABET.indexOf(ch.toUpperCase());
+    if (idx >= 0 && idx < OPTION_LATIN_ALPHABET.length) return OPTION_LATIN_ALPHABET[idx];
+    if (/[A-Za-z]/.test(ch)) return ch.toUpperCase();
+    return ch;
+  }
+  if (target === 'cyrillic') {
+    const idx = OPTION_LATIN_ALPHABET.indexOf(ch.toUpperCase());
+    if (idx >= 0 && idx < OPTION_CYRILLIC_ALPHABET.length) return OPTION_CYRILLIC_ALPHABET[idx];
+    if (/[А-Яа-яІіЇїЄєҐґ]/.test(ch)) return ch.toUpperCase();
+    return ch;
+  }
+  return ch;
+}
+
+function convertLetterField(value, target) {
+  if (Array.isArray(value)) return value.map(v => convertLetterField(v, target));
+  if (typeof value !== 'string' || !target) return value;
+  return value.replace(/[A-Za-zА-Яа-яІіЇїЄєҐґ]/g, ch => convertLabelToken(ch, target));
+}
+
+function normalizeCompareText(s) {
+  const SUP = '⁰¹²³⁴⁵⁶⁷⁸⁹';
+  const SUB = '₀₁₂₃₄₅₆₇₈₉';
+  let t = String(s == null ? '' : s);
+  t = t.replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]/g, c => String(SUP.indexOf(c)));
+  t = t.replace(/[₀₁₂₃₄₅₆₇₈₉]/g, c => String(SUB.indexOf(c)));
+  return t.replace(/[−–—]/g, '-').replace(/ /g, ' ').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function compactCompareText(s) {
+  return normalizeCompareText(s).replace(/\s+/g, '');
+}
+
+function normAnswerText(s) {
+  return normalizeCompareText(s).replace(/[“”„‟ʼ’`]/g, "'");
+}
+
+function findOptionIndexForText(text, cleanOptions) {
+  if (!Array.isArray(cleanOptions) || !cleanOptions.length) return -1;
+  const n = normAnswerText(text);
+  if (!n) return -1;
+  let idx = cleanOptions.findIndex(t => normAnswerText(t) === n);
+  if (idx >= 0) return idx;
+  const nc = compactCompareText(text);
+  if (nc) {
+    idx = cleanOptions.findIndex(t => compactCompareText(t) === nc);
+    if (idx >= 0) return idx;
+  }
+  const sp = splitOptionLabel(String(text == null ? '' : text));
+  if (sp.text) {
+    const n2 = normAnswerText(sp.text);
+    idx = cleanOptions.findIndex(t => normAnswerText(t) === n2);
+    if (idx >= 0) return idx;
+  }
+  return cleanOptions.findIndex(t => {
+    const nt = normAnswerText(t);
+    if (!nt) return false;
+    return (n.length >= 4 && n.includes(nt)) || (nt.length >= 4 && nt.includes(n));
+  });
+}
+
+function appendAndroidServerRules(body) {
+  if (!body || !Array.isArray(body.messages) || !body.messages.length) return body;
+  const messages = body.messages.map(m => (m && typeof m === 'object' ? { ...m } : m));
+  const idx = messages.findIndex(m => m && m.role === 'system' && typeof m.content === 'string');
+  if (idx >= 0) {
+    if (!messages[idx].content.includes('CRITICAL SERVER CHECKS')) messages[idx].content += ANDROID_SERVER_RULES;
+  } else {
+    messages.unshift({ role: 'system', content: ANDROID_SERVER_RULES.trim() });
+  }
+  return { ...body, messages };
+}
+
+function normalizeAndroidLlmContent(rawContent) {
+  if (typeof rawContent !== 'string' || rawContent.indexOf('{') < 0) return rawContent;
+  let candidates;
+  try { candidates = extractJsonCandidates(rawContent); } catch { return rawContent; }
+  if (!candidates || !candidates.length) return rawContent;
+  const obj = candidates.find(o => o && typeof o === 'object' && (
+    Array.isArray(o.answers) || Array.isArray(o.options) || typeof o.letter === 'string' ||
+    Array.isArray(o.letters) || typeof o.index === 'number' || typeof o.indexes !== 'undefined'
+  )) || candidates[0];
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return rawContent;
+
+  const modeRaw = String(obj.selection_mode || '').trim().toLowerCase();
+  let mode = '';
+  if (/^(single|one|radio)/.test(modeRaw)) mode = 'single';
+  else if (/^(multi|multiple|several|checkbox)/.test(modeRaw)) mode = 'multiple';
+  else if (/^(match|matching|order|ordering|pairs)/.test(modeRaw)) mode = 'matching';
+  else if (/^(input|text|short|open)/.test(modeRaw)) mode = 'input';
+
+  const rawOptions = Array.isArray(obj.options)
+    ? obj.options.map(o => String(o == null ? '' : o).trim()).filter(Boolean)
+    : [];
+  const seqScript = detectSequentialLabelScript(rawOptions);
+  const metaLabelsRaw = obj.labels_visible;
+  const metaLabels = (metaLabelsRaw === true || metaLabelsRaw === 'true') ? true
+    : ((metaLabelsRaw === false || metaLabelsRaw === 'false') ? false : null);
+  const rawLabelStats = optionLabelStats(rawOptions);
+  const allOptionsLookLabeled = rawOptions.length >= 2 &&
+    (rawLabelStats.lat + rawLabelStats.cyr) >= rawOptions.length;
+  const labelsVisible = metaLabels !== null ? metaLabels : (!!seqScript || allOptionsLookLabeled);
+  const script = inferLabelScript(obj, rawOptions);
+  const answersIn = Array.isArray(obj.answers)
+    ? obj.answers.filter(a => a && typeof a === 'object')
+    : [];
+  const answersMatching = answersIn.some(a => /(^|\s)\d+\s*[-–—]\s*[A-Za-zА-Яа-яІіЄє]/.test(String(a.letter || ''))) ||
+    (typeof obj.letter === 'string' && /\d+\s*[-–—]/.test(obj.letter));
+  const isMatching = mode === 'matching' || answersMatching;
+
+  const alphabet = script === 'latin' ? OPTION_LATIN_ALPHABET : (script === 'cyrillic' ? OPTION_CYRILLIC_ALPHABET : []);
+  const stripOptionLabels = labelsVisible || !!seqScript || (metaLabels === false && allOptionsLookLabeled);
+  const rawOptionParts = rawOptions.map(o => splitOptionLabel(o));
+  const cleanOptions = rawOptions.map((o, i) => {
+    const sp = rawOptionParts[i];
+    const expected = alphabet[i] || '';
+    if (sp.label && expected && labelMatchesExpected(sp, expected, script) && (stripOptionLabels || labelsVisible)) return sp.text;
+    return o;
+  });
+  if (rawOptions.length && script && labelsVisible && !isMatching && mode !== 'input') {
+    obj.options = rawOptions.map((o, i) => {
+      const label = alphabet[i];
+      if (!label) return cleanOptions[i];
+      return label + '. ' + cleanOptions[i];
+    });
+  } else if (rawOptions.length && !labelsVisible) {
+    obj.options = cleanOptions;
+  }
+
+  if (answersIn.length) {
+    const multiCue = hasMultipleChoiceCue(obj.question) || hasMultipleChoiceCue(obj.explanation);
+    const allInput = answersIn.every(a => a.input === true);
+    let kept = answersIn;
+    if (kept.length > 1 && rawOptions.length >= 2 && !allInput && !multiCue && !answersMatching &&
+        mode !== 'matching' && mode !== 'multiple' && mode !== 'input') {
+      const allSelected = kept.length >= rawOptions.length;
+      if (mode === 'single' || allSelected) kept = [kept[0]];
+    }
+    const annotateOrder = !labelsVisible && rawOptions.length >= 2 && !isMatching;
+    obj.answers = kept.map(ans => {
+      const a = { ...ans };
+      const idx = rawOptions.length ? findOptionIndexForText(a.text, cleanOptions) : -1;
+      const rawLetter = typeof a.letter === 'string' ? a.letter.trim() : '';
+      const pairMatch = script ? rawLetter.match(/^(\d+)\s*[-–—]\s*([A-Za-zА-Яа-яІіЇїЄєҐґ])$/) : null;
+      if (script && pairMatch) {
+        a.letter = pairMatch[1] + '-' + convertLabelToken(pairMatch[2], script);
+      } else if (script && annotateOrder && idx >= 0 && alphabet[idx]) {
+        a.letter = alphabet[idx] + ' (' + (idx + 1) + '-й)';
+        a.input = true;
+      } else if (script && labelsVisible && idx >= 0) {
+        if (!rawLetter) {
+          a.letter = '';
+          a.input = true;
+        } else {
+          const desired = alphabet[idx] || convertLetterField(rawLetter, script);
+          const apkCap = script === 'latin' ? APK_LATIN_ALPHABET : APK_CYRILLIC_ALPHABET;
+          const apkOk = apkCap[idx] === desired;
+          a.letter = desired;
+          a.input = !apkOk;
+        }
+      } else if (script && rawLetter) {
+        const conv = convertLetterField(rawLetter, script);
+        if (annotateOrder && conv.length === 1) {
+          const li = alphabet.indexOf(conv.toUpperCase());
+          if (li >= 0) {
+            a.letter = conv.toUpperCase() + ' (' + (li + 1) + '-й)';
+            a.input = true;
+          } else {
+            a.letter = conv;
+          }
+        } else {
+          a.letter = conv;
+          if (labelsVisible) a.input = true;
+        }
+      } else if (labelsVisible && !rawLetter) {
+        a.letter = '';
+        a.input = true;
+      }
+      if (idx >= 0 && cleanOptions[idx]) {
+        const spText = splitOptionLabel(String(a.text == null ? '' : a.text));
+        const expectedLetter = alphabet[idx] || '';
+        if (spText.label && spText.text && expectedLetter &&
+            labelMatchesExpected(spText, expectedLetter, script) &&
+            normAnswerText(spText.text) === normAnswerText(cleanOptions[idx])) {
+          a.text = cleanOptions[idx];
+        }
+      }
+      return a;
+    });
+  }
+
+  if (script) {
+    if (typeof obj.letter === 'string') obj.letter = convertLetterField(obj.letter, script);
+    if (Array.isArray(obj.letters)) obj.letters = obj.letters.map(v => convertLetterField(v, script));
+  }
+  delete obj.label_script;
+  delete obj.labels_visible;
+  delete obj.selection_mode;
+  try { return JSON.stringify(obj); } catch { return rawContent; }
+}
+
+function upstreamBody(provider, model, incoming, hasImage) {
+  const body = {
+    model,
+    messages: incoming.messages,
+    stream: false,
+    temperature: typeof incoming.temperature === 'number' ? incoming.temperature : 0.1
+  };
+  let maxTokens = parseInt(incoming.max_tokens, 10) || 0;
+  body.thinking = { type: 'disabled' };
+  if (provider === 'dlnew') {
+    delete body.thinking;
+    body.reasoning_effort = 'none';
+    body.response_format = { type: 'json_object' };
+    maxTokens = Math.max(maxTokens, 1600);
+  } else if (provider === 'gemini') {
+    delete body.thinking;
+    body.response_format = { type: 'json_object' };
+    if (!/^gemini-3\.[5-9]/.test(model)) body.reasoning_effort = 'none';
+    maxTokens = Math.max(maxTokens, hasImage ? 2000 : 1400);
+  } else if (provider === 'groq') {
+    delete body.thinking;
+    body.response_format = { type: 'json_object' };
+    if (model.startsWith('openai/gpt-oss')) body.reasoning_effort = 'low';
+    maxTokens = Math.max(maxTokens, hasImage ? 2000 : 1300);
+  } else if (provider === 'vaaya') {
+    maxTokens = Math.max(maxTokens, hasImage ? 1500 : 1000);
+  } else if (provider === 'nvidia') {
+    delete body.thinking;
+    if (model === 'qwen/qwen4-35b-a3b') body.chat_template_kwargs = { enable_thinking: false };
+    maxTokens = Math.max(maxTokens, hasImage ? 3000 : 2400);
+  } else if (provider === 'openrouter') {
+    delete body.thinking;
+    body.reasoning = { effort: 'none' };
+    maxTokens = Math.max(maxTokens, hasImage ? 3600 : 3000);
+  } else if (provider === 'zai' || provider === 'cloudflare' || provider === 'github' || provider === 'requesty') {
+    delete body.thinking;
+    maxTokens = Math.max(maxTokens, hasImage ? 1800 : 1100);
+  }
+  body.max_tokens = maxTokens;
+  return body;
+}
+
+function attemptTimeoutMs(provider, model) {
+  if (provider === 'gemini') return 15000;
+  if (provider === 'dlnew') return 20000;
+  if (provider === 'nvidia' || provider === 'openrouter') return 22000;
+  if (provider === 'zai' || provider === 'cloudflare' || provider === 'github' || provider === 'requesty') return 20000;
+  if (provider === 'groq' && model === 'qwen/qwen3.8-27b') return 12000;
+  return 10000;
+}
+
+function hasImageInMessages(messages) {
+  if (!Array.isArray(messages)) return false;
+  for (const m of messages) {
+    const content = m && m.content;
+    if (Array.isArray(content)) {
+      for (const part of content) {
+        if (part && (part.type === 'image_url' || part.type === 'image')) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function pruneWindows(rt, now) {
+  if (!rt.windows || !rt.windows.size) return;
+  for (const [model, arr] of rt.windows.entries()) {
+    const fresh = (arr || []).filter(t => now - t < 60000);
+    if (fresh.length) rt.windows.set(model, fresh);
+    else rt.windows.delete(model);
+  }
+}
+
+function rpmLimitFor(provider, model) {
+  const cfg = KEY_PROVIDERS[provider];
+  if (!cfg) return 0;
+  if (cfg.rpmByModel && cfg.rpmByModel[model]) return cfg.rpmByModel[model];
+  return cfg.rpm || 0;
+}
+
+function candidateKeys(allRows, provider, model, exclude, now) {
+  const cfg = KEY_PROVIDERS[provider];
+  const limit = cfg.dailyLimits && cfg.dailyLimits[model] ? cfg.dailyLimits[model] : 0;
+  const rpm = rpmLimitFor(provider, model);
+  const rows = allRows.filter(r => r.provider === provider && r.enabled && !exclude.has(r.id));
+  const candidates = [];
+  for (const row of rows) {
+    if (rowCooldown(row) > now) continue;
+    const rt = getKeyRuntime(row.id);
+    pruneWindows(rt, now);
+    const modelCounts = rowModelCounts(row, provider);
+    const usedModel = modelCounts[model] || 0;
+    const inflightModel = rt.inflightModels[model] || 0;
+    if (limit && usedModel + inflightModel >= limit) continue;
+    if (rpm) {
+      const win = rt.windows.get(model) || [];
+      if (win.length >= rpm) continue;
+    }
+    candidates.push({
+      row, rt, usedModel, inflightModel,
+      usageTotal: rowUsageToday(row, provider),
+      lastUsed: Math.max(row.last_used_ts || 0, rt.pending.lastUsedTs || 0)
+    });
+  }
+  candidates.sort((a, b) =>
+    (a.usedModel + a.inflightModel) - (b.usedModel + b.inflightModel) ||
+    (a.usageTotal + a.rt.inflight) - (b.usageTotal + b.rt.inflight) ||
+    a.lastUsed - b.lastUsed);
+  return candidates;
+}
+
+function nextRpmSlotMs(allRows, chain, exclude, now) {
+  let best = Infinity;
+  for (const [provider, model] of chain) {
+    if (exclude.has(provider + ':' + model)) continue;
+    const cfg = KEY_PROVIDERS[provider];
+    if (!cfg) continue;
+    const limit = cfg.dailyLimits && cfg.dailyLimits[model] ? cfg.dailyLimits[model] : 0;
+    const rpm = rpmLimitFor(provider, model);
+    for (const row of allRows) {
+      if (row.provider !== provider || !row.enabled || exclude.has(row.id)) continue;
+      if (rowCooldown(row) > now) continue;
+      const rt = getKeyRuntime(row.id);
+      pruneWindows(rt, now);
+      const modelCounts = rowModelCounts(row, provider);
+      const usedModel = modelCounts[model] || 0;
+      if (limit && usedModel + (rt.inflightModels[model] || 0) >= limit) continue;
+      const win = rpm ? (rt.windows.get(model) || []) : [];
+      if (!rpm || win.length < rpm) return now;
+      const oldest = win.length ? Math.min(...win) : now;
+      const slot = oldest + 60000;
+      if (slot < best) best = slot;
+    }
+  }
+  return Number.isFinite(best) ? best : null;
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, Math.max(0, ms)));
+}
+
+function candidateStillAvailable(cand, provider, model, now) {
+  const row = cand.row;
+  if (!row.enabled) return false;
+  if (rowCooldown(row) > now) return false;
+  const cfg = KEY_PROVIDERS[provider];
+  const limit = cfg.dailyLimits && cfg.dailyLimits[model] ? cfg.dailyLimits[model] : 0;
+  const rt = cand.rt;
+  if (limit) {
+    const usedModel = rowModelCounts(row, provider)[model] || 0;
+    const inflightModel = rt.inflightModels[model] || 0;
+    if (usedModel + inflightModel >= limit) return false;
+  }
+  const rpm = rpmLimitFor(provider, model);
+  if (rpm) {
+    pruneWindows(rt, now);
+    const win = rt.windows.get(model) || [];
+    if (win.length >= rpm) return false;
+  }
+  return true;
+}
+
+function reserveKey(cand, provider, model, now) {
+  cand.rt.inflight++;
+  cand.rt.inflightModels[model] = (cand.rt.inflightModels[model] || 0) + 1;
+  const rpm = rpmLimitFor(provider, model);
+  if (rpm) {
+    let arr = cand.rt.windows.get(model);
+    if (!arr) { arr = []; cand.rt.windows.set(model, arr); }
+    arr.push(now);
+  }
+}
+
+function releaseKey(cand, model) {
+  cand.rt.inflight = Math.max(0, cand.rt.inflight - 1);
+  const n = (cand.rt.inflightModels[model] || 1) - 1;
+  if (n > 0) cand.rt.inflightModels[model] = n;
+  else delete cand.rt.inflightModels[model];
+}
+
+async function routeLlm(env, incoming, excludeIds, ctx) {
+  const hasImage = hasImageInMessages(incoming.messages);
+  const chain = hasImage ? VISION_CHAIN : TEXT_CHAIN;
+  const exclude = excludeIds instanceof Set ? excludeIds : new Set();
+  const started = Date.now();
+  let attempts = 0;
+  let lastError = 'Сервіс тимчасово недоступний. Спробуйте ще раз.';
+
+  const allRows = await loadPoolRows(env);
+  for (let pass = 0; pass < 4; pass++) {
+    for (const [provider, model] of chain) {
+      const cfg = KEY_PROVIDERS[provider];
+      if (!cfg) continue;
+      if (exclude.has(provider + ':' + model)) continue;
+      const now = Date.now();
+      const candidates = candidateKeys(allRows, provider, model, exclude, now);
+      let modelAttempts = 0;
+      for (const cand of candidates) {
+        if (attempts >= MAX_GATEWAY_ATTEMPTS) return { error: lastError };
+        if (Date.now() - started > GATEWAY_DEADLINE_MS) return { error: lastError };
+        if (modelAttempts >= MAX_MODEL_ATTEMPTS) break;
+        if (!candidateStillAvailable(cand, provider, model, Date.now())) continue;
+        attempts++;
+        modelAttempts++;
+        const row = cand.row;
+        reserveKey(cand, provider, model, Date.now());
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), attemptTimeoutMs(provider, model));
+        const t0 = Date.now();
+        try {
+          const reqHeaders = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + row.api_key };
+          if (provider === 'openrouter') {
+            reqHeaders['HTTP-Referer'] = 'https://solver.arewfast535.workers.dev';
+            reqHeaders['X-Title'] = 'Solver';
+          }
+          const resp = await fetch(cfg.endpoint, {
+            method: 'POST',
+            headers: reqHeaders,
+            body: JSON.stringify(upstreamBody(provider, model, incoming, hasImage)),
+            signal: controller.signal
+          });
+          const text = await resp.text();
+          const ms = Date.now() - t0;
+          if (!resp.ok) {
+            const detail = text.replace(/\s+/g, ' ').slice(0, 220);
+            let cooldown = 5 * 60 * 1000;
+            let reason = 'error';
+            if (resp.status === 401 || resp.status === 403) {
+              const hardAuth = resp.status === 401 ||
+                /invalid|revoked|api.?key|unauthor|suspend|deactivat|banned|expired/i.test(detail);
+              if (hardAuth) {
+                cooldown = resp.status === 401 ? 24 * 3600 * 1000 : 60 * 60 * 1000;
+                reason = 'auth';
+              } else {
+                cooldown = 2 * 60 * 1000;
+                reason = 'forbidden';
+              }
+            } else if (resp.status === 404) {
+              cooldown = 0; reason = 'model';
+            } else if (resp.status === 402) {
+              cooldown = nextQuotaResetMs(provider) - Date.now(); reason = 'quota';
+            } else if (resp.status === 429) {
+              reason = 'quota';
+              const explicit = parseRetryDelayMs(text, resp.headers);
+              if (explicit > 0) cooldown = explicit;
+              else if (/per day|PerDay|daily|RPD|TPD/i.test(text)) cooldown = Math.max(60 * 1000, nextQuotaResetMs(provider) - Date.now());
+              else cooldown = 60 * 1000;
+              cooldown = Math.min(Math.max(cooldown, 20 * 1000), 26 * 3600 * 1000);
+            } else if (resp.status === 400) {
+              cooldown = 0; reason = 'bad_request';
+            }
+            recordKeyFailure(env, row, reason, cooldown, `${resp.status} ${detail}`, model, ctx);
+            lastError = 'Сервіс тимчасово недоступний. Спробуйте ще раз.';
+            if (reason === 'model' || reason === 'bad_request') {
+              exclude.add(provider + ':' + model);
+              break;
+            }
+            continue;
+          }
+          let data;
+          try { data = JSON.parse(text); } catch {
+            recordKeyFailure(env, row, 'bad_json', 30 * 1000, 'invalid upstream JSON', model, ctx);
+            continue;
+          }
+          const msg = data.choices && data.choices[0] && data.choices[0].message;
+          const content = (msg && (msg.content || msg.reasoning_content)) || '';
+          const finish = (data.choices && data.choices[0] && data.choices[0].finish_reason) || '';
+          if (!content || !extractFirstJsonObject(content)) {
+            recordKeyFailure(env, row, 'unparseable', 0,
+              `unparseable answer (${finish}): ` + String(content).replace(/\s+/g, ' ').slice(0, 120), model, ctx);
+            exclude.add(provider + ':' + model);
+            break;
+          }
+          const usage = data.usage || {};
+          recordKeySuccess(env, row, ms, usage, 0, model, ctx);
+          return {
+            provider, model, keyId: row.id, content,
+            usage, finish: finish || 'stop'
+          };
+        } catch (e) {
+          const aborted = e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')));
+          recordKeyFailure(env, row, aborted ? 'timeout' : 'network', 2 * 60 * 1000,
+            aborted ? 'timeout' : String((e && e.message) || e), model, ctx);
+        } finally {
+          clearTimeout(timer);
+          releaseKey(cand, model);
+        }
+      }
+    }
+    if (attempts >= MAX_GATEWAY_ATTEMPTS) break;
+    const remaining = GATEWAY_DEADLINE_MS - (Date.now() - started);
+    if (remaining <= 0) break;
+    const slot = nextRpmSlotMs(allRows, chain, exclude, Date.now());
+    if (slot == null) break;
+    const waitMs = slot - Date.now();
+    if (waitMs > remaining) break;
+    await sleep(waitMs + 25);
+  }
+  return { error: lastError };
+}
+
+async function searchViaPool(env, query, numResults, ctx) {
+  const now = Date.now();
+  const allRows = await loadPoolRows(env);
+  const rows = allRows.filter(r => r.provider === 'exa' && r.enabled && rowCooldown(r) <= now);
+  if (!rows.length) return { error: 'Пошук тимчасово недоступний.' };
+  rows.sort((a, b) => rowUsageToday(a, a.provider) - rowUsageToday(b, b.provider) || (a.last_used_ts || 0) - (b.last_used_ts || 0));
+  let lastErr = 'Пошук тимчасово недоступний.';
+  for (const row of rows.slice(0, 4)) {
+    try {
+      const resp = await fetch('https://api.exa.ai/search', {
+        method: 'POST',
+        headers: { 'x-api-key': row.api_key, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query, numResults: numResults || 2, type: 'auto', contents: { highlights: true } }),
+        signal: AbortSignal.timeout(12000)
+      });
+      const text = await resp.text();
+      if (resp.ok) {
+        recordKeySuccess(env, row, 0, { prompt_tokens: 0, completion_tokens: 0 }, 0, 'exa/search', ctx);
+        return { data: JSON.parse(text) };
+      }
+      if (resp.status === 429) {
+        const cd = parseRetryDelayMs(text, resp.headers) || 5 * 60 * 1000;
+        recordKeyFailure(env, row, 'quota', cd, '429 ' + text.replace(/\s+/g, ' ').slice(0, 160), 'exa/search', ctx);
+        continue;
+      }
+      recordKeyFailure(env, row, 'error', 5 * 60 * 1000, resp.status + ' ' + text.replace(/\s+/g, ' ').slice(0, 160), 'exa/search', ctx);
+      lastErr = 'Пошук тимчасово недоступний.';
+    } catch (e) {
+      recordKeyFailure(env, row, 'network', 2 * 60 * 1000, String((e && e.message) || e), 'exa/search', ctx);
+    }
+  }
+  return { error: lastErr };
+}
+
+function hasProvidedSearchResults(body) {
+  const messages = body && Array.isArray(body.messages) ? body.messages : [];
+  for (const m of messages) {
+    if (!m || m.role !== 'user') continue;
+    const text = Array.isArray(m.content)
+      ? m.content.map(p => (p && p.text) || '').join('\n')
+      : String(m.content || '');
+    if (/Web search results/i.test(text)) return true;
+    if (/Additional search results:/i.test(text)) return true;
+    const marker = 'Additional context (search results and/or a verification request):';
+    const idx = text.indexOf(marker);
+    if (idx >= 0) {
+      const rest = text.slice(idx + marker.length).trimStart();
+      if (rest.startsWith('- ') || /search results above/i.test(rest)) return true;
+    }
+  }
+  return false;
+}
+
+function formatExaSearchResults(data) {
+  const list = Array.isArray(data && data.results) ? data.results : [];
+  const out = [];
+  for (const r of list.slice(0, 4)) {
+    if (!r) continue;
+    const title = String(r.title || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+    const url = String(r.url || '').trim().slice(0, 220);
+    let snippet = '';
+    if (Array.isArray(r.highlights)) snippet = r.highlights.filter(Boolean).slice(0, 2).join(' ');
+    if (!snippet) snippet = String(r.summary || r.text || r.snippet || '');
+    snippet = snippet.replace(/\s+/g, ' ').trim().slice(0, 600);
+    if (!title && !snippet) continue;
+    out.push((out.length + 1) + ') ' + [title, url].filter(Boolean).join(' — ') + (snippet ? '\n' + snippet : ''));
+  }
+  return out.join('\n\n').slice(0, 3000);
+}
+
+function buildSearchFollowupBody(baseBody, searchText, firstContent) {
+  const messages = (baseBody.messages || []).map(m => (m && typeof m === 'object' ? { ...m } : m));
+  messages.push({ role: 'assistant', content: String(firstContent || '').slice(0, 5000) });
+  messages.push({
+    role: 'user',
+    content: 'Web search results (verify the answer against them; use only relevant reliable facts; if they contradict the previous answer, correct it):\n' +
+      searchText +
+      '\n\nRe-evaluate the question and every option carefully with these search results. Return the final JSON only in the same schema with the corrected answer. Set needs_search=false now. Set confidence honestly after verification.'
+  });
+  return { ...baseBody, messages };
+}
+
+function accUsage(a, b) {
+  const u1 = a || {}, u2 = b || {};
+  const p = (u1.prompt_tokens || 0) + (u2.prompt_tokens || 0);
+  const c = (u1.completion_tokens || 0) + (u2.completion_tokens || 0);
+  const t = (u1.total_tokens || ((u1.prompt_tokens || 0) + (u1.completion_tokens || 0))) +
+    (u2.total_tokens || ((u2.prompt_tokens || 0) + (u2.completion_tokens || 0)));
+  return { prompt_tokens: p, completion_tokens: c, total_tokens: t };
+}
+
+async function autoSearchRefine(env, baseBody, firstContent, ctx, opts = {}) {
+  if (!env || hasProvidedSearchResults(baseBody)) return null;
+  if (opts.disableSearch) return null;
+  let cands;
+  try { cands = extractJsonCandidates(firstContent); } catch { return null; }
+  if (!cands || !cands.length) return null;
+  const obj = cands.find(o => o && typeof o === 'object' && (
+    o.needs_search !== undefined || Array.isArray(o.answers) || Array.isArray(o.indexes) ||
+    typeof o.index === 'number' || typeof o.text === 'string' || typeof o.letter === 'string'
+  )) || cands[0];
+  if (!obj || typeof obj !== 'object') return null;
+  const needs = obj.needs_search === true || obj.needs_search === 'true';
+  const confidence = typeof obj.confidence === 'number' ? obj.confidence : (parseFloat(obj.confidence) || 0);
+  const explicitQuery = String(obj.search_query || '').trim();
+  let query = explicitQuery;
+  if (!query) {
+    const q = String(obj.question || opts.fallbackQuestion || '').trim();
+    const answerBits = [];
+    if (Array.isArray(obj.answers)) {
+      for (const a of obj.answers) if (a && a.text) answerBits.push(String(a.text));
+    }
+    if (typeof obj.text === 'string' && obj.text) answerBits.push(obj.text);
+    if (opts.fallbackAnswer && !answerBits.length) answerBits.push(String(opts.fallbackAnswer));
+    const fallback = q.length >= 8 ? q : [q, answerBits.join(' ')].filter(Boolean).join(' ');
+    query = fallback.replace(/\s+/g, ' ').trim();
+  }
+  const lowConf = confidence > 0 && confidence < 0.72;
+  const wantsSearch = needs || explicitQuery.length >= 4;
+  if (!wantsSearch && !(lowConf && query.length >= 8)) return null;
+  query = query.replace(/\s+/g, ' ').trim().slice(0, 300);
+  if (query.length < 4) return null;
+  let found;
+  try { found = await searchViaPool(env, query, opts.numResults || 3, ctx); } catch { return null; }
+  if (!found || found.error || !found.data) return null;
+  const searchText = formatExaSearchResults(found.data);
+  if (!searchText) return null;
+  const followBody = buildSearchFollowupBody(baseBody, searchText, firstContent);
+  let routed2;
+  try { routed2 = await routeLlm(env, followBody, undefined, ctx); } catch { return null; }
+  if (!routed2 || routed2.error || !routed2.content || !extractFirstJsonObject(routed2.content)) return null;
+  return { content: routed2.content, routed: routed2, query, count: Array.isArray(found.data.results) ? found.data.results.length : 0 };
+}
+
 // ---------- access decision ----------
 function accessDecision(access, installId, versionCode, versionName, platform) {
   const ctl = access.control || {};
@@ -1615,6 +3262,12 @@ function accessDecision(access, installId, versionCode, versionName, platform) {
     blocked: false, code: 'ok', minVersionCode: minVc, tgChannelUrl: tg, showTelegram,
     dailyLimit: row ? (row.dailyLimit || 0) : 0
   };
+}
+
+function serverAccessBlock(access, installId, versionCode, versionName, platform) {
+  const d = accessDecision(access, installId, versionCode, versionName, platform);
+  if (!d.blocked) return null;
+  return { code: d.code, message: d.message || 'Доступ обмежено адміністратором.' };
 }
 
 // ---------- stats helpers ----------
@@ -2694,6 +4347,7 @@ hr.sep{border:0;border-top:1px solid var(--stroke);margin:14px 0}
       <button data-tab="answers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v11H8l-4 4z"/><path d="M8 9h8M8 12.5h5"/></svg><span class="nav-text">Відповіді</span></button>
       <button data-tab="releases"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 17v3h16v-3"/></svg><span class="nav-text">Оновлення</span><span class="nav-badge" id="navRelease"></span></button>
       <button data-tab="restrictions"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3 4 6.5v5.2c0 4.6 3.2 7.6 8 9.3 4.8-1.7 8-4.7 8-9.3V6.5z"/><path d="M9 12.2l2.1 2.1L15.4 10"/></svg><span class="nav-text">Версії й обмеження</span></button>
+      <button data-tab="promos"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 12v9H4v-9"/><path d="M2 7h20v5H2z"/><path d="M12 7v14"/><path d="M12 7c-1.5-3-5-3-5-1s3 1 5 1c2 0 5 1 5-1s-3.5-2-5 1z"/></svg><span class="nav-text">Промокоди</span></button>
       <button data-tab="archive"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16v13H4z"/><path d="M3 4h18v3H3z"/><path d="M10 11h4"/></svg><span class="nav-text">Архів і дані</span></button>
     </nav>
     <div class="side-foot">
@@ -2726,17 +4380,19 @@ var state = {
   answers: { page: 1, kind: 'answers', search: '', status: 'all', platform: 'all', mode: '', version: '', eventType: '', data: null },
   releases: { data: null, form: null, file: null, inspect: null, saving: false, presetManage: false },
   restrictions: { data: null, blockForm: null, gateForm: null, saving: false },
+  promos: { data: null, lastCreated: [] },
   archive: null,
   modal: null
 };
 var TIMER = null;
-var TITLES = { overview: 'Огляд', users: 'Користувачі', answers: 'Відповіді', releases: 'Оновлення', restrictions: 'Версії й обмеження', archive: 'Архів і дані' };
+var TITLES = { overview: 'Огляд', users: 'Користувачі', answers: 'Відповіді', releases: 'Оновлення', restrictions: 'Версії й обмеження', promos: 'Промокоди', archive: 'Архів і дані' };
 var SUBS = {
   overview: 'Живі метрики, воронка, пристрої й історія',
   users: 'Пошук, фільтри, блокування та ліміти',
   answers: 'Журнал відповідей і подій',
   releases: 'Завантаження APK і роздача оновлень у застосунку',
   restrictions: 'Блокування версій, тексти й загальні обмеження',
+  promos: 'Одноразові коди преміуму (серверні відповіді на 30 днів)',
   archive: 'Збережені дані, знімки, експорт і безпека'
 };
 
@@ -2950,6 +4606,7 @@ function loadTab(){
   else if(state.tab === 'answers') loadAnswers();
   else if(state.tab === 'releases') loadReleases();
   else if(state.tab === 'restrictions') loadRestrictions();
+  else if(state.tab === 'promos') loadPromos();
   else if(state.tab === 'archive') loadArchive();
 }
 $$('#nav button').forEach(function(b){
@@ -3793,6 +5450,129 @@ function bindRestrictionsEvents(){
   }); });
 }
 
+/* ================= PROMOS ================= */
+function promoDisplay(norm){
+  var n = String(norm || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if(!n) return '';
+  if(n.indexOf('SOLVER') === 0) n = n.slice(6);
+  var parts = n.match(/.{1,4}/g) || [];
+  return 'SOLVER' + (parts.length ? '-' + parts.join('-') : '');
+}
+function promoDaysLeft(until){
+  var ms = (Number(until) || 0) - Date.now();
+  if(ms <= 0) return 0;
+  return Math.max(1, Math.ceil(ms / 86400000));
+}
+function loadPromos(){
+  setLoading();
+  api('/api/admin/promos').then(function(d){ state.promos.data = d; paintPromos(); }).catch(showError);
+}
+function paintPromos(){
+  var pm = state.promos, d = pm.data; if(!d) return;
+  var st = d.stats || {};
+  var codes = d.codes || [];
+  var ents = d.entitlements || [];
+  var html = '<div class="stack">';
+  if(pm.lastCreated && pm.lastCreated.length){
+    html += '<div class="card" style="border-color:rgba(52,211,153,.4)"><div class="section-head"><div><h2>Щойно додані коди <span class="muted small">(' + pm.lastCreated.length + ')</span></h2><div class="hint">Скопіюйте або надішліть переможцям. Кожен код одноразовий.</div></div><div class="row"><button class="btn sm primary" id="pmCopyCreated">Копіювати всі</button><button class="btn sm ghost" id="pmDismissCreated">Сховати</button></div></div><textarea id="pmCreatedText" readonly style="min-height:110px">' + esc(pm.lastCreated.join('\n')) + '</textarea></div>';
+  }
+  html += '<div class="grid g5">' +
+    kpi('Усього кодів', numFmt(st.total || 0), 'типово 30 днів преміуму') +
+    kpi('Вільні', numFmt(st.unused || 0), 'можна активувати') +
+    kpi('Використані', numFmt(st.used || 0), 'привʼязані до встановлень') +
+    kpi('Скасовані', numFmt(st.revoked || 0), 'не діють') +
+    kpi('Активний преміум', numFmt(st.activePremium || 0), 'зараз діє') +
+  '</div>';
+
+  html += '<div class="grid g2">';
+  html += '<div class="card"><h2>Створити коди</h2><div class="hint">Згенерувати нові одноразові коди формату SOLVER-XXXX-XXXX-XXXX.</div>';
+  html += '<div class="filters" style="margin-top:10px"><div class="field f6"><label>Мітка (необовʼязково)</label><input type="text" id="pmGenLabel" placeholder="Напр. Telegram giveaway"></div><div class="field f3"><label>Кількість</label><input type="number" id="pmGenCount" min="1" max="100" value="10"></div><div class="field f3"><label>Днів</label><input type="number" id="pmGenDays" min="1" max="3650" value="30"></div></div>';
+  html += '<div class="row" style="margin-top:10px"><button class="btn sm primary" id="pmGenerate">Створити коди</button></div></div>';
+
+  html += '<div class="card"><h2>Імпортувати свої коди</h2><div class="hint">Один код у рядку або через кому. Префікс SOLVER і дефіси додаються автоматично.</div>';
+  html += '<div class="filters" style="margin-top:10px"><div class="field f6"><label>Мітка</label><input type="text" id="pmImpLabel" placeholder="Напр. Ручні коди"></div><div class="field f3"><label>Днів</label><input type="number" id="pmImpDays" min="1" max="3650" value="30"></div></div>';
+  html += '<div class="field" style="margin-top:10px"><label>Коди</label><textarea id="pmImportText" placeholder="SOLVER-ABCD-EFGH-JKLM&#10;SOLVER-NPQR-STUV-WXYZ" style="min-height:78px"></textarea></div>';
+  html += '<div class="row" style="margin-top:10px"><button class="btn sm" id="pmImport">Імпортувати</button></div></div>';
+  html += '</div>';
+
+  html += '<div class="card"><div class="section-head"><div><h2>Активні преміуми <span class="muted small">(' + ents.length + ')</span></h2><div class="hint">Привʼязка до install_id пристрою. Завершення прибирає доступ одразу.</div></div></div>';
+  if(!ents.length) html += '<div class="empty">Ще ніхто не активував преміум</div>';
+  else ents.forEach(function(e){
+    var left = promoDaysLeft(e.premiumUntil);
+    html += '<div class="list-item"><div class="row between"><div><b class="mono">' + esc(String(e.installId || '').slice(0, 18)) + '…</b> ' + (left > 0 ? badge('активний · ще ' + left + ' дн.', 'ok') : badge('завершився', '')) + '<div class="small muted" style="margin-top:3px">до ' + esc(fmtDate(e.premiumUntil)) + ' · джерело: ' + esc(e.source || 'promo') + (e.codeNorm ? ' · код ' + esc(promoDisplay(e.codeNorm)) : '') + '</div><div class="small muted mono">' + esc(e.installId || '') + '</div></div><div class="row" style="flex-wrap:nowrap"><button class="btn sm ghost" data-pm-copy="' + esc(e.installId || '') + '">Копіювати ID</button>' + (left > 0 ? '<button class="btn sm danger" data-pm-end="' + esc(e.installId || '') + '">Завершити</button>' : '') + '</div></div></div>';
+  });
+  html += '</div>';
+
+  var unusedCodes = codes.filter(function(c){ return !c.usedBy && !c.revoked; }).map(function(c){ return c.code; });
+  html += '<div class="card"><div class="section-head"><div><h2>Усі коди <span class="muted small">(' + codes.length + ')</span></h2><div class="hint">Нові зверху. Використаний код не можна активувати повторно.</div></div><div class="row"><button class="btn sm" id="pmCopyUnused"' + (unusedCodes.length ? '' : ' disabled') + '>Копіювати вільні (' + unusedCodes.length + ')</button></div></div>';
+  if(!codes.length) html += '<div class="empty">Кодів ще немає</div>';
+  else {
+    html += '<div class="stack" style="gap:8px">';
+    codes.forEach(function(c){
+      var status = c.revoked ? badge('скасовано', 'danger') : (c.usedBy ? badge('використано', 'info') : badge('вільний', 'ok'));
+      html += '<div class="list-item"' + (c.revoked || c.usedBy ? ' style="opacity:.82"' : '') + '><div class="row between"><div><b class="mono">' + esc(c.code) + '</b> ' + status + (c.label ? ' ' + badge(c.label, 'purple') : '') + '<div class="small muted" style="margin-top:3px">' + c.durationDays + ' дн. · створено ' + esc(fmtDate(c.createdAt)) + (c.usedAt ? ' · використано ' + esc(fmtDate(c.usedAt)) : '') + (c.usedBy ? ' · ID ' + esc(String(c.usedBy).slice(0, 14)) + '…' : '') + '</div></div><div class="row" style="flex-wrap:nowrap"><button class="btn sm ghost" data-pm-copy="' + esc(c.code) + '">Копіювати</button>' + (c.revoked ? '<button class="btn sm" data-pm-restore="' + c.id + '">Відновити</button>' : '<button class="btn sm danger" data-pm-revoke="' + c.id + '">Скасувати</button>') + '</div></div></div>';
+    });
+    html += '</div>';
+    if(codes.length >= 1000) html += '<div class="small muted" style="margin-top:8px">Показано останні 1000 кодів.</div>';
+  }
+  html += '</div>';
+  html += '</div>';
+  $('#view').innerHTML = html;
+
+  var createdText = $('#pmCreatedText');
+  var copyCreated = $('#pmCopyCreated');
+  if(copyCreated) copyCreated.addEventListener('click', function(){ copyText((state.promos.lastCreated || []).join('\n')); });
+  var dismissCreated = $('#pmDismissCreated');
+  if(dismissCreated) dismissCreated.addEventListener('click', function(){ state.promos.lastCreated = []; paintPromos(); });
+  var copyUnused = $('#pmCopyUnused');
+  if(copyUnused) copyUnused.addEventListener('click', function(){ copyText(unusedCodes.join('\n')); });
+  var genBtn = $('#pmGenerate');
+  if(genBtn) genBtn.addEventListener('click', function(){
+    var count = parseInt($('#pmGenCount').value, 10) || 10;
+    var days = parseInt($('#pmGenDays').value, 10) || 30;
+    var label = ($('#pmGenLabel').value || '').trim();
+    genBtn.disabled = true; genBtn.textContent = 'Створюю…';
+    api('/api/admin/promos', { json: { action: 'generate', count: count, durationDays: days, label: label, source: 'admin' } }).then(function(res){
+      state.promos.lastCreated = (res.created || []).map(function(c){ return c.code; });
+      toast('Створено кодів: ' + state.promos.lastCreated.length, 'ok');
+      loadPromos();
+    }).catch(function(e){ genBtn.disabled = false; genBtn.textContent = 'Створити коди'; toast(e.message, 'err'); });
+  });
+  var impBtn = $('#pmImport');
+  if(impBtn) impBtn.addEventListener('click', function(){
+    var text = $('#pmImportText').value || '';
+    if(!text.trim()){ toast('Вставте один або кілька кодів', 'err'); return; }
+    var days = parseInt($('#pmImpDays').value, 10) || 30;
+    var label = ($('#pmImpLabel').value || '').trim();
+    impBtn.disabled = true; impBtn.textContent = 'Імпортую…';
+    api('/api/admin/promos', { json: { action: 'import', codes: text, durationDays: days, label: label, source: 'import' } }).then(function(res){
+      state.promos.lastCreated = (res.created || []).map(function(c){ return c.code; });
+      var msg = 'Додано: ' + state.promos.lastCreated.length;
+      if(res.duplicates && res.duplicates.length) msg += ' · дублікатів: ' + res.duplicates.length;
+      if(res.invalid && res.invalid.length) msg += ' · некоректних: ' + res.invalid.length;
+      toast(msg, 'ok');
+      loadPromos();
+    }).catch(function(e){ impBtn.disabled = false; impBtn.textContent = 'Імпортувати'; toast(e.message, 'err'); });
+  });
+  $$('[data-pm-copy]').forEach(function(b){ b.addEventListener('click', function(){ copyText(b.getAttribute('data-pm-copy')); }); });
+  $$('[data-pm-revoke]').forEach(function(b){ b.addEventListener('click', function(){
+    if(!confirm('Скасувати цей промокод? Якщо він уже активований, преміум буде завершено.')) return;
+    api('/api/admin/promos', { json: { action: 'revoke', id: Number(b.getAttribute('data-pm-revoke')) } }).then(function(res){
+      toast(res.ended ? 'Код скасовано, преміум завершено' : 'Код скасовано', 'ok');
+      loadPromos();
+    }).catch(function(e){ toast(e.message, 'err'); });
+  }); });
+  $$('[data-pm-restore]').forEach(function(b){ b.addEventListener('click', function(){
+    api('/api/admin/promos', { json: { action: 'restore', id: Number(b.getAttribute('data-pm-restore')) } }).then(function(){ toast('Код відновлено', 'ok'); loadPromos(); }).catch(function(e){ toast(e.message, 'err'); });
+  }); });
+  $$('[data-pm-end]').forEach(function(b){ b.addEventListener('click', function(){
+    var id = b.getAttribute('data-pm-end');
+    if(!confirm('Завершити преміум для цього встановлення?')) return;
+    api('/api/admin/promos', { json: { action: 'end_premium', installId: id } }).then(function(){ toast('Преміум завершено', 'ok'); loadPromos(); }).catch(function(e){ toast(e.message, 'err'); });
+  }); });
+  if(createdText) createdText.addEventListener('focus', function(){ createdText.select(); });
+}
+
 /* ================= ARCHIVE ================= */
 function loadArchive(){
   setLoading();
@@ -4301,7 +6081,135 @@ export default {
       const decision = accessDecision(access, installId, vc, vn, platform);
       decision.llmGateway = false;
       decision.searchGateway = false;
+      let premiumActive = false;
+      let premiumUntil = 0;
+      if (installId.length >= 6) {
+        try {
+          const ent = await getPremiumEntitlement(env, installId);
+          if (ent && ent.premiumUntil > Date.now()) {
+            premiumActive = true;
+            premiumUntil = ent.premiumUntil;
+          }
+        } catch { /* entitlement lookup must never break /api/config */ }
+      }
+      decision.premiumActive = premiumActive;
+      decision.premiumUntil = premiumUntil;
       return json(decision);
+    }
+
+    if (path === '/api/promo/redeem' && request.method === 'POST') {
+      if (checkToken(request, env, 'x-stats-token', 'token') !== 'ok') return json({ error: 'unauthorized' }, 401);
+      let body;
+      try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
+      const installId = str(body && (body.installId || body.install_id), 80).trim();
+      if (installId.length < 6) return json({ error: 'Не вдалося визначити встановлення. Перезапустіть застосунок.', code: 'install_required' }, 400);
+      const norm = canonicalPromoNorm(body && body.code);
+      if (!norm) return json({ error: 'Введіть коректний промокод.', code: 'invalid_code' }, 400);
+      const access = await loadAccessControl(env);
+      const gateBlock = serverAccessBlock(
+        access, installId,
+        (body && (body.vc || body.versionCode)) || '',
+        (body && (body.vn || body.versionName)) || '',
+        'android'
+      );
+      if (gateBlock) return json({ error: gateBlock.message, code: gateBlock.code, blocked: true }, 403);
+      const now = Date.now();
+      const promo = await getPromoByNorm(env, norm);
+      if (!promo) return json({ error: 'Промокод не знайдено. Перевірте код.', code: 'not_found' }, 404);
+      if (promo.revoked) return json({ error: 'Цей промокод скасовано.', code: 'revoked' }, 410);
+      if (promo.usedBy) {
+        if (promo.usedBy !== installId) return json({ error: 'Цей промокод уже використано.', code: 'used' }, 409);
+        const ent = await getPremiumEntitlement(env, installId);
+        if (ent && ent.premiumUntil > now && ent.codeNorm === norm) {
+          return json({
+            ok: true, already: true, premiumActive: true, premiumUntil: ent.premiumUntil,
+            durationDays: promo.durationDays, daysLeft: Math.max(1, Math.ceil((ent.premiumUntil - now) / 86400000))
+          });
+        }
+        return json({ error: 'Цей промокод уже використано.', code: 'used' }, 409);
+      }
+      const claimed = await claimPromoCode(env, norm, installId, now);
+      if (!claimed) return json({ error: 'Цей промокод уже використано.', code: 'used' }, 409);
+      const grant = await grantPremiumDays(env, installId, promo.durationDays, norm, now);
+      await logAction(env, 'promo_redeem', '#' + promo.id, 'install ' + installId.slice(0, 12) + ' · ' + promo.durationDays + ' дн.');
+      return json({
+        ok: true, already: false, premiumActive: true, premiumUntil: grant.premiumUntil,
+        durationDays: promo.durationDays, extended: !!grant.extended,
+        daysLeft: Math.max(1, Math.ceil((grant.premiumUntil - now) / 86400000))
+      });
+    }
+
+    if (path === '/api/premium/solve' && request.method === 'POST') {
+      if (checkToken(request, env, 'x-stats-token', 'token') !== 'ok') {
+        return json({ error: { message: 'unauthorized', code: 'unauthorized' } }, 401);
+      }
+      let body;
+      try { body = await request.json(); } catch { return json({ error: { message: 'invalid json', code: 'invalid_json' } }, 400); }
+      const installId = str((body && (body.installId || body.install_id)) || request.headers.get('X-Solver-Install-Id'), 80).trim();
+      if (installId.length < 6) {
+        return json({ error: { message: 'Не вдалося визначити встановлення.', code: 'install_required' } }, 400);
+      }
+      const access = await loadAccessControl(env);
+      const gateBlock = serverAccessBlock(
+        access, installId,
+        (body && (body.versionCode || body.vc)) || request.headers.get('X-Solver-Version-Code') || '',
+        (body && (body.versionName || body.vn)) || request.headers.get('X-Solver-App-Version') || '',
+        'android'
+      );
+      if (gateBlock) return json({ error: { message: gateBlock.message, code: gateBlock.code } }, 403);
+      if (!(await isPremiumActiveFor(env, installId, Date.now()))) {
+        return json({ error: { message: 'Преміум-доступ неактивний. Активуйте промокод у Налаштуваннях → «Свій API-ключ».', code: 'premium_required' } }, 403);
+      }
+      if (!body || !Array.isArray(body.messages) || !body.messages.length) {
+        return json({ error: { message: 'messages required', code: 'bad_request' } }, 400);
+      }
+      if (body.messages.length > 40) {
+        return json({ error: { message: 'too many messages', code: 'bad_request' } }, 400);
+      }
+      const promptBody = appendAndroidServerRules(body);
+      let routed;
+      try { routed = await routeLlm(env, promptBody, undefined, ctx); } catch { routed = null; }
+      if (!routed || routed.error || !routed.content) {
+        return json({ error: { message: (routed && routed.error) || 'Сервіс тимчасово недоступний. Спробуйте ще раз.', code: 'premium_unavailable' } }, 502);
+      }
+      let finalRouted = routed;
+      let rawContent = routed.content;
+      let usage = routed.usage || {};
+      let searched = false;
+      try {
+        const refined = await autoSearchRefine(env, promptBody, routed.content, ctx, {});
+        if (refined && refined.routed) {
+          finalRouted = refined.routed;
+          rawContent = refined.content;
+          usage = accUsage(usage, refined.routed.usage);
+          searched = true;
+        }
+      } catch { /* search refinement must never break solving */ }
+      let contentOut = normalizeAndroidLlmContent(rawContent);
+      if (searched) {
+        try {
+          const o = JSON.parse(contentOut);
+          if (o && typeof o === 'object') {
+            o.needs_search = false;
+            if (typeof o.search_query === 'string') o.search_query = '';
+            contentOut = JSON.stringify(o);
+          }
+        } catch { /* keep normalized content as is */ }
+      }
+      const u = usage || {};
+      const promptTokens = u.prompt_tokens || 0;
+      const completionTokens = u.completion_tokens || 0;
+      const totalTokens = u.total_tokens || (promptTokens + completionTokens);
+      // Never expose provider/model/key details: premium answers look like a
+      // plain OpenAI-compatible completion.
+      return json({
+        id: 'solver-' + Date.now().toString(36),
+        object: 'chat.completion',
+        created: Math.floor(Date.now() / 1000),
+        model: 'solver-premium',
+        choices: [{ index: 0, message: { role: 'assistant', content: contentOut }, finish_reason: finalRouted.finish || 'stop' }],
+        usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: totalTokens }
+      });
     }
 
     if (path === '/api/update' && request.method === 'GET') {
@@ -4515,6 +6423,97 @@ export default {
         if (result.error) return json({ error: result.error }, 400);
         try { result.accessControl = await loadAccessControl(env, true); } catch { /* ignore */ }
         return json(result);
+      }
+
+      if (path === '/api/admin/promos' && request.method === 'GET') {
+        const codes = await listPromoCodes(env);
+        const now = Date.now();
+        const entitlements = (await listPremiumEntitlements(env)).map(e => ({ ...e, active: e.premiumUntil > now }));
+        return json({
+          codes,
+          entitlements,
+          stats: {
+            total: codes.length,
+            unused: codes.filter(c => !c.usedBy && !c.revoked).length,
+            used: codes.filter(c => !!c.usedBy).length,
+            revoked: codes.filter(c => c.revoked).length,
+            activePremium: entitlements.filter(e => e.active).length
+          }
+        });
+      }
+
+      if (path === '/api/admin/promos' && request.method === 'POST') {
+        let body;
+        try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
+        const action = str(body && body.action, 30);
+        const days = promoDays(body && body.durationDays);
+        const label = str(body && body.label, 80).trim();
+        const source = str(body && body.source, 40).trim() || (action === 'import' ? 'import' : 'admin');
+        if (action === 'generate') {
+          const count = Math.min(PROMO_MAX_GENERATE, Math.max(1, parseInt(body && body.count, 10) || 1));
+          const created = [];
+          let attempts = 0;
+          while (created.length < count && attempts < count * 5 + 20) {
+            attempts++;
+            const norm = randomPromoCodeNorm();
+            const res = await insertPromoCode(env, { norm, label, source, durationDays: days });
+            if (res && res.row) created.push(res.row);
+          }
+          if (!created.length) return json({ error: 'Не вдалося створити промокоди' }, 500);
+          await logAction(env, 'generate_promo_codes', created.length + ' шт.', (label ? label + ' · ' : '') + days + ' дн.');
+          return json({ ok: true, created, days });
+        }
+        if (action === 'import') {
+          const raw = Array.isArray(body && body.codes)
+            ? body.codes.map(String).join('\n')
+            : String((body && (body.codes || body.text)) || '');
+          const tokens = raw.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+          if (!tokens.length) return json({ error: 'Вставте один або кілька промокодів' }, 400);
+          if (tokens.length > PROMO_MAX_IMPORT) return json({ error: 'Забагато кодів за раз (максимум ' + PROMO_MAX_IMPORT + ')' }, 400);
+          const created = [];
+          const duplicates = [];
+          const invalid = [];
+          const seen = new Set();
+          for (const t of tokens) {
+            const norm = canonicalPromoNorm(t);
+            if (!norm) { invalid.push(str(t, 40)); continue; }
+            if (seen.has(norm)) { duplicates.push(formatPromoCode(norm)); continue; }
+            seen.add(norm);
+            const res = await insertPromoCode(env, { norm, label, source: source || 'import', durationDays: days });
+            if (res && res.row) created.push(res.row);
+            else if (res && res.duplicate) duplicates.push(formatPromoCode(norm));
+            else invalid.push(formatPromoCode(norm));
+          }
+          await logAction(env, 'import_promo_codes', created.length + ' шт.', (label ? label + ' · ' : '') + days + ' дн. · дублікатів ' + duplicates.length);
+          return json({ ok: true, created, duplicates, invalid, days });
+        }
+        if (action === 'revoke' || action === 'restore') {
+          const revoked = action === 'revoke';
+          const promo = await getPromoById(env, body && body.id);
+          if (!promo) return json({ error: 'Промокод не знайдено' }, 404);
+          const ok = await setPromoRevoked(env, promo.id, revoked);
+          if (!ok) return json({ error: 'Промокод не знайдено' }, 404);
+          let ended = false;
+          if (revoked && promo.usedBy) {
+            const ent = await getPremiumEntitlement(env, promo.usedBy);
+            if (ent && ent.codeNorm === promo.codeNorm && ent.premiumUntil > Date.now()) {
+              await endPremiumEntitlement(env, promo.usedBy, Date.now());
+              ended = true;
+            }
+          }
+          await logAction(env, revoked ? 'revoke_promo_code' : 'restore_promo_code', '#' + promo.id, formatPromoCode(promo.codeNorm) + (ended ? ' · premium ended' : ''));
+          return json({ ok: true, revoked, ended });
+        }
+        if (action === 'end_premium') {
+          const installId = str(body && (body.installId || body.install_id), 80).trim();
+          if (installId.length < 6) return json({ error: 'Вкажіть install_id' }, 400);
+          const ent = await getPremiumEntitlement(env, installId);
+          if (!ent || ent.premiumUntil <= Date.now()) return json({ error: 'Активного преміуму не знайдено' }, 404);
+          await endPremiumEntitlement(env, installId, Date.now());
+          await logAction(env, 'end_premium', installId.slice(0, 12), 'premium ended');
+          return json({ ok: true });
+        }
+        return json({ error: 'unknown action' }, 400);
       }
 
       if (path === '/api/admin/archive' && request.method === 'GET') {

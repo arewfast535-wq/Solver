@@ -18,13 +18,17 @@ class AiException(message: String) : Exception(message)
  */
 object AiClient {
 
-    // Answers come only from the user's own provider key (BYOK). There is no
-    // shared server pool anymore, so nothing provider-related is bundled in
-    // the APK. "model" is a placeholder that postOwn replaces.
+    // Answers come from the user's own provider key (BYOK) or, when an active
+    // premium promo entitlement exists, from the entitlement-gated server
+    // route. Nothing provider-related is bundled in the APK. "model" is a
+    // placeholder that postOwn/postPremium replaces.
     private const val MODEL = "solver"
     // Multiple provider keys multiply the candidates; keep enough attempts to
     // reach other models/providers after every key of the selected model fails.
     private const val MAX_FALLBACK_ATTEMPTS = 36
+
+    private const val NO_ACCESS_MESSAGE =
+        "Додайте свій API-ключ у Налаштуваннях → «Свій API-ключ» або активуйте там промокод на преміум."
 
     private fun userAgent(): String = "Solver/${BuildConfig.VERSION_NAME} (Android)"
 
@@ -45,7 +49,8 @@ object AiClient {
     /**
      * Provider code of the last successful request for statistics:
      * 70 own Gemini, 71 own Groq, 72 own OpenRouter, 73 own DeepSeek,
-     * 74 own custom, 90 packet, 91 vaaya, 92 kado, 93 openrouter,
+     * 74 own custom, 75 premium server pool (active promo entitlement),
+     * 90 packet, 91 vaaya, 92 kado, 93 openrouter,
      * 94 vaaya gpt-oss, 95 dl.new, 96 gemini, 97 groq,
      * 98 nvidia, 99 openrouter, -1 unknown/scripted.
      */
@@ -102,7 +107,7 @@ object AiClient {
         includeImage: Boolean? = null
     ): AnalysisResult {
         if (!hasProviderKey()) {
-            throw AiException("Додайте свій API-ключ у Налаштуваннях → «Свій API-ключ».")
+            throw AiException(NO_ACCESS_MESSAGE)
         }
         val langName = if (languageCode == "en") "English" else "Ukrainian"
 
@@ -212,7 +217,7 @@ object AiClient {
     }
 
     private fun hasProviderKey(): Boolean =
-        SettingsStore.ownProviderConfig() != null
+        SettingsStore.ownProviderConfig() != null || SettingsStore.hasActivePremium()
 
     private class OwnKeyHttpException(
         val code: Int,
@@ -627,74 +632,183 @@ object AiClient {
             SettingsStore.ownModelPausedUntil(c.id, c.key, c.model) > now
 
     /**
-     * Solves through the user's own providers only. There is no server pool.
-     * If the selected model/key fails or hits a limit, the request is silently
-     * passed to the next key/model/provider that has a usable key. Only when
-     * nothing is available anymore does the user see a calm error.
+     * Premium server-pool call (active promo entitlement only). The request
+     * goes to the stats backend, which checks the install's entitlement and
+     * calls the owner's provider pool itself; provider/key details never
+     * reach the app. The response is a plain OpenAI-compatible completion.
+     */
+    private fun postPremium(bodyJson: String, budgetMs: Long = 90_000L): String {
+        val base = BuildConfig.STATS_URL.trim().trimEnd('/')
+        if (base.isBlank()) {
+            throw AiException("Преміум зараз недоступний. Спробуйте пізніше.")
+        }
+        val body = JSONObject(bodyJson)
+        body.remove("model")
+        val installId = SettingsStore.installId
+        body.put("installId", installId)
+        body.put("versionCode", BuildConfig.VERSION_CODE)
+        body.put("versionName", BuildConfig.VERSION_NAME)
+        val builder = Request.Builder()
+            .url(base + "/api/premium/solve")
+            .header("Content-Type", "application/json")
+            .header("User-Agent", userAgent())
+            .header("X-Solver-Install-Id", installId)
+            .header("X-Solver-Version-Code", BuildConfig.VERSION_CODE.toString())
+            .header("X-Solver-App-Version", BuildConfig.VERSION_NAME)
+            .post(body.toString().toRequestBody(jsonMedia))
+        val token = BuildConfig.STATS_TOKEN.trim()
+        if (token.isNotBlank()) builder.header("X-Stats-Token", token)
+        val call = ownHttp.newCall(builder.build())
+        try {
+            call.timeout().timeout(budgetMs.coerceIn(1000L, 110_000L), TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+        }
+        call.execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val errObj = try {
+                    if (text.trimStart().startsWith("{")) JSONObject(text).optJSONObject("error") else null
+                } catch (_: Exception) {
+                    null
+                }
+                val code = errObj?.optString("code", "").orEmpty()
+                val serverMessage = errObj?.optString("message", "").orEmpty()
+                when {
+                    response.code == 403 && code == "premium_required" -> {
+                        // Entitlement ended or was revoked server-side: stop routing here.
+                        SettingsStore.premiumUntilMs = 0L
+                        throw AiException(
+                            "Преміум-доступ неактивний. Активуйте новий промокод у Налаштуваннях → «Свій API-ключ»."
+                        )
+                    }
+                    response.code == 403 && serverMessage.isNotBlank() && serverMessage.length <= 240 -> {
+                        // Admin gate block (ban/outdated/kill switch); server text is user-facing.
+                        throw AiException(serverMessage)
+                    }
+                    response.code == 429 -> throw AiException("Забагато запитів. Спробуйте трохи пізніше.")
+                    else -> throw AiException("Сервіс тимчасово недоступний. Спробуйте ще раз.")
+                }
+            }
+            captureUsage(text)
+            val content = extractContent(text)
+            lastProviderCode = 75
+            return content
+        }
+    }
+
+    /**
+     * Answers through the user's own providers (BYOK). If the selected
+     * model/key fails or hits a limit, the request is silently passed to the
+     * next key/model/provider that has a usable key. With an active premium
+     * entitlement the server premium route is used when no own key is
+     * configured or as the final silent fallback. Only when nothing can
+     * answer does the user see a calm error.
      */
     private fun postChain(
         bodyJson: String,
         accept: (String) -> Boolean = { true }
     ): String {
         val primary = SettingsStore.ownProviderConfig()
-            ?: throw AiException(
-                "Додайте свій API-ключ: Налаштування → «Свій API-ключ». " +
-                    "Gemini, Groq і OpenRouter мають безкоштовні моделі."
+        val premiumActive = SettingsStore.hasActivePremium()
+        if (primary == null && !premiumActive) {
+            throw AiException(
+                "Додайте свій API-ключ: Налаштування → «Свій API-ключ» — " +
+                    "або активуйте там промокод на преміум. Gemini, Groq і OpenRouter мають безкоштовні моделі."
             )
-        val candidates = candidateList(primary)
-        if (candidates.isEmpty()) {
-            throw AiException("Не вдалося отримати відповідь: немає доступних моделей. Перевірте ключі в Налаштуваннях.")
         }
-        val now = System.currentTimeMillis()
-        val available = candidates.filter { !isCandidatePaused(it, now) }
-        if (available.isEmpty()) {
-            throw AiException("Усі доступні моделі тимчасово на паузі через ліміт. Спробуйте пізніше або додайте інший ключ.")
-        }
-        var attempts = 0
         var sawHttp = false
         var sawNetwork = false
-        val deadline = now + 90_000L
-        for (cfg in available) {
-            if (attempts >= MAX_FALLBACK_ATTEMPTS) break
-            if (System.currentTimeMillis() > deadline) break
-            if (isCandidatePaused(cfg, System.currentTimeMillis())) continue
-            attempts++
+        var ownIssue = ""
+        val startedAt = System.currentTimeMillis()
+        if (primary != null) {
+            val candidates = candidateList(primary)
+            if (candidates.isEmpty()) {
+                ownIssue = "no_models"
+            } else {
+                val now = System.currentTimeMillis()
+                val available = candidates.filter { !isCandidatePaused(it, now) }
+                if (available.isEmpty()) {
+                    ownIssue = "all_paused"
+                } else {
+                    var attempts = 0
+                    val deadline = now + 90_000L
+                    for (cfg in available) {
+                        if (attempts >= MAX_FALLBACK_ATTEMPTS) break
+                        if (System.currentTimeMillis() > deadline) break
+                        if (isCandidatePaused(cfg, System.currentTimeMillis())) continue
+                        attempts++
+                        try {
+                            paceRequests(250)
+                            val remainingMs = deadline - System.currentTimeMillis()
+                            if (remainingMs <= 500L) break
+                            val parsed = postOwn(cfg, bodyJson, remainingMs)
+                            if (!accept(parsed)) {
+                                sawHttp = true
+                                continue
+                            }
+                            SettingsStore.setOwnLastAnswerMs(cfg.id, cfg.model, System.currentTimeMillis())
+                            SettingsStore.clearOwnModelPause(cfg.id, cfg.key, cfg.model)
+                            SettingsStore.clearOwnKeyPause(cfg.id, cfg.key)
+                            return parsed
+                        } catch (e: AiException) {
+                            // Unparseable/empty upstream answer: try the next model.
+                            sawHttp = true
+                            continue
+                        } catch (e: OwnKeyHttpException) {
+                            sawHttp = true
+                            val t = System.currentTimeMillis()
+                            when (e.code) {
+                                429, 402 -> if (e.untilMs > t) {
+                                    SettingsStore.setOwnModelPausedUntil(cfg.id, cfg.key, cfg.model, e.untilMs)
+                                }
+                                401, 403 -> SettingsStore.setOwnKeyPausedUntil(cfg.id, cfg.key, t + 10 * 60 * 1000L)
+                                400, 404 -> SettingsStore.setOwnModelPausedUntil(cfg.id, cfg.key, cfg.model, t + 5 * 60 * 1000L)
+                                500, 502, 503, 504 -> SettingsStore.setOwnModelPausedUntil(cfg.id, cfg.key, cfg.model, t + 60_000L)
+                            }
+                            continue
+                        } catch (_: java.net.SocketTimeoutException) {
+                            sawNetwork = true
+                            continue
+                        } catch (_: Exception) {
+                            sawNetwork = true
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+
+        if (premiumActive) {
+            var premiumError: String? = null
             try {
                 paceRequests(250)
-                val remainingMs = deadline - System.currentTimeMillis()
-                if (remainingMs <= 500L) break
-                val parsed = postOwn(cfg, bodyJson, remainingMs)
-                if (!accept(parsed)) {
-                    sawHttp = true
-                    continue
-                }
-                SettingsStore.setOwnLastAnswerMs(cfg.id, cfg.model, System.currentTimeMillis())
-                SettingsStore.clearOwnModelPause(cfg.id, cfg.key, cfg.model)
-                SettingsStore.clearOwnKeyPause(cfg.id, cfg.key)
-                return parsed
+                val budget = (startedAt + 160_000L - System.currentTimeMillis()).coerceAtLeast(20_000L)
+                val parsed = postPremium(bodyJson, budget)
+                if (accept(parsed)) return parsed
+                sawHttp = true
+                premiumError = "Не вдалося отримати відповідь. Спробуйте ще раз."
             } catch (e: AiException) {
-                // Unparseable/empty upstream answer: try the next model.
                 sawHttp = true
-                continue
-            } catch (e: OwnKeyHttpException) {
-                sawHttp = true
-                val t = System.currentTimeMillis()
-                when (e.code) {
-                    429, 402 -> if (e.untilMs > t) {
-                        SettingsStore.setOwnModelPausedUntil(cfg.id, cfg.key, cfg.model, e.untilMs)
-                    }
-                    401, 403 -> SettingsStore.setOwnKeyPausedUntil(cfg.id, cfg.key, t + 10 * 60 * 1000L)
-                    400, 404 -> SettingsStore.setOwnModelPausedUntil(cfg.id, cfg.key, cfg.model, t + 5 * 60 * 1000L)
-                    500, 502, 503, 504 -> SettingsStore.setOwnModelPausedUntil(cfg.id, cfg.key, cfg.model, t + 60_000L)
-                }
-                continue
+                premiumError = e.message ?: "Сервіс тимчасово недоступний. Спробуйте ще раз."
             } catch (_: java.net.SocketTimeoutException) {
                 sawNetwork = true
-                continue
             } catch (_: Exception) {
                 sawNetwork = true
-                continue
             }
+            if (primary == null) {
+                if (premiumError != null) throw AiException(premiumError)
+                if (sawNetwork && !sawHttp) {
+                    throw AiException("Немає з'єднання із сервером. Перевірте інтернет і спробуйте ще раз.")
+                }
+                throw AiException("Сервіс тимчасово недоступний. Спробуйте ще раз.")
+            }
+        }
+
+        if (ownIssue == "no_models") {
+            throw AiException("Не вдалося отримати відповідь: немає доступних моделей. Перевірте ключі в Налаштуваннях.")
+        }
+        if (ownIssue == "all_paused") {
+            throw AiException("Усі доступні моделі тимчасово на паузі через ліміт. Спробуйте пізніше або додайте інший ключ.")
         }
         if (!sawHttp && sawNetwork) {
             throw AiException("Немає з'єднання з провайдером. Перевірте інтернет і спробуйте ще раз.")
@@ -757,7 +871,7 @@ object AiClient {
         languageCode: String,
         onUpdate: (letter: String, question: String) -> Unit
     ): VideoResult {
-        if (!hasProviderKey()) throw AiException("Додайте свій API-ключ у Налаштуваннях → «Свій API-ключ».")
+        if (!hasProviderKey()) throw AiException(NO_ACCESS_MESSAGE)
         val langName = if (languageCode == "en") "English" else "Ukrainian"
 
         val out = ByteArrayOutputStream()
@@ -828,7 +942,7 @@ object AiClient {
         languageCode: String,
         mode: AssistMode = AssistMode.FAST
     ): VideoResult {
-        if (!hasProviderKey()) throw AiException("Додайте свій API-ключ у Налаштуваннях → «Свій API-ключ».")
+        if (!hasProviderKey()) throw AiException(NO_ACCESS_MESSAGE)
         val langName = if (languageCode == "en") "English" else "Ukrainian"
         val system = "You are an expert Ukrainian school tutor and precise quiz solver. The user gives you a quiz question as text. " +
             "Output ONLY one valid JSON object, no markdown, with \"solution\" FIRST: " +

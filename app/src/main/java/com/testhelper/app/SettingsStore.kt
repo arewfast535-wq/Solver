@@ -293,7 +293,7 @@ object SettingsStore {
     fun addOwnKeys(provider: String, raw: String): Int {
         val parts = raw.split('\n', ',', ';')
             .map { it.trim() }
-            .filter { it.length >= 8 }
+            .filter { it.length >= 8 && !PromoClient.looksLikePromoCode(it) }
         if (parts.isEmpty()) return 0
         val current = ownKeys(provider).toMutableList()
         var added = 0
@@ -364,6 +364,20 @@ object SettingsStore {
     }
 
     fun hasOwnProvider(): Boolean = ownProviderConfig() != null
+
+    // --- Premium promo access (one-time code, server-enforced entitlement) ---
+
+    /**
+     * Cached premium expiry (epoch ms) for this install. Written after promo
+     * redemption and refreshed from `/api/config`; the server stays the source
+     * of truth and enforces the entitlement on every premium solve.
+     */
+    var premiumUntilMs: Long
+        get() = prefsCache.getLong("premium_until_ms", 0L)
+        set(value) = prefsCache.edit().putLong("premium_until_ms", value.coerceAtLeast(0L)).apply()
+
+    fun hasActivePremium(nowMs: Long = System.currentTimeMillis()): Boolean =
+        premiumUntilMs > nowMs
 
     // --- Local free-quota tracking (per provider, per provider-local day) ---
 

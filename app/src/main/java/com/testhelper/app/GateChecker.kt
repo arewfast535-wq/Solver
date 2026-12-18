@@ -29,7 +29,9 @@ object GateChecker {
         val tgChannelUrl: String = "",
         val title: String = "",
         val showTelegram: Boolean = true,
-        val allowLater: Boolean = false
+        val allowLater: Boolean = false,
+        val premiumActive: Boolean = false,
+        val premiumUntil: Long = 0L
     )
 
     private const val PREFS = "gate_checker"
@@ -68,7 +70,9 @@ object GateChecker {
                     tgChannelUrl = prefs.getString("tg_channel_url", "") ?: "",
                     title = prefs.getString("title", "") ?: "",
                     showTelegram = prefs.getBoolean("show_telegram", true),
-                    allowLater = prefs.getBoolean("allow_later", false)
+                    allowLater = prefs.getBoolean("allow_later", false),
+                    premiumActive = SettingsStore.hasActivePremium(),
+                    premiumUntil = SettingsStore.premiumUntilMs
                 )
             )
         } catch (_: Exception) {
@@ -109,6 +113,15 @@ object GateChecker {
                     val body = response.body?.string().orEmpty()
                     if (response.isSuccessful && body.isNotBlank()) {
                         val root = JSONObject(body)
+                        val premiumUntil = if (root.has("premiumUntil")) {
+                            root.optLong("premiumUntil", 0L)
+                        } else {
+                            // Older backend without premium fields: keep the local cache.
+                            SettingsStore.premiumUntilMs
+                        }
+                        if (root.has("premiumUntil")) {
+                            SettingsStore.premiumUntilMs = premiumUntil
+                        }
                         decision = Decision(
                             blocked = root.optBoolean("blocked", false),
                             code = root.optString("code", ""),
@@ -118,7 +131,9 @@ object GateChecker {
                             tgChannelUrl = root.optString("tgChannelUrl", ""),
                             title = root.optString("title", ""),
                             showTelegram = root.optBoolean("showTelegram", true),
-                            allowLater = root.optBoolean("allowLater", false)
+                            allowLater = root.optBoolean("allowLater", false),
+                            premiumActive = premiumUntil > System.currentTimeMillis(),
+                            premiumUntil = premiumUntil
                         )
                     }
                 }

@@ -317,6 +317,7 @@ private fun HelperScreen() {
     var updateBanner by remember { mutableStateOf<UpdateChecker.Info?>(null) }
     var updateAutoStart by remember { mutableStateOf(false) }
     var gateDecision by remember { mutableStateOf(GateChecker.cachedDecision(context)) }
+    var premiumUntilMs by remember { mutableStateOf(SettingsStore.premiumUntilMs) }
     var autostartAllowed by remember { mutableStateOf(isAutostartAllowed(context)) }
 
     val brand = Build.MANUFACTURER.lowercase()
@@ -340,6 +341,7 @@ private fun HelperScreen() {
         history = SettingsStore.loadHistory()
         statsLaunches = SettingsStore.launchCount
         statsAnswers = SettingsStore.answerCount
+        premiumUntilMs = SettingsStore.premiumUntilMs
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -367,6 +369,7 @@ private fun HelperScreen() {
                 // must take effect without a cold restart.
                 GateChecker.checkAsync(context, force = true) { decision ->
                     gateDecision = decision
+                    premiumUntilMs = SettingsStore.premiumUntilMs
                 }
             }
         }
@@ -451,9 +454,9 @@ private fun HelperScreen() {
     }
 
     fun launchAssistant() {
-        if (!SettingsStore.hasOwnProvider()) {
+        if (!SettingsStore.hasOwnProvider() && !SettingsStore.hasActivePremium()) {
             screen = AppScreen.OWN_KEY
-            Toast.makeText(context, "Спочатку додайте свій API-ключ", Toast.LENGTH_LONG).show()
+            Toast.makeText(context, "Спочатку додайте API-ключ або активуйте промокод", Toast.LENGTH_LONG).show()
             return
         }
         if (!Settings.canDrawOverlays(context)) {
@@ -655,6 +658,7 @@ private fun HelperScreen() {
         updateBanner = UpdateChecker.bannerInfo(context)
         GateChecker.checkAsync(context) { decision ->
             gateDecision = decision
+            premiumUntilMs = SettingsStore.premiumUntilMs
         }
     }
 
@@ -814,6 +818,7 @@ private fun HelperScreen() {
                         onOverlayClick = { openOverlaySettings(context) },
                         onBatteryClick = { showOemHint = true },
                         onOpenOwnKey = { screen = AppScreen.OWN_KEY },
+                        premiumUntilMs = premiumUntilMs,
                         updateBanner = updateBanner,
                         onUpdateOpen = {
                             updateBanner?.let {
@@ -876,9 +881,11 @@ private fun HelperScreen() {
                         onModeChange = { prepMode = it }
                     )
                     AppScreen.OWN_KEY -> OwnKeyScreen(
-                        onBack = { screen = AppScreen.SETTINGS }
+                        onBack = { screen = AppScreen.SETTINGS },
+                        onPremiumChanged = { premiumUntilMs = it }
                     )
                     AppScreen.SETTINGS -> SettingsScreen(
+                        premiumUntilMs = premiumUntilMs,
                         themeMode = themeMode,
                         onThemeMode = { setThemeMode(it) },
                         bubbleDp = bubbleDp,
@@ -1256,6 +1263,7 @@ private fun HomeScreen(
     onOverlayClick: () -> Unit,
     onBatteryClick: () -> Unit,
     onOpenOwnKey: () -> Unit = {},
+    premiumUntilMs: Long = SettingsStore.premiumUntilMs,
     updateBanner: UpdateChecker.Info? = null,
     onUpdateOpen: () -> Unit = {},
     onUpdateAction: () -> Unit = {},
@@ -1323,11 +1331,12 @@ private fun HomeScreen(
             }
         }
 
-        // BYOK is the only way Solver answers now: keep the key card visible
-        // until a usable key exists, then collapse it into a quiet status row.
+        // Own API key and premium promo access are the two ways Solver can
+        // answer. Keep the setup card visible only until at least one works.
         val ownCfg = SettingsStore.ownProviderConfig()
         val ownPreset = OwnProviders.byId(SettingsStore.ownProvider)
-        if (ownCfg == null) {
+        val premiumActive = premiumUntilMs > System.currentTimeMillis()
+        if (ownCfg == null && !premiumActive) {
             Box(
                 Modifier
                     .fillMaxWidth()
@@ -1339,10 +1348,16 @@ private fun HomeScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Додайте свій API-ключ", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
                     Text(
-                        "Solver відповідає лише через ваш ключ. Gemini, Groq і OpenRouter мають безкоштовні моделі — налаштування займає пару хвилин.",
+                        "Solver відповідає через ваш API-ключ або промокод на преміум. Gemini, Groq і OpenRouter мають безкоштовні моделі — налаштування займає пару хвилин.",
                         fontSize = 12.sp,
                         lineHeight = 16.sp,
                         color = p.body
+                    )
+                    Text(
+                        "Промокод вставляється в те саме поле, що й ключ.",
+                        fontSize = 11.5.sp,
+                        lineHeight = 15.sp,
+                        color = p.muted
                     )
                     Button(
                         onClick = onOpenOwnKey,
@@ -1372,16 +1387,37 @@ private fun HomeScreen(
                 )
                 Spacer(Modifier.width(9.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    Text("Ключ активний", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
-                    Text(
-                        ownPreset.label + " · " + ownCfg.model,
-                        fontSize = 11.sp,
-                        color = p.muted,
-                        maxLines = 1
-                    )
+                    if (ownCfg != null) {
+                        Text("Ключ активний", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
+                        Text(
+                            ownPreset.label + " · " + ownCfg.model,
+                            fontSize = 11.sp,
+                            color = p.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (premiumActive) {
+                            Text(
+                                "Плюс преміум до " + PromoClient.formatUntil(premiumUntilMs),
+                                fontSize = 11.sp,
+                                color = ReadyGreen,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    } else {
+                        Text("Преміум активний", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
+                        Text(
+                            "Діє до " + PromoClient.formatUntil(premiumUntilMs) + " · без власного ключа",
+                            fontSize = 11.sp,
+                            color = p.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 TextButton(onClick = onOpenOwnKey) {
-                    Text("Змінити", fontSize = 12.5.sp, color = Coral)
+                    Text(if (ownCfg != null) "Змінити" else "Деталі", fontSize = 12.5.sp, color = Coral)
                 }
             }
         }
@@ -2112,6 +2148,7 @@ private fun ModeCard(item: AssistMode, selected: Boolean, modifier: Modifier, on
 
 @Composable
 private fun SettingsScreen(
+    premiumUntilMs: Long = SettingsStore.premiumUntilMs,
     themeMode: String,
     onThemeMode: (String) -> Unit,
     bubbleDp: Float,
@@ -2144,10 +2181,16 @@ private fun SettingsScreen(
     val ownPreset = OwnProviders.byId(SettingsStore.ownProvider)
     val ownCfg = SettingsStore.ownProviderConfig()
     val ownKeyCount = SettingsStore.ownKeys(ownPreset.id).size
-    val ownSummary = if (ownCfg != null) {
-        ownPreset.label + " · " + ownCfg.model + (if (ownKeyCount > 1) " · ключів: $ownKeyCount" else "")
-    } else {
-        ownPreset.label + " · ключ не додано"
+    val premiumActive = premiumUntilMs > System.currentTimeMillis()
+    val premiumLine = if (premiumActive) "Преміум до " + PromoClient.formatUntil(premiumUntilMs) else ""
+    val ownSummary = when {
+        ownCfg != null && premiumActive ->
+            ownPreset.label + " · " + ownCfg.model +
+                (if (ownKeyCount > 1) " · ключів: $ownKeyCount" else "") + " · " + premiumLine
+        ownCfg != null ->
+            ownPreset.label + " · " + ownCfg.model + (if (ownKeyCount > 1) " · ключів: $ownKeyCount" else "")
+        premiumActive -> premiumLine
+        else -> ownPreset.label + " · ключ не додано"
     }
     ScreenColumn {
         Text("Налаштування", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
@@ -2311,10 +2354,10 @@ private fun SettingsScreen(
                 ownSummary,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = if (ownCfg != null) ReadyGreen else p.coralDeep
+                color = if (ownCfg != null || premiumActive) ReadyGreen else p.coralDeep
             )
             Text(
-                "Solver відповідає лише через ваш ключ. Gemini, Groq і OpenRouter мають безкоштовні моделі — ключ створюється за кілька хвилин. Ключ зберігається тільки на цьому телефоні.",
+                "Solver відповідає через ваш API-ключ або промокод на преміум. Gemini, Groq і OpenRouter мають безкоштовні моделі — ключ створюється за кілька хвилин. Ключі й промокоди активуються в одному розділі; ключ зберігається тільки на цьому телефоні.",
                 fontSize = 12.sp,
                 lineHeight = 17.sp,
                 color = p.muted
@@ -2325,7 +2368,15 @@ private fun SettingsScreen(
                 shape = RoundedCornerShape(15.dp),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Coral)
             ) {
-                Text(if (ownCfg != null) "Модель і ключ" else "Додати ключ", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    when {
+                        ownCfg != null -> "Модель і ключ"
+                        premiumActive -> "Преміум і ключ"
+                        else -> "Додати ключ"
+                    },
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
 
@@ -2368,7 +2419,10 @@ private fun SettingsScreen(
 }
 
 @Composable
-private fun OwnKeyScreen(onBack: () -> Unit) {
+private fun OwnKeyScreen(
+    onBack: () -> Unit,
+    onPremiumChanged: (Long) -> Unit = {}
+) {
     val p = LocalPalette.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2383,6 +2437,10 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
     var expandedModel by remember(provider) { mutableStateOf<String?>(null) }
     var quotaMessage by remember { mutableStateOf("") }
     var quotaBusy by remember { mutableStateOf(false) }
+    var premiumUntil by remember { mutableStateOf(SettingsStore.premiumUntilMs) }
+    var promoBusy by remember { mutableStateOf(false) }
+    var promoMessage by remember { mutableStateOf("") }
+    var promoOk by remember { mutableStateOf(false) }
     var clockTick by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -2410,6 +2468,28 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
         checkMessage = ""
     }
 
+    fun redeemPromo(raw: String) {
+        if (promoBusy) return
+        promoBusy = true
+        promoMessage = ""
+        promoOk = false
+        checkMessage = ""
+        quotaMessage = ""
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { PromoClient.redeem(raw) }
+            promoBusy = false
+            promoOk = res.ok
+            promoMessage = res.message
+            if (res.ok) {
+                newKey = ""
+                val until = if (res.premiumUntil > 0L) res.premiumUntil else SettingsStore.premiumUntilMs
+                premiumUntil = until
+                onPremiumChanged(until)
+                GateChecker.checkAsync(context, force = true) { _ -> }
+            }
+        }
+    }
+
     ScreenColumn {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
@@ -2435,17 +2515,36 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
             }
         }
 
+        val premiumIsActive = premiumUntil > clockTick
         InfoCard {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     Modifier
                         .size(30.dp)
                         .clip(CircleShape)
-                        .background(if (cfgNow != null) ReadyGreen.copy(alpha = 0.14f) else p.coralSoft),
+                        .background(
+                            when {
+                                cfgNow != null -> ReadyGreen.copy(alpha = 0.14f)
+                                premiumIsActive -> p.soft
+                                else -> p.coralSoft
+                            }
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(if (cfgNow != null) "✓" else "!", fontSize = 15.sp, fontWeight = FontWeight.Bold,
-                        color = if (cfgNow != null) ReadyGreen else p.coralDeep)
+                    Text(
+                        when {
+                            cfgNow != null -> "✓"
+                            premiumIsActive -> "•"
+                            else -> "!"
+                        },
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = when {
+                            cfgNow != null -> ReadyGreen
+                            premiumIsActive -> p.muted
+                            else -> p.coralDeep
+                        }
+                    )
                 }
                 Spacer(Modifier.width(10.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -2453,6 +2552,7 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                         when {
                             cfgNow != null && keys.size > 1 -> "Ключі додані (${keys.size}) · можна користуватися"
                             cfgNow != null -> "Ключ додано · можна користуватися"
+                            premiumIsActive -> "Власний ключ не додано"
                             else -> "Ключ ще не додано"
                         },
                         fontSize = 13.5.sp,
@@ -2460,11 +2560,60 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                         color = p.ink
                     )
                     Text(
-                        if (cfgNow != null) preset.label + " · " + cfgNow.model + " · ключів: ${keys.size}" else "Виберіть провайдера й вставте ключ нижче",
+                        when {
+                            cfgNow != null -> preset.label + " · " + cfgNow.model + " · ключів: ${keys.size}"
+                            premiumIsActive -> "Можна додати ключ нижче — він працюватиме першим"
+                            else -> "Виберіть провайдера й вставте ключ нижче"
+                        },
                         fontSize = 11.5.sp,
                         color = p.muted
                     )
                 }
+            }
+            HorizontalDivider(color = p.stroke)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(if (premiumIsActive) ReadyGreen.copy(alpha = 0.14f) else p.soft),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        if (premiumIsActive) "✓" else "◇",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (premiumIsActive) ReadyGreen else p.muted
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        if (premiumIsActive) "Преміум активний" else "Промокод на преміум",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = p.ink
+                    )
+                    Text(
+                        if (premiumIsActive) {
+                            "Діє до " + PromoClient.formatUntil(premiumUntil) + " за київським часом · залишилось " +
+                                PromoClient.remainingText(premiumUntil, clockTick)
+                        } else {
+                            "Вставте промокод SOLVER-… у поле «Ключ або промокод» нижче — він активує преміум."
+                        },
+                        fontSize = 11.5.sp,
+                        lineHeight = 15.sp,
+                        color = if (premiumIsActive) ReadyGreen else p.muted
+                    )
+                }
+            }
+            if (promoMessage.isNotBlank()) {
+                Text(
+                    promoMessage,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (promoOk) ReadyGreen else p.coralDeep
+                )
             }
         }
 
@@ -2816,10 +2965,13 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
             }
             OutlinedTextField(
                 value = newKey,
-                onValueChange = { newKey = it },
+                onValueChange = {
+                    newKey = it
+                    promoMessage = ""
+                },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("Додати ключ", fontSize = 13.sp) },
-                placeholder = { Text("Вставте ключ; можна кілька через новий рядок або кому", fontSize = 12.5.sp) },
+                label = { Text("Ключ або промокод", fontSize = 13.sp) },
+                placeholder = { Text("Вставте API-ключ (можна кілька) або промокод SOLVER-…", fontSize = 12.5.sp) },
                 singleLine = false,
                 maxLines = 4,
                 visualTransformation = if (showNewKey) VisualTransformation.None else PasswordVisualTransformation(),
@@ -2844,21 +2996,43 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                 Spacer(Modifier.weight(1f))
                 Text("Зберігається автоматично", fontSize = 10.5.sp, color = p.faint)
             }
+            val promoInput = PromoClient.looksLikePromoCode(newKey)
             Button(
                 onClick = {
-                    val added = SettingsStore.addOwnKeys(provider, newKey)
-                    keys = SettingsStore.ownKeys(provider)
-                    newKey = ""
-                    checkMessage = if (added > 0) "Додано ключів: $added" else "Не додано: ключ уже є або закороткий (мінімум 8 символів)"
-                    quotaMessage = ""
-                    liveQuota = null
+                    if (PromoClient.looksLikePromoCode(newKey)) {
+                        redeemPromo(newKey)
+                    } else {
+                        val added = SettingsStore.addOwnKeys(provider, newKey)
+                        keys = SettingsStore.ownKeys(provider)
+                        newKey = ""
+                        checkMessage = if (added > 0) "Додано ключів: $added" else "Не додано: ключ уже є або закороткий (мінімум 8 символів)"
+                        promoMessage = ""
+                        quotaMessage = ""
+                        liveQuota = null
+                    }
                 },
-                enabled = newKey.isNotBlank(),
+                enabled = newKey.isNotBlank() && !promoBusy,
                 modifier = Modifier.fillMaxWidth().height(46.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
             ) {
-                Text("Додати ключ", fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    when {
+                        promoBusy -> "Активую…"
+                        promoInput -> "Активувати промокод"
+                        else -> "Додати ключ"
+                    },
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            if (promoMessage.isNotBlank()) {
+                Text(
+                    promoMessage,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (promoOk) ReadyGreen else p.coralDeep
+                )
             }
             if (OwnProviders.isCustom(provider)) {
                 OutlinedTextField(
@@ -2888,6 +3062,10 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
             }
             Button(
                 onClick = {
+                    if (PromoClient.looksLikePromoCode(newKey)) {
+                        redeemPromo(newKey)
+                        return@Button
+                    }
                     if (newKey.isNotBlank()) {
                         SettingsStore.addOwnKeys(provider, newKey)
                         keys = SettingsStore.ownKeys(provider)
@@ -2946,6 +3124,8 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                 "• Ключі зберігаються лише на цьому телефоні й не надсилаються на сервер Solver.\n" +
                     "• Запити йдуть напряму до вашого провайдера — витрати й ліміти ваші.\n" +
                     "• Якщо модель або ключ не працює чи вичерпав ліміт, Solver тихо пробує наступний ключ, іншу модель або інший налаштований провайдер.\n" +
+                    "• Промокод на преміум вставляється в те саме поле, що й ключ: він активує відповіді через сервер Solver без власного ключа.\n" +
+                    "• З активним промокодом і власним ключем Solver спершу пробує ваш ключ, а преміум використовує як запасний варіант.\n" +
                     "• Повідомлення про помилку з'являється лише коли всі доступні моделі перестали відповідати.\n" +
                     "• Безкоштовні ключі: Google AI Studio (Gemini), Groq Console, OpenRouter (моделі з «free»).",
                 fontSize = 12.5.sp,
