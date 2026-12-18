@@ -48,7 +48,7 @@ function validInstallId(id) {
 }
 
 // Canonical telemetry/access version for the iOS userscript. New scripts send
-// `version: "0.7.0"`; old scripts did not send a version and are grouped as
+// `version: "0.9.1"`; old scripts did not send a version and are grouped as
 // `ios-script` (the row the owner can block to force an update).
 function scriptVersionTag(raw) {
   const s = String(raw || '').trim().toLowerCase().replace(/[^0-9a-z._-]/g, '').slice(0, 20);
@@ -217,9 +217,9 @@ export default {
     // user's own key. Old installed scripts get a clear update message.
     if (path.endsWith('/solve')) {
       return json({
-        error: 'Solver тепер працює на вашому власному API-ключі. Оновіть скрипт Solver до версії 0.9.0 у Userscripts.',
+        error: 'Solver тепер працює на вашому власному API-ключі. Оновіть скрипт Solver до версії 0.9.1 у Userscripts.',
         code: 'own_key_required',
-        version: '0.9.0'
+        version: '0.9.1'
       }, 410);
     }
 

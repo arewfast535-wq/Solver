@@ -31,8 +31,8 @@ android {
         applicationId = "com.testhelper.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "2.1.1"
+        versionCode = 12
+        versionName = "2.1.2"
 
         buildConfigField("boolean", "VIDEO_SECTION", "true")
         buildConfigField(

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.9.0
+// @version      0.9.1
 // @description  Плаваюча кнопка на сторінці тесту: читає питання і варіанти зі сторінки та показує літеру правильної відповіді. Працює на вашому API-ключі.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -26,7 +26,7 @@
   var SOLVER_TOKEN = '';
   // Має збігатися з @version у шапці: сервер показує цю версію в адмінці й
   // може заблокувати старі скрипти, вимагаючи перевстановити актуальний.
-  var SCRIPT_VERSION = '0.9.0';
+  var SCRIPT_VERSION = '0.9.1';
 
   // Anonymous usage statistics (same dashboard as Android): a random install
   // id kept in localStorage, install/daily-open pings. No question contents
@@ -592,30 +592,16 @@
   var PRESETS = {
     gemini: {
       url: 'https://generativelanguage.googleapis.com/v1beta/openai',
-      model: 'gemini-3.8-flash',
+      model: 'gemini-3.5-flash-lite',
       label: 'Ключ Google Gemini',
       keyUrl: 'https://aistudio.google.com/apikey',
       resetTz: 'America/Los_Angeles',
       quotaNote: 'Google показує точні ліміти для вашого проєкту в AI Studio — вони можуть відрізнятися від орієнтовних. Ліміт діє на проєкт, а не на окремий ключ.',
       models: [
         {
-          id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash',
-          note: 'Найрозумніша Flash · найкраща для скріншотів',
-          details: 'Флагманська Flash-модель Google 2026 року. Найкраще серед Gemini розуміє скріншоти тестів: формули, дроби, степені, таблиці й український текст. Сильна в математиці, мові й логіці. На безкоштовному плані має найменший денний ліміт серед Gemini, тому це вибір для точності, а не для довгого тесту.',
-          vision: true, speed: 'Середня (~2–5 с)', dailyLimit: 0,
-          limitLabel: '≈ 20–500 питань/день залежно від проєкту'
-        },
-        {
-          id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash',
-          note: 'Попередня Flash · швидка й стабільна',
-          details: 'Попереднє покоління Flash-моделі. Майже така сама точна на скріншотах, як 3.8 Flash, але трохи швидша й стабільніша на простих тестах. Гарний запасний варіант, якщо 3.8 Flash вичерпала денний ліміт або недоступна на ключі.',
-          vision: true, speed: 'Середня (~2–5 с)', dailyLimit: 0,
-          limitLabel: '≈ 20–500 питань/день залежно від проєкту'
-        },
-        {
           id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite',
-          note: 'Легка · до 500 питань/день',
-          details: 'Економна Flash-Lite-модель Google. Швидко відповідає, добре читає скріншоти й український текст, а на безкоштовному плані дає приблизно 500 запитів на день — у 25 разів більше за Flash. Найкраща для щоденної практики й довгих тестів; на дуже складних задачах може помилятися частіше за 3.8 Flash.',
+          note: 'Основна · до 500 питань/день',
+          details: 'Економна Flash-Lite-модель Google. Швидко відповідає (зазвичай 1–3 с), добре читає скріншоти й український текст, а на безкоштовному плані дає приблизно 500 запитів на день. Найкращий вибір для щоденної практики й довгих тестів. На дуже складних задачах може помилятися — тоді як запасну тримайте Gemini 3.1 Flash-Lite.',
           vision: true, speed: 'Швидка (~1–3 с)', dailyLimit: 500,
           limitLabel: '≈ 500 питань/день'
         },
@@ -844,8 +830,9 @@
       saved = all[prov] || {};
     } catch (e) {}
     var model = saved.model || preset.model;
-    // Google retired gemini-2.5-* for new keys; migrate saved selection.
-    if (prov === 'gemini' && model === 'gemini-2.5-flash-lite') {
+    // Google retired gemini-2.5-*, and Gemini 3.8/3.6 Flash hang or return 503;
+    // migrate saved selection to the current Flash-Lite model.
+    if (prov === 'gemini' && (model === 'gemini-2.5-flash-lite' || model === 'gemini-3.8-flash' || model === 'gemini-3.6-flash')) {
       model = 'gemini-3.5-flash-lite';
       try {
         var fields = JSON.parse(localStorage.getItem('solver_preset_fields') || '{}') || {};
@@ -3020,7 +3007,7 @@
         '<div class="solver-summary" id="solver-summary">' +
           '<span class="solver-summary-dot"></span>' +
           '<div class="solver-summary-body">' +
-            '<div class="solver-summary-title" id="solver-summary-title">Google Gemini · gemini-3.8-flash</div>' +
+            '<div class="solver-summary-title" id="solver-summary-title">Google Gemini · gemini-3.5-flash-lite</div>' +
             '<div class="solver-summary-sub" id="solver-summary-sub">Додайте ключ · 10 с · Стандарт · Ghost вимк.</div>' +
           '</div>' +
           '<span class="solver-summary-badge is-fallback" id="solver-summary-badge">Ключ</span>' +

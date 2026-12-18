@@ -70,7 +70,6 @@ object OwnProviders {
     const val DEFAULT_ID = "gemini"
     const val CUSTOM = "custom"
 
-    private const val GEMINI_FLASH_LIMIT = "≈ 20–500 питань/день залежно від проєкту"
     private const val GEMINI_LITE_LIMIT = "≈ 500 питань/день"
     private const val GROQ_LIMIT = "≈ 100 питань/день"
     private const val GROQ_VISION_LIMIT = "≈ 100 питань/день"
@@ -81,35 +80,15 @@ object OwnProviders {
             id = "gemini",
             label = "Google Gemini",
             baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai",
-            model = "gemini-3.8-flash",
+            model = "gemini-3.5-flash-lite",
             keyUrl = "https://aistudio.google.com/apikey",
             providerCode = 70,
             models = listOf(
                 OwnModel(
-                    id = "gemini-3.8-flash",
-                    label = "Gemini 3.8 Flash",
-                    note = "Найрозумніша Flash · найкраща для скріншотів",
-                    details = "Флагманська Flash-модель Google 2026 року. Найкраще серед Gemini розуміє скріншоти тестів: формули, дроби, степені, таблиці й український текст. Сильна в математиці, мові й логіці. На безкоштовному плані має найменший денний ліміт серед Gemini, тому це вибір для точності, а не для довгого тесту.",
-                    vision = true,
-                    speed = "Середня (~2–5 с)",
-                    dailyLimit = 0,
-                    limitLabel = GEMINI_FLASH_LIMIT
-                ),
-                OwnModel(
-                    id = "gemini-3.6-flash",
-                    label = "Gemini 3.6 Flash",
-                    note = "Попередня Flash · швидка й стабільна",
-                    details = "Попереднє покоління Flash-моделі. Майже така сама точна на скріншотах, як 3.8 Flash, але трохи швидша й стабільніша на простих тестах. Гарний запасний варіант, якщо 3.8 Flash вичерпала денний ліміт або недоступна на ключі.",
-                    vision = true,
-                    speed = "Середня (~2–5 с)",
-                    dailyLimit = 0,
-                    limitLabel = GEMINI_FLASH_LIMIT
-                ),
-                OwnModel(
                     id = "gemini-3.5-flash-lite",
                     label = "Gemini 3.5 Flash-Lite",
-                    note = "Легка · до 500 питань/день",
-                    details = "Економна Flash-Lite-модель Google. Швидко відповідає, добре читає скріншоти й український текст, а на безкоштовному плані дає приблизно 500 запитів на день — у 25 разів більше за Flash. Найкраща для щоденної практики й довгих тестів; на дуже складних задачах може помилятися частіше за 3.8 Flash.",
+                    note = "Основна · до 500 питань/день",
+                    details = "Економна Flash-Lite-модель Google. Швидко відповідає (зазвичай 1–3 с), добре читає скріншоти й український текст, а на безкоштовному плані дає приблизно 500 запитів на день. Найкращий вибір для щоденної практики й довгих тестів. На дуже складних задачах може помилятися — тоді як запасну тримайте Gemini 3.1 Flash-Lite.",
                     vision = true,
                     speed = "Швидка (~1–3 с)",
                     dailyLimit = 500,
@@ -245,12 +224,15 @@ object OwnProviders {
     fun isCustom(id: String): Boolean = id == CUSTOM
 
     /**
-     * Google retired gemini-2.5-* for new API keys (404 "no longer available").
-     * Users who had it selected are moved to the current Flash-Lite model.
+     * Google retired gemini-2.5-* for new API keys (404 "no longer available"),
+     * and Gemini 3.8/3.6 Flash hang or return 503 for 20+ seconds. Users who
+     * had any of them selected are moved to the current Flash-Lite model.
      */
     fun migrateModelId(providerId: String, model: String): String {
         val m = model.trim()
-        if (providerId == "gemini" && m == "gemini-2.5-flash-lite") {
+        if (providerId == "gemini" &&
+            (m == "gemini-2.5-flash-lite" || m == "gemini-3.8-flash" || m == "gemini-3.6-flash")
+        ) {
             return "gemini-3.5-flash-lite"
         }
         return m

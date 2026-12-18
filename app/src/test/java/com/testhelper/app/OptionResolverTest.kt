@@ -465,13 +465,24 @@ class OptionResolverTest {
     }
 
     @Test
-    fun migratesRetiredGemini25ModelAndDropsItFromPresets() {
-        assertTrue(OwnProviders.presetModels("gemini").none { it.id == "gemini-2.5-flash-lite" })
+    fun migratesRetiredGeminiModelsAndDropsThemFromPresets() {
+        val ids = OwnProviders.presetModels("gemini").map { it.id }
+        assertEquals(listOf("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"), ids)
+        assertEquals("gemini-3.5-flash-lite", OwnProviders.defaultModel("gemini"))
+        assertTrue(ids.none { it == "gemini-2.5-flash-lite" || it == "gemini-3.8-flash" || it == "gemini-3.6-flash" })
         assertEquals(
             "gemini-3.5-flash-lite",
             OwnProviders.migrateModelId("gemini", "gemini-2.5-flash-lite")
         )
-        assertEquals("gemini-3.8-flash", OwnProviders.migrateModelId("gemini", "gemini-3.8-flash"))
+        assertEquals(
+            "gemini-3.5-flash-lite",
+            OwnProviders.migrateModelId("gemini", "gemini-3.8-flash")
+        )
+        assertEquals(
+            "gemini-3.5-flash-lite",
+            OwnProviders.migrateModelId("gemini", "gemini-3.6-flash")
+        )
+        assertEquals("gemini-3.8-flash", OwnProviders.migrateModelId("custom", "gemini-3.8-flash"))
         assertEquals("gemini-2.5-flash-lite", OwnProviders.migrateModelId("custom", "gemini-2.5-flash-lite"))
     }
 
