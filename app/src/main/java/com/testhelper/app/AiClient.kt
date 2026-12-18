@@ -137,7 +137,7 @@ object AiClient {
             append("{\"solution\":\"step-by-step solution\",\"question\":string,\"question_box\":{\"x\":int,\"y\":int,\"w\":int,\"h\":int},\"options\":[string],\"answers\":[{\"text\":string,\"letter\":string,\"input\":boolean,\"x\":int,\"y\":int,\"w\":int,\"h\":int}],\"explanation\":string,\"confidence\":number,\"needs_search\":boolean,\"search_query\":string}. ")
             append("STEP 1 — Read the screen carefully. Transcribe the question and EVERY visible option in order EXACTLY as shown. Keep signs, fractions, exponents (², ³, ⁻¹), parentheses, minus signs, decimal commas, variables and Ukrainian letters exact; do not drop or swap digits (3 vs 8, 1 vs 7). ")
             append("options: every visible option text in order; an empty list only for typed-input tasks. Ignore the small floating star/button overlay in a corner — it is not part of the test. If options have visible labels — letters (А/Б/В/Г/Д... or A/B/C/D...) OR numbers (1, 2, 3 or 1) 2) 3) or 1. 2. 3.) — include the visible label inside each option string exactly as shown, e.g. \"A. Київ\", \"Б) Київ\", \"1) 5\", \"2. 7\". If options have no visible labels, return the option texts only, in order. ")
-            append("LABEL RULES: labels can be LETTERS or DIGITS. Read the actual label shown for each option; do not assume letters. If options are numbered (1, 2, 3...), the correct answer's letter MUST be the visible number (\"1\", \"2\", \"3\"...). Never confuse an option's numeric VALUE with its label: if option 2 says \"4\" (e.g. \"2) 4\" or \"2. 4\"), its label is \"2\" and its value/text is \"4\". If option values themselves are numbers (e.g. options \"11\", \"15\", \"17\" without visible labels), keep the exact option text and use order letters only for letter. Labels always match positions: first option = A/А/1, second = B/Б/2, third = C/В/3, fourth = D/Г/4. If there are no labels at all, use А, Б, В, Г... for Ukrainian tests and A, B, C, D... for English tests. ")
+            append("LABEL RULES: labels can be LETTERS or DIGITS. Read the actual label shown for each option; do not assume letters. If options are numbered (1, 2, 3...), the correct answer's letter MUST be the visible number (\"1\", \"2\", \"3\"...). Never confuse an option's numeric VALUE with its label: if option 2 says \"4\" (e.g. \"2) 4\" or \"2. 4\"), its label is \"2\" and its value/text is \"4\". If option values themselves are numbers (e.g. options \"11\", \"15\", \"17\" without visible labels), keep the exact option text and use order letters only for letter. Labels always match positions: first option = A/А/1, second = B/Б/2, third = C/В/3, fourth = D/Г/4. If there are no labels at all, use А, Б, В, Г... for Ukrainian tests and A, B, C, D... for English tests. When options have no visible labels, text is still REQUIRED: always copy the chosen option's exact text, never return only a letter. ")
             append("STEP 2 — Solve in \"solution\" (2–6 short numbered steps, in Ukrainian if the test is Ukrainian; never guess). For math: show the actual calculation — common denominators, exponent rules (aᵐ·aⁿ=aᵐ⁺ⁿ, (aᵐ)ⁿ=aᵐⁿ, a⁻ⁿ=1/aⁿ, (a/b)⁻ⁿ=(b/a)ⁿ), simplification, solving the equation, checking the domain (denominator ≠ 0; reject extraneous roots), then substitute back and verify. Compare every option with your computed result. Checks: 5⁰=1; (−a) even power is positive; (x²−4)/(x−2)=0 has only ONE root x=−2; 0,00072=7,2·10⁻⁴; 45 600=4,56·10⁴. ")
             append("For Ukrainian language: apply the exact rule and check EVERY word in EVERY option. Apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об'єм, подвір'я, в'ялий, бур'як, комп'ютер, черв'як, з'їсти, під'їхати, роз'яснення; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути). Soft sign ь (більярд, сільський, близько, льон, сьогодні; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик). Doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя, ніччю; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). Watch straight-quote traps: осв\"ячений, рив\"єра, прем\"єра are wrong; check each word separately. ")
             append("For literature/history/other facts: identify the exact work/event and verify that similar options are not traps. ")
@@ -211,7 +211,8 @@ object AiClient {
                 } catch (_: Exception) {
                     false
                 }
-            }
+            },
+            requiresVision = withImage
         )
         return parseResult(raw)
     }
@@ -550,11 +551,19 @@ object AiClient {
         }
     }
 
-    private fun candidateList(primary: OwnProviderConfig): List<OwnProviderConfig> {
+    private fun candidateList(
+        primary: OwnProviderConfig,
+        requiresVision: Boolean = false
+    ): List<OwnProviderConfig> {
         val out = ArrayList<OwnProviderConfig>()
         val seen = HashSet<String>()
         fun cleanKeys(keys: List<String>): List<String> =
             keys.map { it.trim() }.filter { it.isNotBlank() }
+        // Models explicitly marked as text-only in the catalog can never see
+        // a screenshot; using them in the silent fallback chain produces a
+        // confident answer guessed from the prompt alone (usually option A).
+        fun supportsVision(providerId: String, model: String): Boolean =
+            !requiresVision || OwnProviders.modelVision(providerId, model) != false
         fun addOne(provider: OwnProviderPreset, model: String, baseUrl: String, key: String) {
             if (out.size >= 60 || model.isBlank() || key.isBlank()) return
             val url = baseUrl.trim().trimEnd('/')
@@ -583,8 +592,10 @@ object AiClient {
         val primaryPreset = OwnProviders.byId(primary.id)
         val primaryKeys = cleanKeys(SettingsStore.ownKeys(primary.id))
         // 1. Selected provider + selected model: every key first (preferred path).
-        primaryKeys.forEach { key ->
-            addOne(primaryPreset, primary.model, primary.baseUrl, key)
+        if (supportsVision(primary.id, primary.model)) {
+            primaryKeys.forEach { key ->
+                addOne(primaryPreset, primary.model, primary.baseUrl, key)
+            }
         }
         // 2. Fallback models/providers are interleaved round-robin by key index
         //    so a model/project with many rate-limited keys cannot starve the
@@ -596,16 +607,20 @@ object AiClient {
             if (keys.isNotEmpty()) buckets.add(Bucket(provider, model, baseUrl, keys))
         }
         if (!OwnProviders.isCustom(primary.id)) {
-            primaryPreset.models.map { it.id }.filter { it != primary.model }.forEach { m ->
-                buckets.add(Bucket(primaryPreset, m, primaryPreset.baseUrl, primaryKeys))
-            }
+            primaryPreset.models.map { it.id }
+                .filter { it != primary.model && supportsVision(primaryPreset.id, it) }
+                .forEach { m ->
+                    buckets.add(Bucket(primaryPreset, m, primaryPreset.baseUrl, primaryKeys))
+                }
         }
         OwnProviders.presets.filter { it.id != OwnProviders.CUSTOM && it.id != primary.id }.forEach { p ->
             if (SettingsStore.ownKeys(p.id).isNotEmpty()) {
-                addBucket(p, p.model, p.baseUrl)
-                p.models.map { it.id }.filter { it != p.model }.forEach { m ->
-                    addBucket(p, m, p.baseUrl)
-                }
+                if (supportsVision(p.id, p.model)) addBucket(p, p.model, p.baseUrl)
+                p.models.map { it.id }
+                    .filter { it != p.model && supportsVision(p.id, it) }
+                    .forEach { m ->
+                        addBucket(p, m, p.baseUrl)
+                    }
             }
         }
         if (primary.id != OwnProviders.CUSTOM) {
@@ -706,7 +721,8 @@ object AiClient {
      */
     private fun postChain(
         bodyJson: String,
-        accept: (String) -> Boolean = { true }
+        accept: (String) -> Boolean = { true },
+        requiresVision: Boolean = false
     ): String {
         val primary = SettingsStore.ownProviderConfig()
         val premiumActive = SettingsStore.hasActivePremium()
@@ -721,9 +737,15 @@ object AiClient {
         var ownIssue = ""
         val startedAt = System.currentTimeMillis()
         if (primary != null) {
-            val candidates = candidateList(primary)
+            val candidates = candidateList(primary, requiresVision)
             if (candidates.isEmpty()) {
-                ownIssue = "no_models"
+                ownIssue = if (requiresVision &&
+                    OwnProviders.modelVision(primary.id, primary.model) == false
+                ) {
+                    "no_vision_model"
+                } else {
+                    "no_models"
+                }
             } else {
                 val now = System.currentTimeMillis()
                 val available = candidates.filter { !isCandidatePaused(it, now) }
@@ -804,6 +826,12 @@ object AiClient {
             }
         }
 
+        if (ownIssue == "no_vision_model") {
+            throw AiException(
+                "Обрана модель не читає скріншоти. Виберіть у Налаштуваннях модель із позначкою vision " +
+                    "(Gemini, Groq Qwen або іншу) і спробуйте ще раз."
+            )
+        }
         if (ownIssue == "no_models") {
             throw AiException("Не вдалося отримати відповідь: немає доступних моделей. Перевірте ключі в Налаштуваннях.")
         }
@@ -885,7 +913,8 @@ object AiClient {
             "letter is the correct visible option label (А/Б/В/Г for Cyrillic labels, A/B/C/D for Latin labels, " +
             "the visible number \"1\"/\"2\"/\"3\" when options are numbered; order letters if there are no visible labels — " +
             "never put the option value instead of its label), " +
-            "text is the exact correct answer text. The test is in $langName."
+            "text is the exact correct answer text and is ALWAYS required — " +
+            "copy the chosen option even when options have no visible labels. The test is in $langName."
 
         val content = JSONArray()
         content.put(
@@ -921,7 +950,8 @@ object AiClient {
                 } catch (_: Exception) {
                     false
                 }
-            }
+            },
+            requiresVision = true
         )
         val o = jsonObjectCandidates(raw).firstOrNull {
             it.optString("text", "").isNotBlank() || it.has("letter")
@@ -1663,7 +1693,10 @@ object AiClient {
                         text = textOut,
                         box = ans.box,
                         isInput = false,
-                        letter = label.take(16)
+                        letter = label.take(16),
+                        // The model sent only an order letter; the option text
+                        // was filled from its position, so verify it carefully.
+                        textInferred = ans.text.isBlank() && !labelInfo.hasVisibleLabels
                     )
                 )
             } else if (ans.indexes.isNotEmpty()) {
@@ -1740,6 +1773,7 @@ object AiClient {
             questionBox = questionBox,
             answers = dedupedAnswers,
             options = allOptions,
+            labelsVisible = labelInfo.hasVisibleLabels,
             explanation = obj.optString("explanation", "").trim(),
             confidence = obj.optDouble("confidence", 0.0),
             needsSearch = obj.optBoolean("needs_search", false),

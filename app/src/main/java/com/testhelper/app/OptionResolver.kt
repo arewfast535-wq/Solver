@@ -153,6 +153,33 @@ object OptionResolver {
         return alphabet.getOrNull(index) ?: (index + 1).toString()
     }
 
+    /**
+     * Position of an order letter/number ("А", "Б", "B", "2") among unlabeled
+     * options. Used when the page shows plain options without visible labels
+     * (e.g. vseosvita radio rows): the model returns only the order letter and
+     * a single letter must still point to the right option.
+     */
+    fun indexFromOrderLetter(raw: String, optionCount: Int): Int {
+        val s = raw.trim()
+        if (s.length != 1 || optionCount <= 0) return -1
+        val ch = s[0]
+        if (ch in '1'..'9') {
+            val num = ch - '0'
+            return if (num <= optionCount) num - 1 else -1
+        }
+        val upper = ch.uppercaseChar()
+        val latin = LATIN.indexOf(upper.toString())
+        if (latin in 0 until optionCount) return latin
+        val cyr = when {
+            upper in '\u0400'..'\u04FF' -> {
+                val i = CYRILLIC.indexOf(upper.toString())
+                if (i >= 0) i else if (upper == 'Ґ') 4 else -1
+            }
+            else -> -1
+        }
+        return if (cyr in 0 until optionCount) cyr else -1
+    }
+
     private val HOMOGLYPHS = mapOf(
         'а' to 'a', 'в' to 'b', 'е' to 'e', 'к' to 'k', 'м' to 'm', 'н' to 'h',
         'о' to 'o', 'р' to 'p', 'с' to 'c', 'т' to 't', 'х' to 'x', 'у' to 'y', 'і' to 'i'
@@ -374,6 +401,19 @@ object OptionResolver {
             return idx to labelForIndex(idx, info, cyrillicContext)
         }
         if (rawLetter.isNotBlank()) {
+            // No visible labels on the page (plain radio rows): the model
+            // returns an order letter/number. Map it straight to the option
+            // position so letter-only answers still carry the option text.
+            if (info.style == "none") {
+                val exactIdx = matchOptionIndexes(rawLetter, options).firstOrNull()
+                if (exactIdx != null) {
+                    return exactIdx to labelForIndex(exactIdx, info, cyrillicContext)
+                }
+                val byPosition = indexFromOrderLetter(rawLetter, options.size)
+                if (byPosition >= 0) {
+                    return byPosition to labelForIndex(byPosition, info, cyrillicContext)
+                }
+            }
             val label = resolveLetterToLabel(rawLetter, options, info, cyrillicContext)
             val idx = info.labels.indexOfFirst { it.equals(label, ignoreCase = true) }
             if (idx >= 0) return idx to label

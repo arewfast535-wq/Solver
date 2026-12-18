@@ -565,6 +565,10 @@ object SettingsStore {
 
     fun cachePut(normalizedQuestion: String, items: List<CorrectAnswer>) {
         if (normalizedQuestion.isBlank() || items.isEmpty()) return
+        // An answer without option text cannot be verified against the next
+        // screen (e.g. a letter-only reply on a page with unlabeled options).
+        // Caching it would replay that letter on every later question.
+        if (items.any { it.text.isBlank() || it.textInferred }) return
         try {
             val existingRaw = prefsCache.getString("question_cache", "[]") ?: "[]"
             val arr = org.json.JSONArray(existingRaw)

@@ -28,7 +28,13 @@ data class CorrectAnswer(
     /** True when this answer must be typed into a text field on screen. */
     val isInput: Boolean = false,
     /** Option label as shown on screen (А/Б/В/Г or A/B/C/D), empty for typed answers. */
-    val letter: String = ""
+    val letter: String = "",
+    /**
+     * The model returned only an order letter on a page without visible
+     * labels, so the text was filled from the option by position. Such an
+     * answer is worth a careful second pass before caching it.
+     */
+    val textInferred: Boolean = false
 )
 
 data class AnalysisResult(
@@ -38,6 +44,12 @@ data class AnalysisResult(
     val answers: List<CorrectAnswer> = emptyList(),
     /** Every visible option text in order (for answer auditing in stats). */
     val options: List<String> = emptyList(),
+    /**
+     * False when the page shows plain options without letters/numbers
+     * (e.g. vseosvita radio rows); the letter is then only an order position
+     * and the answer text should be shown next to it.
+     */
+    val labelsVisible: Boolean = true,
     val explanation: String = "",
     val confidence: Double = 0.0,
     val needsSearch: Boolean = false,

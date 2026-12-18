@@ -246,6 +246,15 @@ object OwnProviders {
     fun findModel(providerId: String, modelId: String): OwnModel? =
         byId(providerId).models.firstOrNull { it.id == modelId }
 
+    /**
+     * Known vision capability of a model; null when it is unknown (custom
+     * providers are not in the catalog). Screenshot requests must skip models
+     * explicitly marked as text-only, otherwise a fallback text model answers
+     * without ever seeing the question and picks the first option.
+     */
+    fun modelVision(providerId: String, modelId: String): Boolean? =
+        findModel(providerId, modelId)?.vision
+
     fun limitText(model: OwnModel): String = model.limitLabel.ifBlank {
         if (model.dailyLimit > 0) "≈ ${model.dailyLimit} питань/день" else "Залежить від тарифу"
     }

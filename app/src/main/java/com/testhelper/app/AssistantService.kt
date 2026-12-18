@@ -676,11 +676,12 @@ class AssistantService : Service() {
                         val cachedTexts = (0 until cachedItems.length()).map { i ->
                             cachedItems.optJSONObject(i)?.optString("t", "") ?: ""
                         }
-                        val allPresent = cachedTexts.isNotEmpty() && cachedTexts.all { ct ->
-                            result.answers.any {
-                                PresetAnswers.normalize(it.text) == PresetAnswers.normalize(ct)
+                        val allPresent = cachedTexts.isNotEmpty() &&
+                            cachedTexts.all { it.isNotBlank() } && cachedTexts.all { ct ->
+                                result.answers.any {
+                                    PresetAnswers.normalize(it.text) == PresetAnswers.normalize(ct)
+                                }
                             }
-                        }
                         if (allPresent) {
                             result = result.copy(
                                 answers = result.answers.map { a ->
@@ -715,10 +716,15 @@ class AssistantService : Service() {
                     AssistMode.MAX -> 0.9
                     else -> 1.0
                 }
+                // A letter-only reply on a page without visible labels was
+                // resolved by position; re-check it with the image even when
+                // the model claims high confidence.
+                val inferredFromOrder = result.answers.any { it.textInferred }
                 val needsDeepCheck = !fromCache &&
                     mode != AssistMode.FAST &&
                     (result.confidence < escalateThreshold ||
-                        (result.needsSearch && result.confidence < 0.92))
+                        (result.needsSearch && result.confidence < 0.92) ||
+                        inferredFromOrder)
                 // A deep check is the only second pass: server-side web search
                 // is not available anymore, everything runs on the user key.
                 if (needsDeepCheck) {
@@ -827,7 +833,14 @@ class AssistantService : Service() {
         }
         return current.copy(
             questionBox = current.questionBox ?: previous.questionBox,
-            answers = merged
+            answers = merged,
+            // A refinement pass without an options list must not make the UI
+            // think the page suddenly has visible option labels.
+            labelsVisible = if (current.options.isNotEmpty()) {
+                current.labelsVisible
+            } else {
+                previous.labelsVisible
+            }
         )
     }
 
@@ -838,6 +851,9 @@ class AssistantService : Service() {
         // several typed blanks) can be shown right inside the bubble.
         if (SettingsStore.answerOutput == "button" && result.answers.isNotEmpty()) {
             val allHaveLetters = result.answers.all { it.letter.isNotBlank() }
+            // Without visible labels (vseosvita-style radio rows) the letter is
+            // only an option position, so keep the option text next to it.
+            val orderOnly = allHaveLetters && !result.labelsVisible
             val pillText = when (SettingsStore.answerDisplay) {
                 "text" -> result.answers.joinToString(" • ") { it.text }
                 "both" -> if (allHaveLetters) {
@@ -846,7 +862,11 @@ class AssistantService : Service() {
                     result.answers.joinToString(" • ") { it.text }
                 }
                 else -> if (allHaveLetters) {
-                    result.answers.joinToString(", ") { it.letter }
+                    if (orderOnly) {
+                        result.answers.joinToString(" • ") { "${it.letter} · ${it.text}" }
+                    } else {
+                        result.answers.joinToString(", ") { it.letter }
+                    }
                 } else {
                     result.answers.joinToString(" • ") { it.text }
                 }
@@ -874,11 +894,15 @@ class AssistantService : Service() {
             ""
         }
         // Letter mode: only the letter (+explanation). Both mode: letter on
-        // top, answer text below it. Text mode: no letter at all.
-        val bodyText = if (hasLetters && SettingsStore.answerDisplay == "both") {
-            answerText + if (explanation.isNotBlank()) "\n$explanation" else ""
-        } else {
-            explanation
+        // top, answer text below it. Text mode: no letter at all. When the
+        // page has no visible labels the letter is only a position, so the
+        // option text is shown below it even in letter mode.
+        val bodyText = when {
+            hasLetters && SettingsStore.answerDisplay == "both" ->
+                answerText + if (explanation.isNotBlank()) "\n$explanation" else ""
+            hasLetters && SettingsStore.answerDisplay == "letter" && !result.labelsVisible ->
+                answerText + if (explanation.isNotBlank()) "\n$explanation" else ""
+            else -> explanation
         }
         showCard(
             title = if (result.answers.isEmpty()) "Підказка" else "Правильна відповідь",
