@@ -534,6 +534,86 @@ class OptionResolverTest {
     }
 
     @Test
+    fun detectsShuffledVisibleLabelsInsteadOfFallingBackToPositions() {
+        // Real tests print labels out of order ("в) ...", "д) ...", "а) ...").
+        val cyr = OptionResolver.inferOptionLabels(
+            listOf("в) Марокко", "д) ЦАР", "а) Алжир", "б) Єгипет", "г) ПАР")
+        )
+        assertEquals("cyrillic", cyr.style)
+        assertEquals(listOf("В", "Д", "А", "Б", "Г"), cyr.labels)
+
+        val two = OptionResolver.inferOptionLabels(listOf("б) республіки", "а) монархії"))
+        assertEquals("cyrillic", two.style)
+        assertEquals(listOf("Б", "А"), two.labels)
+
+        val latin = OptionResolver.inferOptionLabels(listOf("C. three", "A. one", "B. two"))
+        assertEquals("latin", latin.style)
+        assertEquals(listOf("C", "A", "B"), latin.labels)
+
+        val numeric = OptionResolver.inferOptionLabels(listOf("2) 4", "1) 3", "3) 5"))
+        assertEquals("numeric", numeric.style)
+        assertEquals(listOf("2", "1", "3"), numeric.labels)
+    }
+
+    @Test
+    fun shuffledLabelsDoNotTurnIntoPositionLetters() {
+        val opts = listOf("в) Марокко", "д) ЦАР", "а) Алжир", "б) Єгипет", "г) ПАР")
+        val info = OptionResolver.inferOptionLabels(opts)
+        // The chosen option is "г) ПАР" (index 4) whose visible label is "Г".
+        val (idx, label) = OptionResolver.resolveAnswer(
+            text = "г) ПАР", rawLetter = "Г", options = opts, info = info, cyrillicContext = true
+        )
+        assertEquals(4, idx)
+        assertEquals("Г", label)
+    }
+
+    @Test
+    fun stillRejectsAmbiguousLabelSubsets() {
+        // Only some options carry labels: cannot tell a real label from text.
+        val partial = OptionResolver.inferOptionLabels(
+            listOf("1. Цукрові буряки", "2. Картопля", "А. Крим, Придністров'я"))
+        assertEquals("none", partial.style)
+        // Duplicated labels are not a permutation either.
+        val dup = OptionResolver.inferOptionLabels(listOf("А. a", "А. b", "В. c"))
+        assertEquals("none", dup.style)
+    }
+
+    @Test
+    fun consistencyIssueFlagsLetterTextMismatch() {
+        val opts = listOf("A 11", "B 3", "C -9", "D -3")
+        val info = OptionResolver.inferOptionLabels(opts)
+        // Letter B points at "B 3" but the text says "D -3".
+        assertEquals(
+            "letter_text_mismatch",
+            OptionResolver.consistencyIssue("D -3", "B", opts, info)
+        )
+        assertEquals("", OptionResolver.consistencyIssue("B 3", "B", opts, info))
+        // Text that names no option at all.
+        assertEquals(
+            "text_no_option",
+            OptionResolver.consistencyIssue("щось зовсім інше", "B", opts, info)
+        )
+        // Multi-answer / matching answers are skipped.
+        assertEquals("", OptionResolver.consistencyIssue("B 3 • D -3", "B, D", opts, info))
+    }
+
+    @Test
+    fun parseResultReportsIssueOnRawModelAnswer() {
+        val raw = """
+            {"question":"Виконай дії 4 - 8 =","options":["A 4","B -4","C 12","D 0"],
+             "answers":[{"text":"A 4","letter":"B"}],"confidence":1}
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertEquals("letter_text_mismatch", r.answerIssue)
+
+        val ok = """
+            {"question":"Виконай дії 4 - 8 =","options":["A 4","B -4","C 12","D 0"],
+             "answers":[{"text":"B -4","letter":"B"}],"confidence":1}
+        """.trimIndent()
+        assertEquals("", AiClient.parseResult(ok).answerIssue)
+    }
+
+    @Test
     fun parseResultNumericValuesWithoutLabelsUsesOrderLetter() {
         val raw = """
             {"question":"Яке число є простим?","options":["9","11","15","21"],

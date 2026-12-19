@@ -53,7 +53,14 @@ data class AnalysisResult(
     val explanation: String = "",
     val confidence: Double = 0.0,
     val needsSearch: Boolean = false,
-    val searchQuery: String = ""
+    val searchQuery: String = "",
+    /**
+     * Deterministic self-check of the parsed answer (empty when consistent):
+     * "text_no_option" — the answer text names no option; "letter_text_mismatch"
+     * — the letter points at a different option than the text. Such an answer
+     * is worth a careful second pass even when the model claims confidence 1.0.
+     */
+    val answerIssue: String = ""
 )
 
 data class VideoResult(

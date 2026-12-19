@@ -85,6 +85,20 @@ object OptionResolver {
     }
 
     /**
+     * True when [labels] are all distinct and together make up the first
+     * [labels].size entries of [alphabet] — i.e. the same labels a normal test
+     * would show, but printed in a shuffled order (some tests list "в) ...",
+     * "д) ...", "а) ..."). Such pages still have visible labels, so the label
+     * printed next to each option must be used as-is instead of falling back to
+     * position letters.
+     */
+    private fun isLabelPermutation(labels: List<String>, alphabet: List<String>): Boolean {
+        if (labels.size < 2 || labels.size > alphabet.size) return false
+        val prefix = alphabet.take(labels.size).toSet()
+        return labels.toSet().size == labels.size && labels.all { it in prefix }
+    }
+
+    /**
      * Detects the visible label style of [options]. Returns style "latin",
      * "cyrillic", "numeric" or "none" and the label per option.
      */
@@ -99,6 +113,15 @@ object OptionResolver {
             }) {
             return OptionLabelInfo("numeric", numeric.map { it!!.label })
         }
+        // Numbered options printed out of order ("2) ...", "1) ...") still
+        // carry visible labels; keep the printed numbers instead of treating
+        // the page as unlabeled.
+        if (n >= 2 && numeric.all { it != null && it.kind == "numeric" }) {
+            val numLabels = numeric.map { it!!.label }
+            if (isLabelPermutation(numLabels, (1..n).map { it.toString() })) {
+                return OptionLabelInfo("numeric", numLabels)
+            }
+        }
 
         val letters = clean.map { letterCandidate(it) }
         if (letters.all { it != null }) {
@@ -106,8 +129,11 @@ object OptionResolver {
             // a vision model may transcribe (А/В/С/Е...) and canonicalizing
             // homoglyph labels back to the actual Latin sequence.
             val latin = letters.map { c -> c!!.label[0].let { toLatinLabel(it) } }
-            if (latin.all { it != null } && latin.withIndex().all { (i, ch) -> ch == LATIN.getOrNull(i)?.get(0) }) {
-                return OptionLabelInfo("latin", latin.map { it!!.toString() })
+            if (latin.all { it != null }) {
+                val latinStr = latin.map { it!!.toString() }
+                if (latinStr == LATIN.take(n) || isLabelPermutation(latinStr, LATIN)) {
+                    return OptionLabelInfo("latin", latinStr)
+                }
             }
             // Ukrainian А, Б, В, Г... (both the school Д order and full alphabet
             // with Ґ), tolerating Latin lookalikes from the model.
@@ -125,7 +151,9 @@ object OptionResolver {
                     }
                     prev = idx
                 }
-                if (school || fullOk) return OptionLabelInfo("cyrillic", cyrStr)
+                if (school || fullOk || isLabelPermutation(cyrStr, CYRILLIC)) {
+                    return OptionLabelInfo("cyrillic", cyrStr)
+                }
             }
         }
         return OptionLabelInfo("none", emptyList())
@@ -367,6 +395,67 @@ object OptionResolver {
             if (tokenSet == partSet) return listOf(j)
         }
         return selectedIndexes
+    }
+
+    /**
+     * Strict option lookup used by the consistency check: exact match on the
+     * full or label-stripped text first, then a containment match only when it
+     * points to exactly one option. Returns -1 when the answer text does not
+     * clearly name an option.
+     */
+    fun strictOptionIndex(text: String, options: List<String>): Int {
+        val t = normalizeForMatch(text)
+        if (t.isBlank() || options.isEmpty()) return -1
+        val ts = normalizeForMatch(stripLeadingLabel(text))
+        // Exact full match first: "B -4" must win over option "A 4" whose
+        // stripped text is also "4".
+        for (i in options.indices) {
+            if (t == normalizeForMatch(options[i])) return i
+        }
+        if (ts.isNotBlank()) {
+            for (i in options.indices) {
+                if (ts == normalizeForMatch(stripLeadingLabel(options[i]))) return i
+            }
+        }
+        val hits = options.indices.filter { i ->
+            val os = normalizeForMatch(stripLeadingLabel(options[i]))
+            ts.isNotBlank() && os.isNotBlank() && ts.length >= 4 && os.length >= 4 &&
+                (ts.contains(os) || os.contains(ts))
+        }
+        return if (hits.size == 1) hits[0] else -1
+    }
+
+    /**
+     * Deterministic sanity check of a parsed answer. Returns a short issue code
+     * when the answer contradicts itself or the option list, empty otherwise.
+     * Only unambiguous cases are reported: multi-answer and matching answers
+     * are skipped, and a letter is compared with the option that actually
+     * carries that visible label (so shuffled labels are not flagged).
+     */
+    fun consistencyIssue(
+        text: String,
+        letter: String,
+        options: List<String>,
+        info: OptionLabelInfo
+    ): String {
+        if (options.size < 2) return ""
+        val t = text.trim()
+        if (t.isBlank()) return ""
+        if (t.contains("•") || t.contains(";")) return ""
+        if (Regex("^\\d+\\s*[-–—]").containsMatchIn(t)) return ""
+        val idx = strictOptionIndex(t, options)
+        if (idx < 0) return "text_no_option"
+        val raw = letter.trim().trim(' ', '"', '\'', '`', '(', '[', ')', ']', '.', ':')
+        if (raw.isEmpty() || raw.length > 2) return ""
+        val byLabel = if (info.hasVisibleLabels) {
+            val cyrContext = info.style == "cyrillic"
+            val label = resolveLetterToLabel(raw, options, info, cyrContext)
+            info.labels.indexOfFirst { it.equals(label, ignoreCase = true) }
+        } else {
+            indexFromOrderLetter(raw, options.size)
+        }
+        if (byLabel >= 0 && byLabel < options.size && byLabel != idx) return "letter_text_mismatch"
+        return ""
     }
 
     /**

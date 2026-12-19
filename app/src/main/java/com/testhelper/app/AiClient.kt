@@ -137,7 +137,7 @@ object AiClient {
             append("{\"solution\":\"step-by-step solution\",\"question\":string,\"question_box\":{\"x\":int,\"y\":int,\"w\":int,\"h\":int},\"options\":[string],\"answers\":[{\"text\":string,\"letter\":string,\"input\":boolean,\"x\":int,\"y\":int,\"w\":int,\"h\":int}],\"explanation\":string,\"confidence\":number,\"needs_search\":boolean,\"search_query\":string}. ")
             append("STEP 1 — Read the screen carefully. Transcribe the question and EVERY visible option in order EXACTLY as shown. Keep signs, fractions, exponents (², ³, ⁻¹), parentheses, minus signs, decimal commas, variables and Ukrainian letters exact; do not drop or swap digits (3 vs 8, 1 vs 7). ")
             append("options: every visible option text in order; an empty list only for typed-input tasks. Ignore the small floating star/button overlay in a corner — it is not part of the test. If options have visible labels — letters (А/Б/В/Г/Д... or A/B/C/D...) OR numbers (1, 2, 3 or 1) 2) 3) or 1. 2. 3.) — include the visible label inside each option string exactly as shown, e.g. \"A. Київ\", \"Б) Київ\", \"1) 5\", \"2. 7\". If options have no visible labels, return the option texts only, in order. ")
-            append("LABEL RULES: labels can be LETTERS or DIGITS. Read the actual label shown for each option; do not assume letters. If options are numbered (1, 2, 3...), the correct answer's letter MUST be the visible number (\"1\", \"2\", \"3\"...). Never confuse an option's numeric VALUE with its label: if option 2 says \"4\" (e.g. \"2) 4\" or \"2. 4\"), its label is \"2\" and its value/text is \"4\". If option values themselves are numbers (e.g. options \"11\", \"15\", \"17\" without visible labels), keep the exact option text and use order letters only for letter. Labels always match positions: first option = A/А/1, second = B/Б/2, third = C/В/3, fourth = D/Г/4. If there are no labels at all, use А, Б, В, Г... for Ukrainian tests and A, B, C, D... for English tests. When options have no visible labels, text is still REQUIRED: always copy the chosen option's exact text, never return only a letter. ")
+            append("LABEL RULES: labels can be LETTERS or DIGITS. Read the actual label shown for each option; do not assume letters. If options are numbered (1, 2, 3...), the correct answer's letter MUST be the visible number (\"1\", \"2\", \"3\"...). Never confuse an option's numeric VALUE with its label: if option 2 says \"4\" (e.g. \"2) 4\" or \"2. 4\"), its label is \"2\" and its value/text is \"4\". If option values themselves are numbers (e.g. options \"11\", \"15\", \"17\" without visible labels), keep the exact option text and use order letters only for letter. Usually labels follow position (first = A/А/1, second = B/Б/2, third = C/В/3), but some tests print them out of order (e.g. options listed as \"в) ...\", \"д) ...\", \"а) ...\"). Always copy the label actually printed next to the option and use THAT label in letter — never renumber by position. If there are no labels at all, use А, Б, В, Г... for Ukrainian tests and A, B, C, D... for English tests. When options have no visible labels, text is still REQUIRED: always copy the chosen option's exact text, never return only a letter. ")
             append("STEP 2 — Solve in \"solution\" (2–6 short numbered steps, in Ukrainian if the test is Ukrainian; never guess). For math: show the actual calculation — common denominators, exponent rules (aᵐ·aⁿ=aᵐ⁺ⁿ, (aᵐ)ⁿ=aᵐⁿ, a⁻ⁿ=1/aⁿ, (a/b)⁻ⁿ=(b/a)ⁿ), simplification, solving the equation, checking the domain (denominator ≠ 0; reject extraneous roots), then substitute back and verify. Compare every option with your computed result. Checks: 5⁰=1; (−a) even power is positive; (x²−4)/(x−2)=0 has only ONE root x=−2; 0,00072=7,2·10⁻⁴; 45 600=4,56·10⁴. ")
             append("For Ukrainian language: apply the exact rule and check EVERY word in EVERY option. Apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об'єм, подвір'я, в'ялий, бур'як, комп'ютер, черв'як, з'їсти, під'їхати, роз'яснення; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути). Soft sign ь (більярд, сільський, близько, льон, сьогодні; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик). Doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя, ніччю; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). Watch straight-quote traps: осв\"ячений, рив\"єра, прем\"єра are wrong; check each word separately. ")
             append("For literature/history/other facts: identify the exact work/event and verify that similar options are not traps. ")
@@ -1766,6 +1766,17 @@ object AiClient {
             ?: parseBoxValue(obj.opt("questionBox"))
             ?: parseBoxValue(obj.opt("question_rect"))
 
+        // Self-check on the RAW model answer (before text/label resolution):
+        // the model's own letter and text must point at the same option.
+        val rawIssue = if (expanded.size == 1 && !expanded[0].isInput) {
+            OptionResolver.consistencyIssue(
+                text = expanded[0].text,
+                letter = expanded[0].letter,
+                options = allOptions,
+                info = labelInfo
+            )
+        } else ""
+
         return AnalysisResult(
             question = questionText.trim(),
             questionBox = questionBox,
@@ -1775,7 +1786,8 @@ object AiClient {
             explanation = obj.optString("explanation", "").trim(),
             confidence = obj.optDouble("confidence", 0.0),
             needsSearch = obj.optBoolean("needs_search", false),
-            searchQuery = obj.optString("search_query", "").trim()
+            searchQuery = obj.optString("search_query", "").trim(),
+            answerIssue = rawIssue
         )
     }
 

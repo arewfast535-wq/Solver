@@ -1105,7 +1105,7 @@
       'OPTION LABELS: the "1) 2) 3)" numbers in the Options list below are ONLY list positions, NOT page labels. Look inside each option text for a visible label: letters (A/B/C or А/Б/В), digits (1, 2, 3 or 1) 2) 3) or 1. 2. 3.), or none. ' +
       'index/indexes are 0-based positions in the option list and are the PRIMARY answer fields. Use them even when labels are unusual. ' +
       'letter/letters must be the visible label of the chosen option(s): if options show letters, copy those letters; if options are numbered, the letter MUST be the visible number (e.g. "2"); if options have NO visible labels, use order letters A, B, C, D... (А, Б, В, Г... for Ukrainian). ' +
-      'Labels always match positions: 1st = A/А/1, 2nd = B/Б/2, 3rd = C/В/3, 4th = D/Г/4. ' +
+      'Usually labels follow position (1st = A/А/1, 2nd = B/Б/2, 3rd = C/В/3), but some tests print them out of order (e.g. options listed as "в) ...", "д) ...", "а) ..."). Always use the label actually printed next to the chosen option — never renumber by position. ' +
       'NEVER confuse an option VALUE with its label: if option "2) 4" or "2. 4" is correct, index is 1, letter is "2", text is "2) 4" (or "4" if the option text has no label). If options are bare numbers ("11", "15", "17") with no labels, keep the exact option text and use the order letter. ' +
       'STEP 2 — Solve in "solution" first (2–6 short numbered steps; in Ukrainian if the test is Ukrainian; never guess). For math: show the actual calculation — common denominators, exponent rules (aᵐ·aⁿ=aᵐ⁺ⁿ, (aᵐ)ⁿ=aᵐⁿ, a⁻ⁿ=1/aⁿ, (a/b)⁻ⁿ=(b/a)ⁿ), simplification, solving the equation, checking the domain (denominator ≠ 0; reject extraneous roots), then substitute back and verify. Compare every option with your computed result. Checks: 5⁰=1; (−a) even power is positive; (x²−4)/(x−2)=0 has only ONE root x=−2; 0,00072=7,2·10⁻⁴; 45 600=4,56·10⁴. ' +
       'For Ukrainian language: apply the exact rule and check EVERY word in EVERY option. Apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об\'єм, подвір\'я, в\'ялий, бур\'як, комп\'ютер, черв\'як, з\'їсти, під\'їхати, роз\'яснення; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути). Soft sign ь (більярд, сільський, близько, льон, сьогодні; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик). Doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя, ніччю; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). Watch straight-quote traps: осв"ячений, рив"єра, прем"єра are wrong; check each word separately. ' +
@@ -1405,6 +1405,21 @@
     if (/^[\u0400-\u04FF]$/.test(ch)) return ch;
     return LATIN_TO_CYR_LABEL[ch] || '';
   }
+  // True when the labels are all distinct and together make up the first
+  // labels.length entries of the alphabet — the same labels a normal test
+  // shows, but printed in a shuffled order (e.g. "в) ...", "д) ...", "а) ...").
+  function isLabelPermutationJS(labels, alphabet) {
+    if (!labels || labels.length < 2 || labels.length > alphabet.length) return false;
+    var seen = {};
+    for (var i = 0; i < labels.length; i++) {
+      var ch = labels[i];
+      if (!ch || seen[ch]) return false;
+      seen[ch] = 1;
+      var idx = alphabet.indexOf(ch);
+      if (idx < 0 || idx >= labels.length) return false;
+    }
+    return true;
+  }
   function inferOptionLabels(options) {
     var clean = (options || []).map(function (o) { return String(o == null ? '' : o).trim(); });
     if (!clean.length) return { style: 'none', labels: [] };
@@ -1415,11 +1430,23 @@
       if (!nums[i] || nums[i].kind !== 'numeric' || nums[i].label !== String(i + 1)) { okNum = false; break; }
     }
     if (okNum) return { style: 'numeric', labels: nums.map(function (x) { return x.label; }) };
+    // Numbered options printed out of order ("2) ...", "1) ...") still carry
+    // visible labels; keep the printed numbers instead of treating the page
+    // as unlabeled.
+    if (n >= 2 && nums.every(function (x) { return x && x.kind === 'numeric'; })) {
+      var numLabels = nums.map(function (x) { return x.label; });
+      var seqNums = [];
+      for (var q = 0; q < n; q++) seqNums.push(String(q + 1));
+      if (isLabelPermutationJS(numLabels, seqNums)) return { style: 'numeric', labels: numLabels };
+    }
     var lets = clean.map(letterLabelCandidate);
     if (lets.every(function (x) { return !!x; })) {
       var latin = lets.map(function (x) { return toLatinLabelJS(x.label); });
-      if (latin.every(function (ch, i) { return ch && ch === LETTERS[i]; })) {
-        return { style: 'latin', labels: latin };
+      if (latin.every(function (ch) { return !!ch; })) {
+        var latinSeq = latin.every(function (ch, i) { return ch === LETTERS[i]; });
+        if (latinSeq || isLabelPermutationJS(latin, LETTERS)) {
+          return { style: 'latin', labels: latin };
+        }
       }
       var cyr = lets.map(function (x) { return toCyrillicLabelJS(x.label); });
       if (cyr.every(function (ch) { return !!ch; })) {
@@ -1431,7 +1458,9 @@
           if (ci <= prevCyr) { fullOk = false; break; }
           prevCyr = ci;
         }
-        if (school || fullOk) return { style: 'cyrillic', labels: cyr };
+        if (school || fullOk || isLabelPermutationJS(cyr, CYRILLIC_LETTERS)) {
+          return { style: 'cyrillic', labels: cyr };
+        }
       }
     }
     return { style: 'none', labels: [] };

@@ -724,11 +724,15 @@ class AssistantService : Service() {
                 // resolved by position; re-check it with the image even when
                 // the model claims high confidence.
                 val inferredFromOrder = result.answers.any { it.textInferred }
+                // The model's own letter and text disagree, or the answer text
+                // names no visible option: re-check even at confidence 1.0.
+                val inconsistent = result.answerIssue.isNotBlank()
                 val needsDeepCheck = !fromCache &&
-                    mode != AssistMode.FAST &&
+                    (mode != AssistMode.FAST || inconsistent) &&
                     (result.confidence < escalateThreshold ||
                         (result.needsSearch && result.confidence < 0.92) ||
-                        inferredFromOrder)
+                        inferredFromOrder ||
+                        inconsistent)
                 // A deep check is the only second pass: server-side web search
                 // is not available anymore, everything runs on the user key.
                 if (needsDeepCheck) {
@@ -743,7 +747,14 @@ class AssistantService : Service() {
                                 },
                                 languageCode = language,
                                 searchContext = "Your first quick answer may be wrong " +
-                                    "(confidence ${result.confidence}). Re-evaluate carefully from the image.",
+                                    "(confidence ${result.confidence}). Re-evaluate carefully from the image." +
+                                    when (result.answerIssue) {
+                                        "letter_text_mismatch" ->
+                                            " In your previous reply the letter and the answer text pointed at DIFFERENT options — check the visible label of the chosen option and return the correct label and its exact text."
+                                        "text_no_option" ->
+                                            " In your previous reply the answer text did not match any of the listed options exactly — copy the chosen option text exactly as shown."
+                                        else -> ""
+                                    },
                                 previousJson = AiClient.resultToJson(result),
                                 includeImage = true
                             )
@@ -754,7 +765,8 @@ class AssistantService : Service() {
                 }
 
                 if (!fromCache && result.labelsVisible && result.question.isNotBlank() &&
-                    result.confidence >= 0.7 && result.answers.isNotEmpty()
+                    result.confidence >= 0.7 && result.answers.isNotEmpty() &&
+                    result.answerIssue.isBlank()
                 ) {
                     SettingsStore.cachePut(
                         PresetAnswers.normalize(result.question),
