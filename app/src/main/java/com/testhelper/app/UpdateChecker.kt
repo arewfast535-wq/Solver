@@ -42,8 +42,10 @@ object UpdateChecker {
     private const val CHECK_INTERVAL_MS = 2 * 60 * 60 * 1000L
     private const val FAIL_RETRY_MS = 10 * 60 * 1000L
     private const val SNOOZE_MS = 48 * 60 * 60 * 1000L
+    private const val MANUAL_COOLDOWN_MS = 30_000L
     private const val KEY_LAST_CHECK = "last_check_ms"
     private const val KEY_LAST_FAIL = "last_fail_ms"
+    private const val KEY_LAST_MANUAL = "last_manual_check_ms"
 
     // The banner is a quiet reminder after "Пізніше": it stays on the home
     // screen while the installed build is outdated. Closing the banner hides
@@ -237,7 +239,7 @@ object UpdateChecker {
      * [onResult] is called on a background thread (cached hit may fire
      * immediately). Passes null when no newer version should be shown.
      */
-    fun check(context: Context, onResult: (Info?) -> Unit) {
+    fun check(context: Context, force: Boolean = false, onResult: (Info?) -> Unit) {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -258,7 +260,16 @@ object UpdateChecker {
         val lastFail = prefs.getLong(KEY_LAST_FAIL, 0L)
         val lastAttempt = maxOf(lastCheck, lastFail)
         val waitMs = if (lastFail > lastCheck) FAIL_RETRY_MS else CHECK_INTERVAL_MS
-        if (now - lastAttempt < waitMs) {
+        if (force) {
+            // A manual check bypasses the 2h/10min window, but a short cooldown
+            // still protects the GitHub API from repeated taps.
+            val lastManual = prefs.getLong(KEY_LAST_MANUAL, 0L)
+            if (lastManual > 0 && now - lastManual < MANUAL_COOLDOWN_MS) {
+                if (cached == null) onResult(null)
+                return
+            }
+            prefs.edit().putLong(KEY_LAST_MANUAL, now).apply()
+        } else if (now - lastAttempt < waitMs) {
             // Do not follow a cached hit with null: that would reset the UI.
             if (cached == null) onResult(null)
             return

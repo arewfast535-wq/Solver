@@ -9,6 +9,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
@@ -959,6 +961,7 @@ private fun HelperScreen() {
                         onOpenPrepTest = { screen = AppScreen.PREP },
                         onOpenOwnKey = { screen = AppScreen.OWN_KEY },
                         onOpenTelegram = { openTelegramChannel() },
+                        onUpdateFound = { updateInfo = it },
                         statsLaunches = statsLaunches,
                         statsAnswers = statsAnswers
                     )
@@ -2174,10 +2177,14 @@ private fun SettingsScreen(
     onOpenPrepTest: () -> Unit,
     onOpenOwnKey: () -> Unit,
     onOpenTelegram: () -> Unit,
+    onUpdateFound: (UpdateChecker.Info) -> Unit,
     statsLaunches: Int,
     statsAnswers: Int
 ) {
     val p = LocalPalette.current
+    val context = LocalContext.current
+    var updateChecking by remember { mutableStateOf(false) }
+    var updateCheckMessage by remember { mutableStateOf("") }
     val ownPreset = OwnProviders.byId(SettingsStore.ownProvider)
     val ownCfg = SettingsStore.ownProviderConfig()
     val ownKeyCount = SettingsStore.ownKeys(ownPreset.id).size
@@ -2404,6 +2411,40 @@ private fun SettingsScreen(
             SliderRow(title = "Відповідей отримано", value = "$statsAnswers")
             HorizontalDivider(color = p.stroke)
             SliderRow(title = "Версія застосунку", value = BuildConfig.VERSION_NAME)
+            OutlinedButton(
+                onClick = {
+                    if (!updateChecking) {
+                        updateChecking = true
+                        updateCheckMessage = ""
+                        // Manual check: bypass the 2h automatic-check cache, but
+                        // keep the short cooldown inside UpdateChecker.
+                        UpdateChecker.check(context, force = true) { info ->
+                            Handler(Looper.getMainLooper()).post {
+                                updateChecking = false
+                                if (info != null) {
+                                    updateCheckMessage = "Доступна версія ${info.version}"
+                                    onUpdateFound(info)
+                                } else {
+                                    updateCheckMessage = "У вас остання версія"
+                                }
+                            }
+                        }
+                    }
+                },
+                enabled = !updateChecking,
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                shape = RoundedCornerShape(15.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Coral)
+            ) {
+                Text(
+                    if (updateChecking) "Перевіряю…" else "Перевірити оновлення",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            if (updateCheckMessage.isNotBlank()) {
+                Text(updateCheckMessage, fontSize = 12.sp, color = p.muted)
+            }
             if (BuildConfig.TG_CHANNEL_URL.isNotBlank()) {
                 Row {
                     Spacer(Modifier.weight(1f))
