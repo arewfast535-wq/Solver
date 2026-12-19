@@ -2087,6 +2087,18 @@ object AiClient {
             .replace(quoted, "$1\"$2\":")
     }
 
+    /**
+     * Models occasionally drop the OPENING quote of a key while keeping the
+     * closing one: {"x":42,y":92,w":688,h":28}. The stray quote then opens a
+     * string for the brace scanner and the whole object is lost. Restore the
+     * missing quote before any scanning happens.
+     */
+    private fun repairMissingKeyQuotes(raw: String): String {
+        if (!raw.contains('"')) return raw
+        return Regex("([,{]\\s*)([A-Za-z_][A-Za-z0-9_]*)\"\\s*:")
+            .replace(raw) { m -> m.groupValues[1] + "\"" + m.groupValues[2] + "\":" }
+    }
+
     private fun parseJsonObjectLenient(candidate: String): JSONObject? {
         val escaped = repairJsonEscapes(candidate)
         val repaired = stripTrailingCommas(repairStrayBraces(escaped))
@@ -2121,18 +2133,26 @@ object AiClient {
             .replace("```json", "", ignoreCase = true)
             .replace("```", "")
             .trim()
-        val out = mutableListOf<JSONObject>()
-        var from = 0
-        while (true) {
-            val start = cleaned.indexOf('{', from)
-            if (start < 0) break
-            val candidate = balancedJsonObject(cleaned, start)
-            if (candidate != null) {
-                parseJsonObjectLenient(candidate)?.let { out.add(it) }
+        fun scan(text: String): List<JSONObject> {
+            val out = mutableListOf<JSONObject>()
+            var from = 0
+            while (true) {
+                val start = text.indexOf('{', from)
+                if (start < 0) break
+                val candidate = balancedJsonObject(text, start)
+                if (candidate != null) {
+                    parseJsonObjectLenient(candidate)?.let { out.add(it) }
+                }
+                from = start + 1
             }
-            from = start + 1
+            return out
         }
-        return out
+        val direct = scan(cleaned)
+        if (direct.isNotEmpty()) return direct
+        // A dropped opening quote on a key breaks the brace scanner, so retry
+        // on the repaired text only when the direct scan found nothing.
+        val repaired = repairMissingKeyQuotes(cleaned)
+        return if (repaired != cleaned) scan(repaired) else direct
     }
 
     private fun extractJsonObject(raw: String): String? {

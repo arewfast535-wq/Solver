@@ -106,6 +106,22 @@ class ProviderResponseTest {
     }
 
     @Test
+    fun parsesAnswerWhenModelDropsOpeningQuoteOfCoordinateKeys() {
+        // Real Gemini 3.1 Flash-Lite output: `"x":42,y":92,w":688,h":28`.
+        val raw = """
+            {"solution":"Розкриваємо дужки.","question":"Оберіть усі правильні рівності.",
+             "question_box":{"x":42,y":92,w":688,h":28},
+             "options":["А) 8x + 12 = 4(2x + 3)","Б) 14a - 21 = 7(2a - 3)"],
+             "answers":[{"text":"А) 8x + 12 = 4(2x + 3)","letter":"А","input":false,"x":42,y":138,w":916,h":88},
+                        {"text":"Б) 14a - 21 = 7(2a - 3)","letter":"Б","input":false,"x":42,y":200,w":916,h":88}],
+             "explanation":"Рівності А та Б є тотожностями.","confidence":1}
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertEquals(2, r.answers.size)
+        assertEquals(listOf("А", "Б"), r.answers.map { it.letter })
+    }
+
+    @Test
     fun ignoresReasoningTruncatedByTokenLimitWhenContentEmpty() {
         val truncated = """{"choices":[{"finish_reason":"length","message":{"content":"","reasoning":"{\"index\":0,\"letter\":\"A\",\"text\":\"draft\"}"}}]}"""
         assertTrue(runCatching { AiClient.extractContent(truncated) }.isFailure)
