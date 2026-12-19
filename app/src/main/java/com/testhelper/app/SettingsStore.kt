@@ -365,6 +365,32 @@ object SettingsStore {
 
     fun hasOwnProvider(): Boolean = ownProviderConfig() != null
 
+    // --- Optional Exa web search (own key, stored only on this device) ---
+
+    /**
+     * The user's own Exa API key. Never included in telemetry/settings events
+     * (so recordSettingChange must not be called for it) and never sent to
+     * the Solver backend; only direct requests go to api.exa.ai.
+     */
+    var exaKey: String
+        get() = prefsCache.getString("exa_key", "")?.trim().orEmpty()
+        set(value) {
+            val clean = value.trim()
+            val edit = prefsCache.edit()
+            if (clean.isBlank()) edit.remove("exa_key") else edit.putString("exa_key", clean)
+            edit.apply()
+        }
+
+    fun hasExaKey(): Boolean = exaKey.isNotBlank()
+
+    /** Verify every answer with Exa automatically (off = only the card button). */
+    var exaAutoVerify: Boolean
+        get() = prefsCache.getBoolean("exa_auto_verify", false)
+        set(value) {
+            prefsCache.edit().putBoolean("exa_auto_verify", value).apply()
+            recordSettingChange("exa_auto_verify", value.toString())
+        }
+
     // --- Premium promo access (one-time code, server-enforced entitlement) ---
 
     /**
@@ -802,9 +828,22 @@ object SettingsStore {
     fun saveHistory(item: HistoryItem) {
         val list = loadHistory().toMutableList()
         list.add(0, item)
-        val trimmed = list.take(20)
+        writeHistory(list.take(20))
+    }
+
+    /** Replaces the most recent history row (used after an Exa re-check). */
+    fun updateLatestHistory(question: String, answer: String, explanation: String) {
+        val list = loadHistory().toMutableList()
+        if (list.isEmpty()) return
+        val top = list[0]
+        if (question.isNotBlank() && top.question != question) return
+        list[0] = top.copy(answer = answer, explanation = explanation)
+        writeHistory(list)
+    }
+
+    private fun writeHistory(list: List<HistoryItem>) {
         val arr = JSONArray()
-        trimmed.forEach { h ->
+        list.forEach { h ->
             arr.put(
                 JSONObject()
                     .put("t", h.timeMs)

@@ -968,7 +968,8 @@ object AiClient {
     fun analyzeTextQuestion(
         question: String,
         languageCode: String,
-        mode: AssistMode = AssistMode.FAST
+        mode: AssistMode = AssistMode.FAST,
+        searchContext: String? = null
     ): VideoResult {
         if (!hasProviderKey()) throw AiException(NO_ACCESS_MESSAGE)
         val langName = if (languageCode == "en") "English" else "Ukrainian"
@@ -988,8 +989,13 @@ object AiClient {
             "The question is in $langName."
         val messages = JSONArray()
         messages.put(JSONObject().put("role", "system").put("content", system))
+        val userContent = if (searchContext.isNullOrBlank()) {
+            question
+        } else {
+            question + "\n\n" + searchContext
+        }
         messages.put(
-            JSONObject().put("role", "user").put("content", question)
+            JSONObject().put("role", "user").put("content", userContent)
         )
         val body = JSONObject()
             .put("model", MODEL)

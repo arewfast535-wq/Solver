@@ -502,9 +502,26 @@ private fun HelperScreen() {
             // client), so a list finishes much faster than sequentially.
             val deferred = lines.map { qText ->
                 async(kotlinx.coroutines.Dispatchers.IO) {
+                    val query = if (SettingsStore.hasExaKey() && SettingsStore.exaAutoVerify) {
+                        ExaClient.buildQuery(qText, extractOptionsFromText(qText))
+                    } else {
+                        ""
+                    }
+                    val digest = if (query.isNotBlank()) {
+                        ExaClient.searchDigest(query)
+                    } else {
+                        null
+                    }
+                    val searchUsed = digest != null
+                    val searchContext = digest?.let { ExaClient.verificationPrompt(it) }
                     val startedMs = System.currentTimeMillis()
                     val r = try {
-                        AiClient.analyzeTextQuestion(qText, SettingsStore.answerLanguage, useMode)
+                        AiClient.analyzeTextQuestion(
+                            qText,
+                            SettingsStore.answerLanguage,
+                            useMode,
+                            searchContext = searchContext
+                        )
                     } catch (_: Exception) {
                         null
                     }
@@ -520,6 +537,7 @@ private fun HelperScreen() {
                                 .put("explanation", r.explanation.take(240))
                                 .put("durationMs", System.currentTimeMillis() - startedMs)
                                 .put("confidence", r.confidence)
+                                .put("searchUsed", searchUsed)
                                 .put("keyIndex", AiClient.lastProviderCode)
                                 .put("tokens", AiClient.lastTotalTokens)
                                 .put("promptTokens", AiClient.lastPromptTokens)
@@ -2425,6 +2443,10 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
     var quotaMessage by remember { mutableStateOf("") }
     var quotaBusy by remember { mutableStateOf(false) }
     var promoBusy by remember { mutableStateOf(false) }
+    var exaInput by remember { mutableStateOf("") }
+    var showExaKey by remember { mutableStateOf(false) }
+    var exaMessage by remember { mutableStateOf("") }
+    var exaAuto by remember { mutableStateOf(SettingsStore.exaAutoVerify) }
     var clockTick by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -3006,6 +3028,164 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
             }
         }
 
+        val exaSaved = SettingsStore.hasExaKey()
+        InfoCard {
+            Text("Пошук в інтернеті (Exa)", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
+            Text(
+                "Необов'язково. Основна модель відповідає як завжди, а Exa допомагає перевірити відповідь за результатами пошуку. Ключ Exa зберігається лише на цьому телефоні; у пошук іде лише текст питання, без скріншота.",
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                color = p.muted
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(if (exaSaved) ReadyGreen.copy(alpha = 0.14f) else p.soft),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        if (exaSaved) "✓" else "🔎",
+                        fontSize = if (exaSaved) 15.sp else 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (exaSaved) ReadyGreen else p.muted
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        if (exaSaved) "Ключ Exa додано" else "Ключ Exa не додано",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = p.ink
+                    )
+                    Text(
+                        if (exaSaved) {
+                            "На картці відповіді з'явиться кнопка «Перевірити з пошуком»"
+                        } else {
+                            "Додайте ключ, щоб перевіряти відповіді з пошуком"
+                        },
+                        fontSize = 11.5.sp,
+                        color = p.muted
+                    )
+                }
+            }
+            TextButton(onClick = {
+                runCatching {
+                    context.startActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse("https://dashboard.exa.ai/api-keys"))
+                    )
+                }
+            }) {
+                Text("Отримати ключ Exa", fontSize = 13.sp, color = Coral)
+            }
+            OutlinedTextField(
+                value = exaInput,
+                onValueChange = { exaInput = it; exaMessage = "" },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Ключ Exa", fontSize = 13.sp) },
+                placeholder = { Text("Вставте ключ Exa (необов'язково)", fontSize = 12.5.sp) },
+                singleLine = true,
+                visualTransformation = if (showExaKey) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Coral.copy(alpha = 0.65f),
+                    unfocusedBorderColor = p.stroke,
+                    focusedContainerColor = p.soft,
+                    unfocusedContainerColor = p.soft,
+                    focusedTextColor = p.ink,
+                    unfocusedTextColor = p.ink,
+                    focusedLabelColor = p.coralDeep,
+                    unfocusedLabelColor = p.muted,
+                    cursorColor = Coral
+                ),
+                shape = RoundedCornerShape(16.dp)
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { showExaKey = !showExaKey }) {
+                    Text(if (showExaKey) "Сховати" else "Показати", fontSize = 13.sp, color = Coral)
+                }
+                Spacer(Modifier.weight(1f))
+                Text("Зберігається лише на телефоні", fontSize = 10.5.sp, color = p.faint)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        SettingsStore.exaKey = exaInput.trim()
+                        exaInput = ""
+                        exaMessage = "Ключ Exa збережено"
+                    },
+                    enabled = exaInput.isNotBlank(),
+                    modifier = Modifier.weight(1f).height(44.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color.White)
+                ) {
+                    Text("Зберегти ключ", fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                }
+                if (exaSaved) {
+                    OutlinedButton(
+                        onClick = {
+                            SettingsStore.exaKey = ""
+                            SettingsStore.exaAutoVerify = false
+                            exaAuto = false
+                            exaMessage = "Ключ Exa видалено"
+                        },
+                        modifier = Modifier.height(44.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Coral)
+                    ) {
+                        Text("Видалити", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+            if (exaMessage.isNotBlank()) {
+                Text(
+                    exaMessage,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (exaMessage.contains("збережено")) ReadyGreen else p.coralDeep
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Перевіряти всі відповіді з пошуком",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = p.ink
+                    )
+                    Text(
+                        "Після кожного питання Solver шукатиме в Exa й робитиме другий запит до моделі — це подвійний ліміт. Без перемикача перевірка запускається кнопкою на картці.",
+                        fontSize = 11.5.sp,
+                        lineHeight = 15.sp,
+                        color = p.muted
+                    )
+                }
+                Switch(
+                    checked = exaAuto,
+                    onCheckedChange = {
+                        exaAuto = it
+                        SettingsStore.exaAutoVerify = it
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = Coral,
+                        checkedBorderColor = Coral,
+                        uncheckedThumbColor = Color.White,
+                        uncheckedTrackColor = p.soft,
+                        uncheckedBorderColor = p.stroke
+                    )
+                )
+            }
+            Text(
+                "Exa Starter — безкоштовно \$10 на місяць (скидається 1-го числа, не накопичується); цього вистачає на сотні перевірок.",
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                color = p.muted
+            )
+        }
+
         InfoCard {
             Text("Як це працює", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
             Text(
@@ -3013,6 +3193,7 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                     "• Запити йдуть напряму до вашого провайдера — витрати й ліміти ваші.\n" +
                     "• Якщо модель або ключ не працює чи вичерпав ліміт, Solver тихо пробує наступний ключ, іншу модель або інший налаштований провайдер.\n" +
                     "• Повідомлення про помилку з'являється лише коли всі доступні моделі перестали відповідати.\n" +
+                    "• Exa (необов'язково) — лише пошук для перевірки відповіді; ключ Exa зберігається на телефоні й не надсилається на сервер Solver.\n" +
                     "• Безкоштовні ключі: Google AI Studio (Gemini), Groq Console, OpenRouter (моделі з «free»).",
                 fontSize = 12.5.sp,
                 lineHeight = 18.sp,
