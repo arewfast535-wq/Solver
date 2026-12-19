@@ -80,13 +80,6 @@ class AssistantService : Service() {
     @Volatile
     private var busy = false
 
-    // Last answer + screenshot kept (only while an Exa key is set) so the
-    // user can re-check this exact question from the answer card with Exa.
-    private var lastVerifyResult: AnalysisResult? = null
-    private var lastVerifyBitmap: android.graphics.Bitmap? = null
-    @Volatile
-    private var verifyBusy = false
-
     // Filming mode: scripted preset answers by tap order (no screen capture).
     private var videoTapIndex = 0
 
@@ -181,7 +174,6 @@ class AssistantService : Service() {
         mainHandler.removeCallbacksAndMessages(null)
         removeAnswerCard()
         removeBubble()
-        clearVerifyState()
         try {
             capturer?.release()
         } catch (_: Exception) {
@@ -385,7 +377,6 @@ class AssistantService : Service() {
     private fun showAnswerInBubble(text: String) {
         val bv = bubbleView ?: return
         removeAnswerCard()
-        clearVerifyState()
         bv.answerText = text
         val paint = android.graphics.Paint().apply {
             textSize = dp(13f).toFloat()
@@ -639,7 +630,6 @@ class AssistantService : Service() {
             val startedMs = System.currentTimeMillis()
             try {
                 removeAnswerCard()
-                clearVerifyState()
                 revertBubbleAnswer()
                 delay(160)
 
@@ -854,14 +844,6 @@ class AssistantService : Service() {
                         explanation = result.explanation
                     )
                 }
-                // Keep the screenshot + answer while an Exa key is set so the
-                // card's "Перевірити з пошуком" button can re-check this exact
-                // question (the capture bitmap is recycled in finally below).
-                clearVerifyState()
-                if (result.answers.isNotEmpty() && SettingsStore.hasExaKey()) {
-                    val keep = withContext(Dispatchers.IO) { copyForVerify(bitmap!!) }
-                    storeVerifyState(result, keep)
-                }
                 showResultCard(result, verified = exaVerified)
                 if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(45)
             } catch (e: Exception) {
@@ -921,135 +903,15 @@ class AssistantService : Service() {
         else -> AssistMode.BALANCED
     }
 
-    /** Downscaled copy (same 900px limit as AiClient) kept for a later Exa re-check. */
-    private fun copyForVerify(src: android.graphics.Bitmap): android.graphics.Bitmap? {
-        return try {
-            if (src.width > 900) {
-                val nh = (900f * src.height / src.width).toInt().coerceAtLeast(1)
-                android.graphics.Bitmap.createScaledBitmap(src, 900, nh, true)
-            } else {
-                src.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun clearVerifyState() {
-        lastVerifyResult = null
-        val old = lastVerifyBitmap
-        lastVerifyBitmap = null
-        if (old != null && !verifyBusy) {
-            try {
-                old.recycle()
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    private fun storeVerifyState(result: AnalysisResult, bmp: android.graphics.Bitmap?) {
-        lastVerifyResult = result
-        if (bmp != null) {
-            val old = lastVerifyBitmap
-            lastVerifyBitmap = bmp
-            if (old != null && old !== bmp && !verifyBusy) {
-                try {
-                    old.recycle()
-                } catch (_: Exception) {
-                }
-            }
-        }
-    }
-
-    private fun historyAnswer(result: AnalysisResult): String =
-        if (result.answers.isNotEmpty() && result.answers.all { it.letter.isNotBlank() }) {
-            result.answers.joinToString(", ") { it.letter }
-        } else {
-            result.answers.joinToString(" • ") { it.text }
-        }
-
-    /** Card button "🔎 Перевірити з пошуком": Exa search + one careful model pass. */
-    private fun startExaVerify() {
-        if (verifyBusy || busy) return
-        val base = lastVerifyResult ?: return
-        val bmp = lastVerifyBitmap ?: return
-        if (base.answers.isEmpty() || !SettingsStore.hasExaKey()) return
-        val query = ExaClient.buildQuery(base.question, base.options)
-        if (query.isBlank()) {
-            Toast.makeText(
-                this, "Не вдалося розпізнати текст питання для пошуку", Toast.LENGTH_SHORT
-            ).show()
-            return
-        }
-        verifyBusy = true
-        val mode = SettingsStore.mode
-        val language = SettingsStore.answerLanguage
-        showResultCard(base, verified = false, verifying = true, allowPill = false)
-        scope.launch {
-            var updated: AnalysisResult? = null
-            try {
-                val digest = withContext(Dispatchers.IO) { ExaClient.searchDigest(query) }
-                if (digest != null) {
-                    val r2 = withContext(Dispatchers.IO) {
-                        AiClient.analyzeScreenshot(
-                            bitmap = bmp,
-                            mode = verifyMode(mode),
-                            languageCode = language,
-                            searchContext = ExaClient.verificationPrompt(digest),
-                            previousJson = AiClient.resultToJson(base),
-                            includeImage = true
-                        )
-                    }
-                    if (r2.answers.isNotEmpty()) updated = mergeInputFlags(r2, base)
-                }
-            } catch (_: Exception) {
-                updated = null
-            } finally {
-                verifyBusy = false
-            }
-            // A newer analysis replaced this question while Exa was searching.
-            if (lastVerifyResult !== base) {
-                if (lastVerifyBitmap !== bmp && !bmp.isRecycled) {
-                    try {
-                        bmp.recycle()
-                    } catch (_: Exception) {
-                    }
-                }
-                return@launch
-            }
-            val res = updated
-            if (res != null) {
-                lastVerifyResult = res
-                SettingsStore.updateLatestHistory(
-                    res.question, historyAnswer(res), res.explanation
-                )
-                showResultCard(res, verified = true, allowPill = false)
-            } else {
-                showResultCard(base, verified = false, allowPill = false)
-                Toast.makeText(
-                    this@AssistantService,
-                    "Не вдалося перевірити з пошуком — відповідь без змін",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        }
-    }
-
     // ---------- answer card overlay ----------
 
     private fun showResultCard(
         result: AnalysisResult,
-        verified: Boolean = false,
-        verifying: Boolean = false,
-        allowPill: Boolean = true
+        verified: Boolean = false
     ) {
-        val canVerify = SettingsStore.hasExaKey() && result.answers.isNotEmpty() &&
-            ExaClient.buildQuery(result.question, result.options).isNotBlank()
-        val manualVerify = canVerify && !verified && !verifying
         // Short answers (including several correct options / matching pairs /
-        // several typed blanks) can be shown right inside the bubble. When a
-        // manual Exa check is available keep the card so the button is reachable.
-        if (allowPill && !manualVerify && SettingsStore.answerOutput == "button" &&
+        // several typed blanks) can be shown right inside the bubble.
+        if (SettingsStore.answerOutput == "button" &&
             result.answers.isNotEmpty()
         ) {
             val allHaveLetters = result.answers.all { it.letter.isNotBlank() }
@@ -1106,12 +968,11 @@ class AssistantService : Service() {
                 answerText + if (explanation.isNotBlank()) "\n$explanation" else ""
             else -> explanation
         }
-        val keepOpen = manualVerify || verifying
         showCard(
             title = if (result.answers.isEmpty()) "Підказка" else "Правильна відповідь",
             answer = answerText,
             body = bodyText,
-            autoDismissMs = if (keepOpen || SettingsStore.answerHoldSec <= 0) {
+            autoDismissMs = if (SettingsStore.answerHoldSec <= 0) {
                 Long.MAX_VALUE
             } else {
                 SettingsStore.answerHoldSec * 1000L
@@ -1119,14 +980,7 @@ class AssistantService : Service() {
             boxes = result.answers.mapNotNull { it.box },
             questionBox = result.questionBox,
             letterText = letterText,
-            verifyLabel = when {
-                verifying -> "🔎 Перевіряю з пошуком…"
-                verified -> "✓ Перевірено з пошуком (Exa)"
-                manualVerify -> "🔎 Перевірити з пошуком"
-                else -> ""
-            },
-            verifyClickable = manualVerify,
-            onVerify = { startExaVerify() }
+            verifyLabel = if (verified) "✓ Перевірено з пошуком (Exa)" else ""
         )
     }
 
@@ -1149,9 +1003,7 @@ class AssistantService : Service() {
         boxes: List<BoxNorm> = emptyList(),
         questionBox: BoxNorm? = null,
         letterText: String = "",
-        verifyLabel: String = "",
-        verifyClickable: Boolean = false,
-        onVerify: (() -> Unit)? = null
+        verifyLabel: String = ""
     ) {
         removeAnswerCard()
 
@@ -1268,28 +1120,17 @@ class AssistantService : Service() {
                 textSize = 13f
                 typeface = fontSemi
                 gravity = Gravity.CENTER
-                setTextColor(
-                    when {
-                        verifyLabel.startsWith("✓") -> Color.parseColor("#4ADE80")
-                        verifyClickable -> Color.parseColor("#FF8A66")
-                        else -> Color.parseColor("#A9A9B4")
-                    }
-                )
+                setTextColor(Color.parseColor("#4ADE80"))
                 setPadding(pd(11f), pd(8f), pd(11f), pd(8f))
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = pd(12f).toFloat()
-                    setColor(Color.parseColor(if (verifyClickable) "#2E2A2C" else "#24242B"))
-                    if (verifyClickable) setStroke(pd(1f), Color.parseColor("#FF4D2E"))
+                    setColor(Color.parseColor("#24242B"))
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = pd(9f) }
-                if (verifyClickable) {
-                    isClickable = true
-                    setOnClickListener { onVerify?.invoke() }
-                }
             }
             card.addView(verifyView)
         }

@@ -2446,7 +2446,7 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
     var exaInput by remember { mutableStateOf("") }
     var showExaKey by remember { mutableStateOf(false) }
     var exaMessage by remember { mutableStateOf("") }
-    var exaAuto by remember { mutableStateOf(SettingsStore.exaAutoVerify) }
+    var exaAuto by remember { mutableStateOf(SettingsStore.exaAutoVerify && SettingsStore.hasExaKey()) }
     var clockTick by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -3028,7 +3028,7 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
             }
         }
 
-        val exaSaved = SettingsStore.hasExaKey()
+        var exaSaved by remember { mutableStateOf(SettingsStore.hasExaKey()) }
         InfoCard {
             Text("Пошук в інтернеті (Exa)", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = p.ink)
             Text(
@@ -3062,7 +3062,7 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                     )
                     Text(
                         if (exaSaved) {
-                            "На картці відповіді з'явиться кнопка «Перевірити з пошуком»"
+                            "Увімкніть перемикач нижче, щоб перевіряти відповіді з пошуком"
                         } else {
                             "Додайте ключ, щоб перевіряти відповіді з пошуком"
                         },
@@ -3113,6 +3113,7 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                 Button(
                     onClick = {
                         SettingsStore.exaKey = exaInput.trim()
+                        exaSaved = SettingsStore.hasExaKey()
                         exaInput = ""
                         exaMessage = "Ключ Exa збережено"
                     },
@@ -3128,6 +3129,7 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                         onClick = {
                             SettingsStore.exaKey = ""
                             SettingsStore.exaAutoVerify = false
+                            exaSaved = false
                             exaAuto = false
                             exaMessage = "Ключ Exa видалено"
                         },
@@ -3156,7 +3158,7 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                         color = p.ink
                     )
                     Text(
-                        "Після кожного питання Solver шукатиме в Exa й робитиме другий запит до моделі — це подвійний ліміт. Без перемикача перевірка запускається кнопкою на картці.",
+                        "Після кожного питання Solver шукатиме в Exa й робитиме другий запит до моделі — це подвійний ліміт. Якщо перемикач вимкнено, пошук не використовується.",
                         fontSize = 11.5.sp,
                         lineHeight = 15.sp,
                         color = p.muted
@@ -3164,6 +3166,7 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                 }
                 Switch(
                     checked = exaAuto,
+                    enabled = exaSaved,
                     onCheckedChange = {
                         exaAuto = it
                         SettingsStore.exaAutoVerify = it

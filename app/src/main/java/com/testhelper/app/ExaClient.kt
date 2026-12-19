@@ -11,8 +11,8 @@ import java.util.concurrent.TimeUnit
  * Optional web-search helper for the user's own Exa API key.
  *
  * The main answer model stays the same; Exa only supplies a compact digest of
- * web results that the main model can use to double-check its answer (manual
- * button on the answer card or the "verify every answer" setting). Calls go
+ * web results that the main model can use to double-check its answer when the
+ * "verify every answer" setting is on. Calls go
  * straight from the device to api.exa.ai; the key is never sent to the Solver
  * backend and is never included in telemetry.
  */
@@ -130,7 +130,9 @@ object ExaClient {
         append(digest)
         append("\n\nUse these results ONLY as a hint to verify the answer. ")
         append("Change the answer only if a result clearly refers to this exact question and directly proves another option. ")
-        append("Ignore unrelated or doubtful results. For math/numeric tasks trust your own calculation and the screenshot. ")
+        append("Ignore unrelated or doubtful results. ")
+        append("For math/numeric tasks: look only for this exact same problem/example. If no result shows the same exact problem, ignore the results and trust your own calculation. ")
+        append("If a result shows the same problem, compare its calculation/answer with yours; if that found calculation or answer is wrong or disagrees, recalculate the problem yourself from the image and trust your own verified result. ")
         append("Keep boxes and labels aligned with the image. needs_search=false.")
     }
 }

@@ -383,7 +383,7 @@ object SettingsStore {
 
     fun hasExaKey(): Boolean = exaKey.isNotBlank()
 
-    /** Verify every answer with Exa automatically (off = only the card button). */
+    /** Verify every answer with Exa automatically (off = Exa is not used). */
     var exaAutoVerify: Boolean
         get() = prefsCache.getBoolean("exa_auto_verify", false)
         set(value) {
@@ -829,16 +829,6 @@ object SettingsStore {
         val list = loadHistory().toMutableList()
         list.add(0, item)
         writeHistory(list.take(20))
-    }
-
-    /** Replaces the most recent history row (used after an Exa re-check). */
-    fun updateLatestHistory(question: String, answer: String, explanation: String) {
-        val list = loadHistory().toMutableList()
-        if (list.isEmpty()) return
-        val top = list[0]
-        if (question.isNotBlank() && top.question != question) return
-        list[0] = top.copy(answer = answer, explanation = explanation)
-        writeHistory(list)
     }
 
     private fun writeHistory(list: List<HistoryItem>) {

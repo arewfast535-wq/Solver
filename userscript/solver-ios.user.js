@@ -99,8 +99,7 @@
 
   var lastAnswerState = null;
   var btn, label, answerDetail, busy = false, gateBusy = false, revertTimer = null;
-  var exaBusy = false;
-  var SOLVER_UI_SELECTOR = '#solver-star-btn,#solver-gear-btn,#solver-exa-btn,#solver-settings-panel,#solver-toast,#solver-blocked-notice';
+  var SOLVER_UI_SELECTOR = '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-toast,#solver-blocked-notice';
 
   function normalize(s) {
     return (s || '').replace(/\s+/g, ' ').trim();
@@ -344,11 +343,9 @@
     var pos = getStarPos();
     var b = document.getElementById('solver-star-btn');
     var g = document.getElementById('solver-gear-btn');
-    var ex = document.getElementById('solver-exa-btn');
     if (!pos) {
       if (b) { b.style.right = ''; b.style.bottom = ''; }
       if (g) { g.style.right = ''; g.style.bottom = ''; }
-      if (ex) { ex.style.right = ''; ex.style.bottom = ''; }
       return;
     }
     // Clamp after rotation / viewport resize so the floating control never
@@ -362,10 +359,6 @@
     if (g) {
       g.style.right = (right + 9) + 'px';
       g.style.bottom = gearBottomOffset(bottom) + 'px';
-    }
-    if (ex) {
-      ex.style.right = (right + 61) + 'px';
-      ex.style.bottom = gearBottomOffset(bottom) + 'px';
     }
   }
 
@@ -512,7 +505,6 @@
     label.style.fontSize = textOnly ? '' : (len <= 2 ? '27px' : (len <= 6 ? '20px' : (len <= 14 ? '16px' : '14px')));
     btn.setAttribute('aria-label', 'Solver: відповідь ' + letterVal);
     applyGhost();
-    updateExaButton();
   }
 
   function revertPill() {
@@ -525,7 +517,6 @@
     if (revertTimer) { clearTimeout(revertTimer); revertTimer = null; }
     lastAnswerState = null;
     applyGhost();
-    updateExaButton();
   }
 
   function setBusy(on) {
@@ -541,7 +532,6 @@
       btn.removeAttribute('aria-busy');
     }
     applyGhost();
-    updateExaButton();
   }
 
   function answerLetterOf(ans) {
@@ -961,7 +951,9 @@
       digest +
       '\n\nUse these results ONLY as a hint to verify the answer. ' +
       'Change the answer only if a result clearly refers to this exact question and directly proves another option. ' +
-      'Ignore unrelated or doubtful results. For math/numeric tasks trust your own calculation. ' +
+      'Ignore unrelated or doubtful results. ' +
+      'For math/numeric tasks: look only for this exact same problem/example. If no result shows the same exact problem, ignore the results and trust your own calculation. ' +
+      'If a result shows the same problem, compare its calculation/answer with yours; if that found calculation or answer is wrong or disagrees, recalculate the problem yourself from the image and trust your own verified result. ' +
       'Keep option indexes/labels aligned with the options list. needs_search=false.';
   }
 
@@ -2298,68 +2290,8 @@
     });
   }
 
-  function updateExaButton() {
-    var el = document.getElementById('solver-exa-btn');
-    if (!el) return;
-    var st = lastAnswerState;
-    var can = !!(st && exaKey() && !st.searchUsed && st.ans);
-    if (busy) can = false;
-    if (ghostOn() && ghostFlag('solver_ghost_gear', true)) can = false;
-    el.style.display = can ? 'flex' : 'none';
-    el.classList.toggle('solver-exa-busy', !!exaBusy);
-    el.setAttribute('aria-busy', exaBusy ? 'true' : 'false');
-  }
-
-  // Manual Exa check (magnifier next to the floating button): search the web
-  // for the question text, then ask the main model to re-check its answer.
-  // Any failure keeps the previous answer without an error screen.
-  function runExaVerify() {
-    if (busy || exaBusy) return;
-    var st = lastAnswerState;
-    if (!st || !st.ans || st.searchUsed || !exaKey()) return;
-    var query = exaBuildQuery(st.question, st.optionTexts);
-    if (!query) {
-      if (!ghostHideToast()) showToast('Не вдалося скласти пошуковий запит', 3000, true);
-      return;
-    }
-    if (revertTimer) { clearTimeout(revertTimer); revertTimer = null; }
-    exaBusy = true;
-    updateExaButton();
-    if (!ghostHideToast()) showToast('Перевіряю з пошуком…', 2500);
-    exaSearch(query).then(function (digest) {
-      if (!digest) return null;
-      return solveViaProvider(st.question, st.optionTexts, st.pageText || '', exaVerificationPrompt(digest));
-    }).then(function (ans) {
-      exaBusy = false;
-      var letter = ans ? answerLetterOf(ans) : '';
-      var text = ans && ans.text ? normalize(ans.text) : '';
-      if (!ans || (!letter && !text)) {
-        if (lastAnswerState === st) scheduleRevert();
-        updateExaButton();
-        if (!ghostHideToast()) showToast('Не вдалося перевірити з пошуком — відповідь без змін', 3800, true);
-        return;
-      }
-      st.ans = ans;
-      st.searchUsed = true;
-      lastAnswerState = st;
-      if (st.sig) setCachedAnswer(st.sig, ans);
-      clearMarked();
-      markOption(st.options || [], ans);
-      if (revertTimer) { clearTimeout(revertTimer); revertTimer = null; }
-      setPill(letter, ans.text || '');
-      if (!ghostHideToast()) showToast('Перевірено з пошуком' + (letter ? ': ' + letter : ''), 4500);
-      scheduleRevert();
-      updateExaButton();
-    }).catch(function () {
-      exaBusy = false;
-      if (lastAnswerState === st) scheduleRevert();
-      updateExaButton();
-      if (!ghostHideToast()) showToast('Не вдалося перевірити з пошуком — відповідь без змін', 3800, true);
-    });
-  }
-
   function solveNow() {
-    if (busy || exaBusy) return;
+    if (busy) return;
     if (!useDirectProvider()) {
       var panel = document.getElementById('solver-settings-panel');
       if (panel) setPanelOpen(panel, true);
@@ -2403,7 +2335,6 @@
         };
         setPill(cachedLetter, cached.text || '');
         markOption(options, cached);
-        updateExaButton();
         if (!ghostHideToast()) showToast(cachedLetter ? ('Відповідь: ' + cachedLetter + (cachedText ? ' — ' + cachedText.slice(0, 80) : '')) : cachedText.slice(0, 120), 6000);
         scheduleRevert();
         return;
@@ -2445,7 +2376,6 @@
           setPill(letter, ans.text || '');
           setCachedAnswer(sig, ans);
           markOption(options, ans);
-          updateExaButton();
           if (!ghostHideToast()) showToast(letter ? ('Відповідь: ' + letter + (text ? ' — ' + text.slice(0, 80) : '')) : text.slice(0, 120), 6000);
           scheduleRevert();
           statsAnswer('answer_success', {
@@ -2479,7 +2409,6 @@
       .finally(function () {
         busy = false;
         setBusy(false);
-        updateExaButton();
       });
   }
 
@@ -2656,7 +2585,10 @@
     if (clearBtn) clearBtn.style.display = key ? 'inline-block' : 'none';
     var toggle = panel.querySelector('[data-exa-auto]');
     if (toggle) {
-      if (exaAutoOn()) toggle.classList.add('solver-chip-active');
+      toggle.disabled = !key;
+      toggle.style.opacity = key ? '' : '0.45';
+      toggle.setAttribute('aria-disabled', key ? 'false' : 'true');
+      if (key && exaAutoOn()) toggle.classList.add('solver-chip-active');
       else toggle.classList.remove('solver-chip-active');
     }
   }
@@ -2903,7 +2835,6 @@
     }
     var g = document.getElementById('solver-gear-btn');
     if (g) g.style.display = (on && ghostFlag('solver_ghost_gear', true)) ? 'none' : 'flex';
-    updateExaButton();
   }
   function refreshAutoHideControls(panel) {
     if (!panel) return;
@@ -2983,8 +2914,7 @@
     trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M9.5 7V5.2h5V7M7 7l.8 11.8h8.4L17 7M10.3 10.5v4.6M13.7 10.5v4.6"/></svg>',
     close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></svg>',
     eye: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12s3.1-5 8.5-5 8.5 5 8.5 5-3.1 5-8.5 5-8.5-5-8.5-5z"/><circle cx="12" cy="12" r="2.6"/></svg>',
-    eyeOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l16 16"/><path d="M9.6 7.2A9.7 9.7 0 0 1 12 7c5.4 0 8.5 5 8.5 5a15 15 0 0 1-2.5 3M14.7 16.5A9.6 9.6 0 0 1 12 17c-5.4 0-8.5-5-8.5-5a15.4 15.4 0 0 1 3-3.5"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>',
-    search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>'
+    eyeOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l16 16"/><path d="M9.6 7.2A9.7 9.7 0 0 1 12 7c5.4 0 8.5 5 8.5 5a15 15 0 0 1-2.5 3M14.7 16.5A9.6 9.6 0 0 1 12 17c-5.4 0-8.5-5-8.5-5a15.4 15.4 0 0 1 3-3.5"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>'
   };
 
   function buildButton() {
@@ -2996,9 +2926,9 @@
       document.head.appendChild(style);
     }
     style.textContent =
-      '#solver-star-btn,#solver-gear-btn,#solver-exa-btn,#solver-settings-panel,#solver-toast,#solver-blocked-notice{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;-webkit-tap-highlight-color:transparent;}' +
-      '#solver-star-btn,#solver-gear-btn,#solver-exa-btn,#solver-settings-panel,#solver-blocked-notice{box-sizing:border-box;}' +
-      '#solver-settings-panel *,#solver-star-btn *,#solver-gear-btn *,#solver-exa-btn *,#solver-blocked-notice *{box-sizing:border-box;}' +
+      '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-toast,#solver-blocked-notice{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;-webkit-tap-highlight-color:transparent;}' +
+      '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-blocked-notice{box-sizing:border-box;}' +
+      '#solver-settings-panel *,#solver-star-btn *,#solver-gear-btn *,#solver-blocked-notice *{box-sizing:border-box;}' +
       /* floating button */
       '#solver-star-btn{position:fixed;right:16px;bottom:calc(24px + env(safe-area-inset-bottom));width:60px;height:60px;padding:0;margin:0;border-radius:999px;border:1px solid rgba(255,255,255,.24);background:linear-gradient(155deg,rgba(48,57,86,.86),rgba(15,18,30,.92));color:#fff;display:flex;align-items:center;justify-content:center;gap:8px;z-index:2147483647;cursor:pointer;overflow:hidden;backdrop-filter:blur(20px) saturate(1.6);-webkit-backdrop-filter:blur(20px) saturate(1.6);box-shadow:0 14px 34px rgba(8,12,30,.36),0 2px 8px rgba(8,12,30,.20),inset 0 1px 0 rgba(255,255,255,.28),inset 0 -1px 0 rgba(255,255,255,.06);touch-action:none;user-select:none;-webkit-user-select:none;transition:transform .18s cubic-bezier(.3,1.4,.4,1),opacity .22s ease,width .22s ease,height .22s ease,border-radius .22s ease,background .2s ease,box-shadow .2s ease;}' +
       '#solver-star-btn:active{transform:scale(.93);}' +
@@ -3031,10 +2961,6 @@
       '#solver-gear-btn svg{width:19px;height:19px;display:block;}' +
       '#solver-gear-btn:active{transform:scale(.92);}' +
       '#solver-gear-btn.solver-gear-active{border-color:rgba(255,150,110,.65);background:linear-gradient(160deg,rgba(66,50,70,.92),rgba(22,18,32,.94));color:#FFD3C2;box-shadow:0 10px 26px rgba(8,12,30,.36),0 0 0 3px rgba(255,120,90,.16),inset 0 1px 0 rgba(255,255,255,.28);}' +
-      '#solver-exa-btn{position:fixed;right:76px;bottom:calc(96px + env(safe-area-inset-bottom));width:44px;height:44px;padding:0;margin:0;border-radius:50%;border:1px solid rgba(255,150,110,.45);background:linear-gradient(160deg,rgba(66,50,70,.90),rgba(22,18,32,.92));backdrop-filter:blur(18px) saturate(1.6);-webkit-backdrop-filter:blur(18px) saturate(1.6);color:#FFD3C2;display:none;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;box-shadow:0 8px 22px rgba(8,12,30,.28),0 0 0 3px rgba(255,120,90,.12),inset 0 1px 0 rgba(255,255,255,.24);touch-action:manipulation;transition:transform .16s ease,opacity .16s ease;}' +
-      '#solver-exa-btn svg{width:19px;height:19px;display:block;}' +
-      '#solver-exa-btn:active{transform:scale(.92);}' +
-      '#solver-exa-btn.solver-exa-busy{animation:solverPulse 1.1s ease-in-out infinite;opacity:.72;}' +
       /* liquid-glass panel */
       '#solver-settings-panel{position:fixed;right:10px;left:auto;bottom:calc(148px + env(safe-area-inset-bottom));width:min(378px,calc(100vw - 20px));max-height:calc(100vh - 170px);max-height:calc(100dvh - 170px);overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;scrollbar-width:none;color:#fff;border-radius:30px;padding:0 15px 15px;z-index:2147483647;background:radial-gradient(120% 58% at 100% 0%,rgba(255,120,85,.16),transparent 58%),radial-gradient(100% 55% at 0% 100%,rgba(92,140,255,.13),transparent 60%),linear-gradient(168deg,rgba(36,43,68,.988) 0%,rgba(21,25,40,.993) 48%,rgba(12,14,24,.997) 100%);backdrop-filter:blur(28px) saturate(1.6);-webkit-backdrop-filter:blur(28px) saturate(1.6);border:1px solid rgba(255,255,255,.16);box-shadow:0 28px 70px rgba(6,10,28,.5),0 4px 16px rgba(6,10,28,.28),inset 0 1px 0 rgba(255,255,255,.24),inset 0 -1px 0 rgba(255,255,255,.05);animation:solverPanelIn .30s cubic-bezier(.2,.9,.25,1.08);}' +
       '#solver-settings-panel::-webkit-scrollbar{display:none;}' +
@@ -3259,11 +3185,6 @@
         gearEl.style.right = (nr + 9) + 'px';
         gearEl.style.bottom = gearBottomOffset(nb) + 'px';
       }
-      var exaEl = document.getElementById('solver-exa-btn');
-      if (exaEl) {
-        exaEl.style.right = (nr + 61) + 'px';
-        exaEl.style.bottom = gearBottomOffset(nb) + 'px';
-      }
     });
     function endDrag() {
       if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
@@ -3290,22 +3211,6 @@
     gear.innerHTML = ICON.sliders;
     gear.setAttribute('aria-label', 'Solver: налаштування');
     document.body.appendChild(gear);
-
-    var exaBtn = document.createElement('button');
-    exaBtn.id = 'solver-exa-btn';
-    exaBtn.type = 'button';
-    exaBtn.innerHTML = ICON.search;
-    exaBtn.setAttribute('aria-label', 'Solver: перевірити з пошуком');
-    exaBtn.style.display = 'none';
-    ['pointerdown', 'mousedown', 'touchstart'].forEach(function (ev) {
-      exaBtn.addEventListener(ev, function (e) { e.stopPropagation(); }, { passive: true });
-    });
-    exaBtn.addEventListener('click', function (e) {
-      e.stopPropagation();
-      e.preventDefault();
-      runExaVerify();
-    });
-    document.body.appendChild(exaBtn);
 
     var panel = document.createElement('div');
     panel.id = 'solver-settings-panel';
@@ -3362,10 +3267,10 @@
         '<div class="solver-sec">Пошук в інтернеті (Exa)</div>' +
         '<div class="solver-card">' +
           '<div class="solver-field"><label>Ключ Exa (необов\'язково)</label><div class="solver-key-row"><input id="solver-exa-key-input" type="password" placeholder="Вставте ключ Exa; у пошук іде лише текст питання" autocapitalize="off" autocorrect="off" spellcheck="false"><button type="button" id="solver-exa-key-eye" class="solver-key-eye" aria-label="Показати ключ Exa">' + ICON.eye + '</button></div></div>' +
-          '<button type="button" data-exa-auto="1" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Перевіряти всі відповіді з пошуком</span><span class="solver-row-sub">Другий запит до моделі — подвійний ліміт</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
+          '<button type="button" data-exa-auto="1" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Перевіряти всі відповіді з пошуком</span><span class="solver-row-sub">Exa шукатиме перед запитом до моделі</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
         '</div>' +
         '<div class="solver-key-state" id="solver-exa-state"><span class="solver-key-state-dot"></span><span id="solver-exa-state-text" style="flex:1">Ключ Exa не додано</span><button type="button" id="solver-exa-clear" class="solver-key-remove" style="display:none">Видалити</button></div>' +
-        '<div class="solver-note">Необов\'язково: Exa лише допомагає перевірити відповідь за результатами пошуку. Ключ зберігається на пристрої; ключі провайдера й Exa не надсилаються на сервер Solver. Exa Starter — безкоштовно $10/міс (скидається 1-го числа).</div>' +
+        '<div class="solver-note">Необов\'язково: Exa лише допомагає перевірити відповідь за результатами пошуку. Якщо перемикач вимкнено, пошук не використовується. Ключ зберігається на пристрої; ключі провайдера й Exa не надсилаються на сервер Solver. Exa Starter — безкоштовно $10/міс (скидається 1-го числа).</div>' +
         '<div class="solver-sec">Автоприховування відповіді</div>' +
         '<div class="solver-seg">' +
           '<button type="button" data-autohide="0" class="solver-seg-btn">Не ховати</button>' +
@@ -3438,7 +3343,6 @@
         if (!current || current.style.display === 'none') return;
         if (current.contains(e.target)) return;
         if (e.target && e.target.closest && e.target.closest('#solver-gear-btn')) return;
-        if (e.target && e.target.closest && e.target.closest('#solver-exa-btn')) return;
         setPanelOpen(current, false);
       });
     }
