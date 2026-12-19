@@ -1223,6 +1223,11 @@ function platformOfRecord(r) {
   if (isIosVersionValue(v) || String(r.mode || '').toUpperCase() === 'IOS' || String(r.manufacturer || '').toLowerCase() === 'apple') return 'ios';
   return 'android';
 }
+function platformOfUser(u) {
+  if (!u) return 'android';
+  if (String(u.manufacturer || '').toLowerCase() === 'apple' || isIosVersionValue(u.appVersion) || String(u.lastMode || '').toUpperCase() === 'IOS') return 'ios';
+  return 'android';
+}
 
 // ---------- version compare / APK metadata ----------
 function parseVersionParts(raw) {
@@ -3288,6 +3293,12 @@ function dayDiff(aMs, bMs) {
   const b = Date.parse(new Date(bMs).toISOString().slice(0, 10));
   return Math.round((b - a) / 86400000);
 }
+function addDayKey(dayKey, n) {
+  return new Date(Date.parse(dayKey + 'T00:00:00Z') + n * 86400000).toISOString().slice(0, 10);
+}
+function dayKeyNumber(dayKey) {
+  return Math.round(Date.parse(dayKey + 'T00:00:00Z') / 86400000);
+}
 function median(nums) {
   if (!nums.length) return 0;
   const s = nums.slice().sort((x, y) => x - y);
@@ -3342,6 +3353,23 @@ const MEANINGFUL_EVENTS = new Set([
   'overlay_allowed', 'assistant_started', 'answer_success', 'answer_error',
   'prep_used', 'setting_change', 'icon_changed', 'bubble_color_changed', 'stealth_changed'
 ]);
+// Provider/model/key/URL-like settings never enter public stats payloads;
+// raw events stay available only through the owner-only archive/export.
+const PRIVATE_SETTING_KEY_RE = /(provider|model|api[_-]?key|own[_-]?key|token|secret|password|passwd|email|base[_-]?url|endpoint|authorization)/i;
+function isPrivateSettingKey(key) {
+  return PRIVATE_SETTING_KEY_RE.test(String(key || ''));
+}
+// Stats UI is provider-neutral: provider names, URLs and key-like tokens that
+// leak into error text are redacted here. Raw details stay in owner archive/export.
+const STATS_PROVIDER_RE = /\b(gemini|groq|openrouter|deepseek|kado|openai|anthropic|claude|mistral|cerebras|perplexity|fireworks|xai|google ai)\b/gi;
+const STATS_URL_RE = /https?:\/\/[^\s)\]"']+/gi;
+const STATS_KEY_RE = /\b(?:sk|gsk|AIza|or|hf)[-_][A-Za-z0-9_-]{10,}\b/g;
+function sanitizeStatsError(raw) {
+  let s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  s = s.replace(STATS_URL_RE, '[посилання]').replace(STATS_KEY_RE, '[ключ]').replace(STATS_PROVIDER_RE, 'сервіс');
+  return s.length > 240 ? s.slice(0, 239) + '…' : s;
+}
 
 function analyzeEvents(allEventsInput) {
   const allEventsRaw = Array.isArray(allEventsInput) ? allEventsInput : [];
@@ -3387,7 +3415,7 @@ function analyzeEvents(allEventsInput) {
       u.tokens += num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens));
       if (e.answer_text) u.lastAnswer = e.answer_text;
     }
-    if (e.event === 'setting_change' && e.setting_key) {
+    if (e.event === 'setting_change' && e.setting_key && !isPrivateSettingKey(e.setting_key)) {
       if (e.ts >= (u.settingsTs[e.setting_key] || 0)) {
         u.settings[e.setting_key] = e.setting_value || '';
         u.settingsTs[e.setting_key] = e.ts;
@@ -3397,6 +3425,7 @@ function analyzeEvents(allEventsInput) {
       try {
         const snap = JSON.parse(e.setting_value);
         for (const [k, v] of Object.entries(snap || {})) {
+          if (isPrivateSettingKey(k)) continue;
           if (e.ts >= (u.settingsTs[k] || 0)) {
             u.settings[k] = String(v);
             u.settingsTs[k] = e.ts;
@@ -3420,18 +3449,20 @@ function summarize(allEventsInput, rangeOpts, blockedVersions, archiveInfo) {
   const { installs, users, events } = analyzed;
   const totalInstalls = users.length;
   const activeToday = users.filter(u => u.activeDays.has(today)).length;
+  const todayNum = dayKeyNumber(today);
   const since7 = new Set();
   const since30 = new Set();
   for (const u of users) {
     for (const d of u.activeDays) {
-      const age = dayDiff(Date.parse(d), now);
+      const age = todayNum - dayKeyNumber(d);
       if (age >= 0 && age < 7) since7.add(u.id);
       if (age >= 0 && age < 30) since30.add(u.id);
     }
   }
 
   let answersTotal = 0, errorsTotal = 0, tokensTotal = 0, searchUsedTotal = 0;
-  const modeCounts = {}, errorCounts = {}, deviceCounts = {}, androidCounts = {}, versionCounts = {}, countryCounts = {};
+  let tokensInTotal = 0, tokensOutTotal = 0, tokensUnsplitTotal = 0;
+  const deviceCounts = {}, androidCounts = {}, versionCounts = {}, countryCounts = {};
   const platformCounts = { android: 0, ios: 0, other: 0 };
   const allDurations = [];
   const allConfs = [];
@@ -3481,29 +3512,48 @@ function summarize(allEventsInput, rangeOpts, blockedVersions, archiveInfo) {
 
   const allTimeModes = {};
   const allTimeErrors = {};
+  const allTimeModeDetail = {};
   for (const e of events) {
     if (e.event === 'answer_success') {
       answersTotal++;
-      if (e.mode) { allTimeModes[e.mode] = (allTimeModes[e.mode] || 0) + 1; modeCounts[e.mode] = (modeCounts[e.mode] || 0) + 1; }
+      if (e.mode) allTimeModes[e.mode] = (allTimeModes[e.mode] || 0) + 1;
       if (e.duration_ms > 0) allDurations.push(e.duration_ms);
       if (typeof e.confidence === 'number') allConfs.push(e.confidence);
       if (e.search_used) searchUsedTotal++;
-      tokensTotal += num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens));
+      const tok = num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens));
+      tokensTotal += tok;
+      const pin = num(e.prompt_tokens), pout = num(e.completion_tokens);
+      if (pin || pout) { tokensInTotal += pin; tokensOutTotal += pout; }
+      else tokensUnsplitTotal += tok;
+      const mk = e.mode || '(без режиму)';
+      let md = allTimeModeDetail[mk];
+      if (!md) { md = { answers: 0, errors: 0, durations: [], durationSum: 0 }; allTimeModeDetail[mk] = md; }
+      md.answers++;
+      if (e.duration_ms > 0) { md.durations.push(e.duration_ms); md.durationSum += e.duration_ms; }
     }
     if (e.event === 'answer_error') {
       errorsTotal++;
-      const k = e.error || 'error';
+      const k = sanitizeStatsError(e.error) || 'error';
       allTimeErrors[k] = (allTimeErrors[k] || 0) + 1;
-      errorCounts[k] = (errorCounts[k] || 0) + 1;
+      const mk = e.mode || '(без режиму)';
+      let md = allTimeModeDetail[mk];
+      if (!md) { md = { answers: 0, errors: 0, durations: [], durationSum: 0 }; allTimeModeDetail[mk] = md; }
+      md.errors++;
     }
   }
+  const byModeDetail = Object.entries(allTimeModeDetail).map(([mode, md]) => ({
+    mode, answers: md.answers, errors: md.errors, requests: md.answers + md.errors,
+    errorRatePct: pct(md.errors, md.answers + md.errors),
+    avgDurationMs: md.durations.length ? Math.round(md.durationSum / md.durations.length) : 0,
+    medianDurationMs: median(md.durations)
+  })).sort((a, b) => b.requests - a.requests || b.answers - a.answers);
   for (const u of users) {
     const devKey = friendlyDeviceName(u.manufacturer, u.model);
     deviceCounts[devKey] = (deviceCounts[devKey] || 0) + 1;
     if (u.android) androidCounts[u.android] = (androidCounts[u.android] || 0) + 1;
     if (u.appVersion) versionCounts[u.appVersion] = (versionCounts[u.appVersion] || 0) + 1;
-    if (u.manufacturer === 'Apple') platformCounts.ios++;
-    else if (u.manufacturer) platformCounts.android++;
+    if (platformOfUser(u) === 'ios') platformCounts.ios++;
+    else if (u.manufacturer || u.model) platformCounts.android++;
     else platformCounts.other++;
     if (u.country) countryCounts[u.country] = (countryCounts[u.country] || 0) + 1;
   }
@@ -3514,16 +3564,23 @@ function summarize(allEventsInput, rangeOpts, blockedVersions, archiveInfo) {
     started: users.filter(u => u.hasStarted).length,
     answered: users.filter(u => u.hasAnswer).length
   };
-  let eligible1 = 0, retained1 = 0, eligible7 = 0, retained7 = 0;
+  let eligible1 = 0, retained1 = 0, eligible7 = 0, retained7 = 0, eligible30 = 0, retained30 = 0;
+  let multiDayUsers = 0;
   for (const u of users) {
-    const d1 = dayDiff(u.firstTs, now);
-    if (d1 >= 1) {
+    if (u.activeDays.size > 1) multiDayUsers++;
+    const firstKey = kyivDayKey(u.firstTs);
+    const age = todayNum - dayKeyNumber(firstKey);
+    if (age >= 1) {
       eligible1++;
-      if (u.activeDays.has(kyivDayKey(u.firstTs + 86400000))) retained1++;
+      if (u.activeDays.has(addDayKey(firstKey, 1))) retained1++;
     }
-    if (d1 >= 7) {
+    if (age >= 7) {
       eligible7++;
-      if (u.activeDays.has(kyivDayKey(u.firstTs + 7 * 86400000))) retained7++;
+      if (u.activeDays.has(addDayKey(firstKey, 7))) retained7++;
+    }
+    if (age >= 30) {
+      eligible30++;
+      if (u.activeDays.has(addDayKey(firstKey, 30))) retained30++;
     }
   }
 
@@ -3558,6 +3615,15 @@ function summarize(allEventsInput, rangeOpts, blockedVersions, archiveInfo) {
   const periodModes = {}, periodErrors = {}, periodEventCounts = {};
   const periodDurations = [], periodConfs = [];
   let pLaunches = 0, pAnswers = 0, pErrors = 0, pTokens = 0, pSearchUsed = 0;
+  let pTokensIn = 0, pTokensOut = 0, pTokensUnsplit = 0;
+  const periodModeDetail = {};
+  const periodPlatform = {
+    android: { users: new Set(), answers: 0, errors: 0, tokens: 0 },
+    ios: { users: new Set(), answers: 0, errors: 0, tokens: 0 }
+  };
+  const periodVersionMap = new Map();
+  const periodDurationBuckets = { '< 3 с': 0, '3–7 с': 0, '7–15 с': 0, '15–30 с': 0, '> 30 с': 0 };
+  const heatmap = Array.from({ length: 7 }, () => Array(24).fill(0));
   const reqEvents = [];
   const periodByUser = new Map();
   const hourAgg = Array.from({ length: 24 }, (_, h) => ({ hour: h, requests: 0, success: 0, errors: 0, tokens: 0, users: new Set() }));
@@ -3568,19 +3634,23 @@ function summarize(allEventsInput, rangeOpts, blockedVersions, archiveInfo) {
   const prevFrom = range.fromMs - range.durationMs;
   const prevTo = range.fromMs;
   const prevUsers = new Set();
-  let prevAnswers = 0, prevErrors = 0, prevTokens = 0;
+  let prevAnswers = 0, prevErrors = 0, prevTokens = 0, prevNewUsers = 0;
 
   for (const e of events) {
     if (e.ts >= prevFrom && e.ts < prevTo) {
-      if (MEANINGFUL_EVENTS.has(e.event)) prevUsers.add(e.install_id);
+      prevUsers.add(e.install_id);
       if (e.event === 'answer_success') { prevAnswers++; prevTokens += num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)); }
       if (e.event === 'answer_error') prevErrors++;
     }
   }
+  for (const u of users) if (u.firstTs >= prevFrom && u.firstTs < prevTo) prevNewUsers++;
 
   for (const e of periodEvents) {
     periodUsers.add(e.install_id);
     periodEventCounts[e.event] = (periodEventCounts[e.event] || 0) + 1;
+    const evUser = installs.get(e.install_id);
+    const pf = platformOfUser(evUser);
+    periodPlatform[pf].users.add(e.install_id);
     const ts = e.ts;
     const dt = kyivDate(ts);
     const h = dt.getUTCHours();
@@ -3592,24 +3662,56 @@ function summarize(allEventsInput, rangeOpts, blockedVersions, archiveInfo) {
       reqEvents.push(e);
       const isOk = e.event === 'answer_success';
       const toks = isOk ? (num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens))) : 0;
+      const mk = e.mode || '(без режиму)';
+      let md = periodModeDetail[mk];
+      if (!md) { md = { answers: 0, errors: 0, durations: [], durationSum: 0 }; periodModeDetail[mk] = md; }
+      const pp = periodPlatform[pf];
+      const vKey = String(e.app_version || '').trim() || '(невідома)';
+      let pv = periodVersionMap.get(vKey);
+      if (!pv) { pv = { answers: 0, errors: 0, users: new Set() }; periodVersionMap.set(vKey, pv); }
+      pv.users.add(e.install_id);
       if (isOk) {
         pAnswers++;
+        md.answers++;
+        pp.answers++;
+        pp.tokens += toks;
+        pv.answers++;
         if (e.mode) periodModes[e.mode] = (periodModes[e.mode] || 0) + 1;
-        if (e.duration_ms > 0) periodDurations.push(e.duration_ms);
+        if (e.duration_ms > 0) {
+          periodDurations.push(e.duration_ms);
+          md.durations.push(e.duration_ms); md.durationSum += e.duration_ms;
+          const dur = e.duration_ms;
+          if (dur < 3000) periodDurationBuckets['< 3 с']++;
+          else if (dur < 7000) periodDurationBuckets['3–7 с']++;
+          else if (dur < 15000) periodDurationBuckets['7–15 с']++;
+          else if (dur < 30000) periodDurationBuckets['15–30 с']++;
+          else periodDurationBuckets['> 30 с']++;
+        }
         if (typeof e.confidence === 'number') periodConfs.push(e.confidence);
         if (e.search_used) pSearchUsed++;
         pTokens += toks;
+        const pin = num(e.prompt_tokens), pout = num(e.completion_tokens);
+        if (pin || pout) { pTokensIn += pin; pTokensOut += pout; }
+        else pTokensUnsplit += toks;
       } else {
         pErrors++;
-        const k = e.error || 'error';
+        md.errors++;
+        pp.errors++;
+        pv.errors++;
+        const k = sanitizeStatsError(e.error) || 'error';
         periodErrors[k] = (periodErrors[k] || 0) + 1;
       }
       hourAgg[h].requests++; hourAgg[h].success += isOk ? 1 : 0; hourAgg[h].errors += isOk ? 0 : 1; hourAgg[h].tokens += toks;
       weekAgg[wd].requests++; weekAgg[wd].success += isOk ? 1 : 0; weekAgg[wd].errors += isOk ? 0 : 1; weekAgg[wd].tokens += toks;
+      heatmap[wd][h]++;
       let pu = periodByUser.get(e.install_id);
-      if (!pu) { pu = { id: e.install_id, requests: 0, answers: 0, errors: 0, tokens: 0, hours: {}, lastTs: 0 }; periodByUser.set(e.install_id, pu); }
+      if (!pu) { pu = { id: e.install_id, requests: 0, answers: 0, errors: 0, tokens: 0, hours: {}, lastTs: 0, durationSum: 0, durationCount: 0, modes: {} }; periodByUser.set(e.install_id, pu); }
       pu.requests++;
-      if (isOk) { pu.answers++; pu.tokens += toks; } else pu.errors++;
+      if (isOk) {
+        pu.answers++; pu.tokens += toks;
+        if (e.duration_ms > 0) { pu.durationSum += e.duration_ms; pu.durationCount++; }
+        if (e.mode) pu.modes[e.mode] = (pu.modes[e.mode] || 0) + 1;
+      } else pu.errors++;
       pu.hours[h] = (pu.hours[h] || 0) + 1;
       if (ts > pu.lastTs) pu.lastTs = ts;
       const pSec = Math.floor(ts / 1000) * 1000;
@@ -3623,6 +3725,19 @@ function summarize(allEventsInput, rangeOpts, blockedVersions, archiveInfo) {
       peakMaps.day.get(pDay).count++;
     }
   }
+  const periodModeDetailList = Object.entries(periodModeDetail).map(([mode, md]) => ({
+    mode, answers: md.answers, errors: md.errors, requests: md.answers + md.errors,
+    errorRatePct: pct(md.errors, md.answers + md.errors),
+    avgDurationMs: md.durations.length ? Math.round(md.durationSum / md.durations.length) : 0,
+    medianDurationMs: median(md.durations)
+  })).sort((a, b) => b.requests - a.requests || b.answers - a.answers);
+  const mapPlatformPeriod = pp => ({
+    users: pp.users.size, answers: pp.answers, errors: pp.errors,
+    requests: pp.answers + pp.errors, errorRatePct: pct(pp.errors, pp.answers + pp.errors), tokens: pp.tokens
+  });
+  const periodPlatformOut = { android: mapPlatformPeriod(periodPlatform.android), ios: mapPlatformPeriod(periodPlatform.ios) };
+  const periodByVersion = {};
+  for (const [v, pv] of periodVersionMap.entries()) periodByVersion[v] = pv.answers + pv.errors;
   const topPeak = map => {
     let best = { count: 0, ts: 0 };
     for (const [k, v] of map.entries()) {
@@ -3670,11 +3785,17 @@ function summarize(allEventsInput, rangeOpts, blockedVersions, archiveInfo) {
     const u = installs.get(pu.id);
     let peakHour = null, peakHourCount = 0;
     for (const [h, c] of Object.entries(pu.hours)) if (c > peakHourCount) { peakHourCount = c; peakHour = parseInt(h, 10); }
+    let topMode = '', topModeCount = 0;
+    for (const [m, c] of Object.entries(pu.modes || {})) if (c > topModeCount) { topModeCount = c; topMode = m; }
     return {
       installId: pu.id, idShort: pu.id.slice(0, 8),
       device: u ? friendlyDeviceName(u.manufacturer, u.model) : 'unknown',
       country: u ? u.country : '', appVersion: u ? u.appVersion : '',
+      platform: platformOfUser(u),
       requests: pu.requests, answers: pu.answers, errors: pu.errors, tokens: pu.tokens,
+      errorRatePct: (pu.answers + pu.errors) > 0 ? pct(pu.errors, pu.answers + pu.errors) : 0,
+      avgDurationMs: pu.durationCount ? Math.round(pu.durationSum / pu.durationCount) : 0,
+      topMode,
       lastTs: pu.lastTs, lastSeen: pu.lastTs ? fmtKyiv(pu.lastTs) : '—',
       peakHour, peakHourLabel: peakHour != null ? String(peakHour).padStart(2, '0') + ':00–' + String(peakHour).padStart(2, '0') + ':59' : '—',
       peakHourCount
@@ -3693,7 +3814,12 @@ function summarize(allEventsInput, rangeOpts, blockedVersions, archiveInfo) {
       errors: pErrors,
       errorRatePct: (pAnswers + pErrors) > 0 ? pct(pErrors, pAnswers + pErrors) : 0,
       tokensTotal: pTokens,
+      tokensIn: pTokensIn,
+      tokensOut: pTokensOut,
+      tokensUnsplit: pTokensUnsplit,
+      successRatePct: (pAnswers + pErrors) > 0 ? pct(pAnswers, pAnswers + pErrors) : 0,
       avgTokensPerRequest: pAnswers ? Math.round(pTokens / pAnswers) : 0,
+      avgTokensPerAnswer: pAnswers ? Math.round(pTokens / pAnswers) : 0,
       medianDurationMs: median(periodDurations),
       avgDurationMs: periodDurations.length ? Math.round(periodDurations.reduce((a, b) => a + b, 0) / periodDurations.length) : 0,
       p95DurationMs: percentile(periodDurations, 0.95),
@@ -3704,6 +3830,7 @@ function summarize(allEventsInput, rangeOpts, blockedVersions, archiveInfo) {
       avgAnswersPerUser: periodUsers.size ? Math.round(pAnswers / periodUsers.size * 10) / 10 : 0
     },
     previous: {
+      installsNew: prevNewUsers,
       activeUsers: prevUsers.size,
       answers: prevAnswers,
       errors: prevErrors,
@@ -3712,16 +3839,19 @@ function summarize(allEventsInput, rangeOpts, blockedVersions, archiveInfo) {
     },
     delta: {},
     rates, peaks,
-    byMode: periodModes, byError: periodErrors, eventCounts: periodEventCounts,
-    byHour, byWeekday, rateSeries
+    byMode: periodModes, byModeDetail: periodModeDetailList, byError: periodErrors, eventCounts: periodEventCounts,
+    platform: periodPlatformOut, byVersion: periodByVersion, durationBuckets: periodDurationBuckets,
+    heatmap, byHour, byWeekday, rateSeries
   };
   period.delta = {
+    installsNew: changePct(period.totals.installsNew, period.previous.installsNew),
     activeUsers: changePct(period.totals.activeUsers, period.previous.activeUsers),
     answers: changePct(period.totals.answers, period.previous.answers),
     errors: changePct(period.totals.errors, period.previous.errors),
     requests: changePct(period.totals.requests, period.previous.requests),
     tokensTotal: changePct(period.totals.tokensTotal, period.previous.tokensTotal)
   };
+  const multiDayPctVal = totalInstalls ? pct(multiDayUsers, totalInstalls) : 0;
 
   return {
     generatedAt: new Date(now).toISOString(),
@@ -3730,23 +3860,38 @@ function summarize(allEventsInput, rangeOpts, blockedVersions, archiveInfo) {
       installs: totalInstalls,
       newToday: users.filter(u => kyivDayKey(u.firstTs) === today).length,
       activeToday, active7d: since7.size, active30d: since30.size,
+      dauMauPct: since30.size ? pct(activeToday, since30.size) : 0,
       launches: events.filter(e => e.event === 'app_open' || e.event === 'install').length,
       answers: answersTotal,
       errors: errorsTotal,
       requests: answersTotal + errorsTotal,
       errorRatePct: (answersTotal + errorsTotal) > 0 ? pct(errorsTotal, answersTotal + errorsTotal) : 0,
+      successRatePct: (answersTotal + errorsTotal) > 0 ? pct(answersTotal, answersTotal + errorsTotal) : 0,
       avgAnswersPerUser: totalInstalls ? Math.round(answersTotal * 10 / totalInstalls) / 10 : 0,
+      avgActiveDaysPerUser: totalInstalls ? Math.round(users.reduce((a, u) => a + u.activeDays.size, 0) / totalInstalls * 10) / 10 : 0,
       medianDurationMs: median(allDurations),
       avgDurationMs: allDurations.length ? Math.round(allDurations.reduce((a, b) => a + b, 0) / allDurations.length) : 0,
       p95DurationMs: percentile(allDurations, 0.95),
       avgConfidence: allConfs.length ? Math.round(allConfs.reduce((a, b) => a + b, 0) / allConfs.length * 100) / 100 : 0,
-      tokensTotal, searchUsedTotal,
+      tokensTotal, tokensIn: tokensInTotal, tokensOut: tokensOutTotal, tokensUnsplit: tokensUnsplitTotal,
+      avgTokensPerAnswer: answersTotal ? Math.round(tokensTotal / answersTotal) : 0,
+      searchUsedTotal,
       searchUsedPct: answersTotal ? pct(searchUsedTotal, answersTotal) : 0
     },
-    funnel: { ...funnel, overlayPct: pct(funnel.overlay, funnel.installs), startedPct: pct(funnel.started, funnel.installs), answeredPct: pct(funnel.answered, funnel.installs) },
-    retention: { d1Pct: pct(retained1, eligible1), d1Base: eligible1, d7Pct: pct(retained7, eligible7), d7Base: eligible7 },
+    funnel: {
+      ...funnel,
+      overlayPct: pct(funnel.overlay, funnel.installs), startedPct: pct(funnel.started, funnel.installs), answeredPct: pct(funnel.answered, funnel.installs),
+      startedFromOverlayPct: pct(funnel.started, funnel.overlay), answeredFromStartedPct: pct(funnel.answered, funnel.started)
+    },
+    retention: {
+      d1Pct: pct(retained1, eligible1), d1Base: eligible1,
+      d7Pct: pct(retained7, eligible7), d7Base: eligible7,
+      d30Pct: pct(retained30, eligible30), d30Base: eligible30,
+      multiDayPct: multiDayPctVal, multiDayCount: multiDayUsers
+    },
     platform: platformCounts,
-    byMode: allTimeModes, byError: allTimeErrors, byDevice: deviceCounts, byAndroid: androidCounts,
+    byMode: allTimeModes, byModeDetail, byError: allTimeErrors,
+    byDevice: deviceCounts, byAndroid: androidCounts,
     byVersion: versionCounts, byCountry: countryCounts,
     versions, settingsDistribution,
     series, period, topUsers,
@@ -3759,8 +3904,7 @@ function buildUserList(allEventsInput, accessControl) {
   const banMap = new Map(((accessControl && accessControl.bans) || []).map(b => [b.installId, b]));
   return analyzed.users.map(u => {
     const access = banMap.get(u.id) || null;
-    const platform = u.manufacturer === 'Apple' ||
-      isIosVersionValue(u.appVersion) || String(u.lastMode || '').toUpperCase() === 'IOS' ? 'ios' : 'android';
+    const platform = platformOfUser(u);
     const avgDurationMs = u.durations.length ? Math.round(u.durations.reduce((a, b) => a + b, 0) / u.durations.length) : 0;
     const avgConfidence = u.confs.length ? Math.round(u.confs.reduce((a, b) => a + b, 0) / u.confs.length * 100) / 100 : 0;
     return {
@@ -3773,8 +3917,10 @@ function buildUserList(allEventsInput, accessControl) {
       firstSeen: fmtKyiv(u.firstTs), lastSeen: fmtKyiv(u.lastTs),
       activeDays: u.activeDays.size,
       launches: u.launches, answers: u.answers, errors: u.errors, requests: u.answers + u.errors,
-      tokens: u.tokens, avgDurationMs, avgConfidence,
+      tokens: u.tokens, avgTokensPerAnswer: u.answers ? Math.round(u.tokens / u.answers) : 0,
+      avgDurationMs, avgConfidence,
       lastMode: u.lastMode,
+      modes: u.modes || {},
       settings: u.settings || {},
       banned: !!(access && access.banned),
       banReason: access ? (access.reason || '') : '',
@@ -3825,6 +3971,7 @@ function queryUsersList(userList, params) {
 // ---------- events/answers page queries (D1 + memory) ----------
 function mapEventView(e) {
   const opts = parseOptions(e);
+  const privateSetting = isPrivateSettingKey(e.setting_key);
   return {
     ts: e.ts,
     event: e.event,
@@ -3843,7 +3990,7 @@ function mapEventView(e) {
     durationMs: e.duration_ms || 0,
     confidence: typeof e.confidence === 'number' ? e.confidence : null,
     searchUsed: !!e.search_used,
-    error: e.error || '',
+    error: sanitizeStatsError(e.error),
     question: e.question || '',
     options: opts,
     optionsCount: e.options_count || opts.length,
@@ -3853,8 +4000,9 @@ function mapEventView(e) {
     tokens: num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)),
     promptTokens: num(e.prompt_tokens),
     completionTokens: num(e.completion_tokens),
-    settingKey: e.setting_key || '',
-    settingValue: e.setting_value || ''
+    settingKey: privateSetting ? '' : (e.setting_key || ''),
+    settingValue: privateSetting ? '' : (e.setting_value || ''),
+    privateSetting
   };
 }
 async function queryEventsPage(env, params) {
@@ -3872,9 +4020,9 @@ async function queryEventsPage(env, params) {
   const eventType = String(params.eventType || '').trim();
 
   if (!env.DB) {
-    const analyzed = analyzeEvents(memoryStore.events);
-    let rows = analyzed.events.slice();
+    let rows = memoryStore.events.filter(e => e && e.install_id && !isInternalDevice(e.manufacturer, e.model));
     if (kind === 'answers') rows = rows.filter(e => e.event === 'answer_success' || e.event === 'answer_error');
+    else rows = rows.filter(e => e.event !== 'settings_snapshot');
     if (kind === 'answers' && status === 'success') rows = rows.filter(e => e.event === 'answer_success');
     if (kind === 'answers' && status === 'error') rows = rows.filter(e => e.event === 'answer_error');
     if (kind === 'events' && eventType) rows = rows.filter(e => e.event === eventType);
@@ -3935,29 +4083,39 @@ async function queryEventsPage(env, params) {
 
 async function loadUserDetail(env, installId, accessControl) {
   let rows = [];
+  let eventsTotal = 0;
   if (env.DB) {
     try {
+      const cnt = await env.DB.prepare("SELECT COUNT(*) AS c FROM events WHERE install_id = ? AND event != 'settings_snapshot'").bind(installId).first();
+      eventsTotal = (cnt && cnt.c) || 0;
       const cols = 'ts, event, country, manufacturer, model, android, app_version, mode, duration_ms, confidence, search_used, error, question, answer_text, options_json, options_count, answer_letter, explanation, tokens, prompt_tokens, completion_tokens, setting_key, setting_value';
       const { results } = await env.DB.prepare(
-        'SELECT ' + cols + ' FROM events WHERE install_id = ? ORDER BY ts DESC LIMIT 500'
+        'SELECT ' + cols + ' FROM events WHERE install_id = ? ORDER BY ts DESC LIMIT 5000'
       ).bind(installId).all();
       rows = (results || []).map(r => ({ ...r, install_id: installId }));
     } catch { rows = []; }
   } else {
-    rows = memoryStore.events.filter(e => e.install_id === installId).slice().sort((a, b) => b.ts - a.ts).slice(0, 500);
+    const all = memoryStore.events.filter(e => e.install_id === installId).slice().sort((a, b) => b.ts - a.ts);
+    eventsTotal = all.filter(e => e.event !== 'settings_snapshot').length;
+    rows = all.slice(0, 5000);
   }
-  const analyzed = analyzeEvents(rows.map(e => ({ ...e, install_id: installId })));
-  const user = buildUserList(rows.map(e => ({ ...e, install_id: installId })), accessControl).find(u => u.id === installId) || null;
-  const timeline = rows.map(e => {
+  if (!eventsTotal) eventsTotal = rows.filter(e => e.event !== 'settings_snapshot').length;
+  const user = buildUserList(rows, accessControl).find(u => u.id === installId) || null;
+  const timeline = rows.filter(e => e.event !== 'settings_snapshot').slice(0, 500).map(e => {
     const base = { ts: e.ts, event: e.event, kind: 'event', title: e.event, detail: '' };
     if (e.event === 'install') return { ...base, kind: 'launch', title: 'Перший запуск (встановлення)' };
     if (e.event === 'app_open') return { ...base, kind: 'launch', title: 'Запуск застосунку' };
     if (e.event === 'assistant_started') return { ...base, kind: 'assistant', title: 'Помічника запущено' };
     if (e.event === 'overlay_allowed') return { ...base, kind: 'permission', title: 'Дозволено показ поверх вікон' };
     if (e.event === 'prep_used') return { ...base, kind: 'prep', title: 'Використано «Перевір себе»' };
-    if (e.event === 'setting_change') return { ...base, kind: 'setting', title: e.setting_key || 'Налаштування', detail: e.setting_value || '' };
-    if (e.event === 'settings_snapshot') return null;
-    if (e.event === 'answer_error') return { ...base, kind: 'error', title: e.error || 'Помилка відповіді', error: e.error || '' };
+    if (e.event === 'setting_change') {
+      if (isPrivateSettingKey(e.setting_key)) return { ...base, kind: 'setting', title: 'Оновлено налаштування', detail: '' };
+      return { ...base, kind: 'setting', title: e.setting_key || 'Налаштування', detail: e.setting_value || '' };
+    }
+    if (e.event === 'answer_error') {
+      const errText = sanitizeStatsError(e.error) || 'Помилка відповіді';
+      return { ...base, kind: 'error', title: errText, error: errText };
+    }
     if (e.event === 'answer_success') {
       const opts = parseOptions(e);
       return {
@@ -3972,9 +4130,8 @@ async function loadUserDetail(env, installId, accessControl) {
     }
     return base;
   }).filter(Boolean);
-  const answers = timeline.filter(t => t.kind === 'answer').slice(0, 100);
   const access = ((accessControl && accessControl.bans) || []).find(b => b.installId === installId) || null;
-  return { user, timeline, answers, access };
+  return { user, timeline, eventsTotal, access };
 }
 
 // ---------- export ----------
@@ -4140,6 +4297,7 @@ const ADMIN_PAGE = String.raw`<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Solver — панель керування</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%230ea5e9'/%3E%3Cstop offset='.6' stop-color='%2322d3ee'/%3E%3Cstop offset='1' stop-color='%23a3e635'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Ctext x='32' y='45' font-family='Arial,sans-serif' font-size='38' font-weight='900' text-anchor='middle' fill='%2304131c'%3ES%3C/text%3E%3C/svg%3E">
 <style>
 :root{
   --bg:#070b12; --bg2:#0a101a; --panel:#101824; --panel2:#0c131f; --panel3:#132033;
@@ -4296,9 +4454,34 @@ input[type=checkbox]{width:17px;height:17px;accent-color:#38bdf8;vertical-align:
 .split-2{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(300px,.85fr);gap:14px;align-items:start}
 .kv{display:grid;grid-template-columns:150px 1fr;gap:7px 12px;font-size:12.5px}
 .kv .k{color:var(--muted)}
-.audit-item{display:grid;grid-template-columns:150px 1fr;gap:10px;padding:7px 0;border-bottom:1px solid rgba(28,42,63,.5);font-size:12.5px}
+.audit-item{display:grid;grid-template-columns:120px minmax(0,1fr);gap:10px;padding:7px 0;border-bottom:1px solid rgba(28,42,63,.5);font-size:12.5px}
+.audit-item>div{min-width:0;overflow-wrap:anywhere}
 .audit-item:last-child{border-bottom:0}
+.kv>div{min-width:0;overflow-wrap:anywhere}
 hr.sep{border:0;border-top:1px solid var(--stroke);margin:14px 0}
+.heat-wrap{overflow-x:auto;margin:0 -4px;padding:0 4px}
+.heat-grid{display:grid;grid-template-columns:34px repeat(24,minmax(16px,1fr));gap:3px;min-width:560px;font-size:10px;color:var(--muted2)}
+.heat-row-label{display:flex;align-items:center;font-weight:700;color:var(--muted)}
+.heat-h{text-align:center;font-size:9.5px;color:var(--muted2)}
+.heat-cell{height:18px;border-radius:4px;background:rgba(56,189,248,.06);border:1px solid rgba(28,42,63,.55)}
+.heat-cell.l1{background:rgba(56,189,248,.20);border-color:rgba(56,189,248,.18)}
+.heat-cell.l2{background:rgba(56,189,248,.40);border-color:rgba(56,189,248,.30)}
+.heat-cell.l3{background:rgba(56,189,248,.64);border-color:rgba(56,189,248,.45)}
+.heat-cell.l4{background:linear-gradient(135deg,#38bdf8,#a3e635);border-color:transparent}
+.mini-bars{display:flex;align-items:flex-end;gap:4px;height:84px}
+.mini-bar{flex:1;min-width:4px;border-radius:4px 4px 0 0;background:linear-gradient(180deg,#38bdf8,#1e6f96);position:relative;overflow:hidden}
+.mini-bar .err{position:absolute;left:0;right:0;bottom:0;background:#fb7185}
+.mini-labels{display:flex;gap:4px;margin-top:4px}
+.mini-labels span{flex:1;text-align:center;font-size:9px;color:var(--muted2);white-space:nowrap;overflow:hidden}
+.vbar-label{font-size:9px;color:var(--muted2);text-align:center;margin-top:4px;overflow:hidden;white-space:nowrap}
+.table-compact th,.table-compact td{padding:7px 6px;font-size:12px}
+.table-compact th{font-size:10px}
+.num{font-variant-numeric:tabular-nums}
+.nowrap-all{white-space:nowrap}
+.flow-pct{font-size:10.5px;color:var(--muted2);margin-left:4px;font-weight:600}
+.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--muted);margin-top:8px}
+.legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:4px;vertical-align:-1px}
+.empty.sm{padding:14px;font-size:12px}
 .mobile-top{display:none}
 @media(max-width:1180px){
   .g6{grid-template-columns:repeat(3,minmax(0,1fr))}
@@ -4317,20 +4500,26 @@ hr.sep{border:0;border-top:1px solid var(--stroke);margin:14px 0}
   .side-foot{display:none}
   .main{padding:16px 13px 50px}
   .topbar{flex-direction:column;gap:8px}
+  .top-actions{width:100%}
+  .top-actions .btn{flex:1}
   .g3{grid-template-columns:repeat(2,minmax(0,1fr))}
   .filters .f2,.filters .f3,.filters .f4,.filters .f6{grid-column:span 6}
   .filters .f12{grid-column:span 12}
   .kv{grid-template-columns:120px 1fr}
 }
 @media(max-width:560px){
-  .g4,.g5,.g6,.g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .g2{grid-template-columns:1fr}
+  .g4,.g5,.g6{grid-template-columns:repeat(2,minmax(0,1fr))}
   .g3{grid-template-columns:1fr}
   .kpi .value{font-size:21px}
   .bar-row{grid-template-columns:minmax(64px,1fr) minmax(44px,1.2fr) auto;gap:6px}
   .tl-item{grid-template-columns:1fr;gap:3px}
+  .audit-item{grid-template-columns:1fr;gap:3px}
   .filters .f2,.filters .f3,.filters .f4,.filters .f6{grid-column:span 12}
   .nav button span.nav-text{display:none}
   .nav button{padding:9px 11px}
+  .modal{padding:14px}
+  .kv{grid-template-columns:96px 1fr}
 }
 </style>
 </head>
@@ -4358,7 +4547,7 @@ hr.sep{border:0;border-top:1px solid var(--stroke);margin:14px 0}
   <main class="main">
     <header class="topbar">
       <div><h1 id="pageTitle">Огляд</h1><div class="sub" id="pageSub">Статистика Solver</div></div>
-      <div class="top-actions"><button class="btn sm" id="refreshBtn">Оновити</button></div>
+      <div class="top-actions"><button class="btn sm" id="refreshBtn">Оновити</button><a class="btn sm ghost" href="/logout">Вийти</a></div>
     </header>
     <section id="view"><div class="loading">Завантаження…</div></section>
   </main>
@@ -4382,9 +4571,10 @@ var state = {
   restrictions: { data: null, blockForm: null, gateForm: null, saving: false },
   promos: { data: null, lastCreated: [] },
   archive: null,
-  modal: null
+  modal: null,
+  modalSeq: 0
 };
-var TIMER = null;
+var LOAD_SEQ = {};
 var TITLES = { overview: 'Огляд', users: 'Користувачі', answers: 'Відповіді', releases: 'Оновлення', restrictions: 'Версії й обмеження', promos: 'Промокоди', archive: 'Архів і дані' };
 var SUBS = {
   overview: 'Живі метрики, воронка, пристрої й історія',
@@ -4405,12 +4595,44 @@ function fmtDur(ms){ ms = Number(ms) || 0; if(!ms) return '—'; if(ms < 1000) r
 function pad2(n){ return n < 10 ? '0' + n : '' + n; }
 var kyivFmt = null;
 try { kyivFmt = new Intl.DateTimeFormat('uk-UA',{timeZone:'Europe/Kyiv',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false,hourCycle:'h23'}); } catch(e){}
-function fmtDate(ts){ if(!ts) return '—'; try { if(kyivFmt) return kyivFmt.format(new Date(ts)).replace(',',''); } catch(e){} var d = new Date(ts); return pad2(d.getDate()) + '.' + pad2(d.getMonth()+1) + '.' + d.getFullYear() + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }
-function fmtShort(ts){ if(!ts) return '—'; var d = new Date(ts); return pad2(d.getDate()) + '.' + pad2(d.getMonth()+1) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }
-function ago(ts){ if(!ts) return '—'; var s = Math.max(0, Math.floor((Date.now() - ts)/1000)); if(s < 60) return 'щойно'; if(s < 3600) return Math.floor(s/60) + ' хв тому'; if(s < 86400) return Math.floor(s/3600) + ' год тому'; return Math.floor(s/86400) + ' дн тому'; }
+function kyivParts(ts){
+  if(!ts) return null;
+  var d = new Date(ts);
+  if(!isFinite(d.getTime())) return null;
+  if(kyivFmt && kyivFmt.formatToParts){
+    var out = {};
+    try { kyivFmt.formatToParts(d).forEach(function(p){ if(p.type !== 'literal') out[p.type] = p.value; }); } catch(e){ out = {}; }
+    if(out.year && out.month && out.day) return out;
+  }
+  return { year:String(d.getFullYear()), month:pad2(d.getMonth()+1), day:pad2(d.getDate()), hour:pad2(d.getHours()), minute:pad2(d.getMinutes()) };
+}
+function fmtDate(ts){ var p = kyivParts(ts); if(!p) return '—'; return p.day + '.' + p.month + '.' + p.year + ' ' + p.hour + ':' + p.minute; }
+function fmtShort(ts){ var p = kyivParts(ts); if(!p) return '—'; return p.day + '.' + p.month + ' ' + p.hour + ':' + p.minute; }
+function fmtClock(ts){ var p = kyivParts(ts); if(!p) return '—'; return p.hour + ':' + p.minute; }
+function fmtDay(ts){ var p = kyivParts(ts); if(!p) return '—'; return p.day + '.' + p.month; }
+function ago(ts){ if(!ts) return '—'; var diff = Date.now() - Number(ts); if(!isFinite(diff)) return '—'; var s = Math.max(0, Math.floor(diff/1000)); if(s < 60) return 'щойно'; if(s < 3600) return Math.floor(s/60) + ' хв тому'; if(s < 86400) return Math.floor(s/3600) + ' год тому'; return Math.floor(s/86400) + ' дн тому'; }
 function copyText(text){
-  try { navigator.clipboard.writeText(String(text)); toast('Скопійовано', 'ok'); }
-  catch(e){ toast('Не вдалося скопіювати', 'err'); }
+  text = String(text == null ? '' : text);
+  function legacyCopy(){
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    document.body.appendChild(ta);
+    ta.focus(); ta.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch(e){ ok = false; }
+    if(ta.parentNode) ta.parentNode.removeChild(ta);
+    if(ok) toast('Скопійовано', 'ok');
+    else toast('Не вдалося скопіювати', 'err');
+  }
+  try {
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(function(){ toast('Скопійовано', 'ok'); }, legacyCopy);
+    } else legacyCopy();
+  } catch(e){ legacyCopy(); }
 }
 function toast(msg, kind){
   var wrap = $('#toastWrap');
@@ -4448,34 +4670,49 @@ function api(path, opts){
   });
 }
 function setLoading(){ $('#view').innerHTML = '<div class="loading">Завантаження…</div>'; }
+function beginLoad(tab){
+  LOAD_SEQ[tab] = (LOAD_SEQ[tab] || 0) + 1;
+  if(state.tab === tab) setLoading();
+  return LOAD_SEQ[tab];
+}
+function isCurrentLoad(tab, seq){ return state.tab === tab && LOAD_SEQ[tab] === seq; }
+function failLoad(tab, seq, err){ if(isCurrentLoad(tab, seq)) showError(err); }
 function showError(err){
-  $('#view').innerHTML = '<div class="empty"><b>Не вдалося завантажити дані</b><div class="small muted" style="margin-top:6px">' + esc(err && err.message || err) + '</div><div style="margin-top:12px"><button class="btn sm" onclick="location.reload()">Спробувати ще</button></div></div>';
+  var msg = (err && err.message) || String(err || 'Помилка');
+  $('#view').innerHTML = '<div class="empty"><b>Не вдалося завантажити дані</b><div class="small muted" style="margin-top:6px">' + esc(msg) + '</div><div style="margin-top:12px"><button class="btn sm" id="retryLoad">Спробувати ще</button></div></div>';
+  var btn = $('#retryLoad'); if(btn) btn.addEventListener('click', function(){ loadTab(); });
 }
 function openModal(html){
   $('#modalRoot').innerHTML = '<div class="overlay" id="modalOverlay"><div class="modal wide" id="modalBox">' + html + '</div></div>';
   var ov = $('#modalOverlay');
   ov.addEventListener('click', function(e){ if(e.target === ov) closeModal(); });
   document.body.style.overflow = 'hidden';
+  var closeBtn = $('.modal-close', $('#modalBox')); if(closeBtn) { try { closeBtn.focus(); } catch(e){} }
 }
 function closeModal(){
   $('#modalRoot').innerHTML = '';
   document.body.style.overflow = '';
   state.modal = null;
+  state.modalSeq = (state.modalSeq || 0) + 1;
 }
 window.closeModal = closeModal;
+document.addEventListener('keydown', function(e){ if(e.key === 'Escape' && $('#modalOverlay')) closeModal(); });
 function modalHead(title, sub){
   return '<div class="modal-head"><div><h2>' + esc(title) + '</h2>' + (sub ? '<div class="small muted" style="margin-top:3px">' + esc(sub) + '</div>' : '') + '</div><button class="modal-close" onclick="closeModal()">×</button></div>';
 }
 function badge(text, cls){ return '<span class="badge ' + (cls || '') + '">' + esc(text) + '</span>'; }
-function deltaHtml(v){
+function deltaHtml(v, invert){
   if(v === null || v === undefined) return '';
   var cls = v > 0 ? 'up' : (v < 0 ? 'down' : 'flat');
+  if(invert && v !== 0) cls = v > 0 ? 'down' : 'up';
   var sign = v > 0 ? '+' : '';
-  return '<span class="delta ' + cls + '">' + sign + v + '%</span>';
+  return '<span class="delta ' + cls + '" title="' + (invert ? 'менше — краще' : 'більше — краще') + '">' + sign + v + '%</span>';
 }
-function kpi(label, value, foot, delta){
-  return '<div class="card kpi"><div class="label">' + esc(label) + '</div><div class="value">' + value + (delta !== undefined ? deltaHtml(delta) : '') + '</div>' + (foot ? '<div class="foot">' + foot + '</div>' : '') + '</div>';
+function kpi(label, value, foot, delta, invert){
+  return '<div class="card kpi"><div class="label">' + esc(label) + '</div><div class="value">' + value + (delta !== undefined ? deltaHtml(delta, invert) : '') + '</div>' + (foot ? '<div class="foot">' + foot + '</div>' : '') + '</div>';
 }
+function pctText(v){ var n = Number(v) || 0; return (Math.round(n * 10) / 10) + '%'; }
+function dec1(v){ return String(Math.round((Number(v) || 0) * 10) / 10); }
 function barList(obj, limit, emptyText){
   var entries = [];
   if(obj) for(var k in obj) if(Object.prototype.hasOwnProperty.call(obj,k)) entries.push([k, Number(obj[k]) || 0]);
@@ -4490,7 +4727,7 @@ function barList(obj, limit, emptyText){
 }
 function rangeMs(r){
   var now = Date.now();
-  if(r.key === 'custom') return { from: r.fromMs || (now - 7*86400000), to: r.toMs || now };
+  if(r.key === 'custom') return { from: r.fromMs != null ? r.fromMs : now - 7*86400000, to: r.toMs != null ? r.toMs : now };
   if(r.key === 'all') return { from: null, to: null };
   if(r.key === '24h') return { from: now - 86400000, to: now };
   var days = parseInt(r.key, 10) || 14;
@@ -4499,8 +4736,8 @@ function rangeMs(r){
 function rangeQuery(r){
   var m = rangeMs(r);
   var q = [];
-  if(m.from) q.push('from=' + encodeURIComponent(m.from));
-  if(m.to) q.push('to=' + encodeURIComponent(m.to));
+  if(m.from != null) q.push('from=' + encodeURIComponent(m.from));
+  if(m.to != null) q.push('to=' + encodeURIComponent(m.to));
   return q.length ? '?' + q.join('&') : '';
 }
 function rangeDays(r){
@@ -4544,8 +4781,12 @@ function bindRangeBar(id, r, reload){
   if(apply) apply.addEventListener('click', function(){
     var f = $('#' + id + '_from').value;
     var t = $('#' + id + '_to').value;
-    r.fromMs = f ? new Date(f).getTime() : Date.now() - 7*86400000;
-    r.toMs = t ? new Date(t).getTime() : Date.now();
+    var fromMs = f ? new Date(f).getTime() : NaN;
+    var toMs = t ? new Date(t).getTime() : NaN;
+    if(!isFinite(fromMs) || !isFinite(toMs)){ toast('Вкажіть коректні дату й час періоду', 'err'); return; }
+    if(fromMs >= toMs){ toast('Початок періоду має бути раніше за кінець', 'err'); return; }
+    r.fromMs = fromMs;
+    r.toMs = toMs;
     reload();
   });
 }
@@ -4601,76 +4842,217 @@ function setTab(tab, skipHash){
   loadTab();
 }
 function loadTab(){
-  if(state.tab === 'overview') loadOverview();
-  else if(state.tab === 'users') loadUsers();
-  else if(state.tab === 'answers') loadAnswers();
-  else if(state.tab === 'releases') loadReleases();
-  else if(state.tab === 'restrictions') loadRestrictions();
-  else if(state.tab === 'promos') loadPromos();
-  else if(state.tab === 'archive') loadArchive();
+  if(state.tab === 'overview') return loadOverview();
+  if(state.tab === 'users') return loadUsers();
+  if(state.tab === 'answers') return loadAnswers();
+  if(state.tab === 'releases') return loadReleases();
+  if(state.tab === 'restrictions') return loadRestrictions();
+  if(state.tab === 'promos') return loadPromos();
+  if(state.tab === 'archive') return loadArchive();
+}
+function refreshCurrent(){
+  var btn = $('#refreshBtn');
+  if(btn && !btn.disabled){ btn.disabled = true; btn.textContent = 'Оновлюю…'; }
+  var p = loadTab();
+  function done(){ var b = $('#refreshBtn'); if(b){ b.disabled = false; b.textContent = 'Оновити'; } }
+  if(p && typeof p.then === 'function') p.then(done, done); else done();
 }
 $$('#nav button').forEach(function(b){
   b.addEventListener('click', function(){ setTab(b.getAttribute('data-tab')); });
 });
-$('#refreshBtn').addEventListener('click', function(){ loadTab(); });
-$('#sideRefresh').addEventListener('click', function(e){ e.preventDefault(); loadTab(); });
+$('#refreshBtn').addEventListener('click', refreshCurrent);
+$('#sideRefresh').addEventListener('click', function(e){ e.preventDefault(); refreshCurrent(); });
 window.addEventListener('hashchange', function(){
   var t = location.hash.replace('#','');
   if(TITLES[t] && t !== state.tab) setTab(t, true);
 });
 
 /* ================= OVERVIEW ================= */
+function updateReleaseBadge(releases){
+  var rel = (releases || []).filter(function(r){ return r.active; })[0];
+  var el = $('#navRelease'); if(el) el.textContent = rel ? ('v' + rel.version) : '';
+}
 function loadOverview(){
-  setLoading();
-  var rangeKey = state.overviewRange.key;
-  if(rangeKey === 'custom'){
-    var m = rangeMs(state.overviewRange);
-    state.overviewRange.fromMs = m.from; state.overviewRange.toMs = m.to;
-  }
-  api('/api/admin/overview' + rangeQuery(state.overviewRange)).then(function(d){
+  var seq = beginLoad('overview');
+  return api('/api/admin/overview' + rangeQuery(state.overviewRange)).then(function(d){
+    if(!isCurrentLoad('overview', seq)) return;
     state.overview = d;
     paintOverview();
-    var rel = (d.releases || []).filter(function(r){ return r.active; })[0];
-    $('#navRelease').textContent = rel ? ('v' + rel.version) : '';
-  }).catch(showError);
+    updateReleaseBadge(d.releases);
+  }).catch(function(e){ failLoad('overview', seq, e); });
+}
+function peakText(peak, kind){
+  if(!peak || !peak.count) return '—';
+  var when = '';
+  if(peak.ts){
+    if(kind === 'day') when = fmtDay(peak.ts);
+    else when = fmtClock(peak.ts);
+  }
+  return numFmt(peak.count) + (when ? ' · ' + when : '');
+}
+function weekdayBars(arr){
+  if(!arr || !arr.length) return '<div class="empty sm">Немає даних</div>';
+  var max = Math.max.apply(null, arr.map(function(x){ return x.requests; }).concat([1]));
+  var html = '<div style="display:flex;align-items:flex-end;gap:6px;height:96px">';
+  arr.forEach(function(x){
+    var h = Math.round((x.requests || 0) * 100 / max);
+    var tip = x.label + ': ' + numFmt(x.requests) + ' запитів · ' + numFmt(x.users) + ' кор. · ' + pctText(x.requests ? x.errors * 100 / x.requests : 0) + ' помилок';
+    html += '<div style="flex:1;min-width:0;display:flex;flex-direction:column;justify-content:flex-end;height:100%" title="' + esc(tip) + '"><div style="height:' + Math.max(3, h) + '%;min-height:3px;background:linear-gradient(180deg,#38bdf8,#1e6f96);border-radius:5px 5px 0 0"></div></div>';
+  });
+  html += '</div><div class="row" style="gap:6px;margin-top:5px">';
+  arr.forEach(function(x){ html += '<div style="flex:1;text-align:center" class="small muted">' + esc(x.label) + '</div>'; });
+  html += '</div>';
+  return html;
+}
+function heatmapHtml(heat){
+  if(!heat || !heat.length) return '<div class="empty sm">Немає даних</div>';
+  var labels = ['Пн','Вт','Ср','Чт','Пт','Сб','Нд'];
+  var max = 1, total = 0;
+  heat.forEach(function(row){ row.forEach(function(v){ if(v > max) max = v; total += v; }); });
+  if(!total) return '<div class="empty sm">За період запитів немає</div>';
+  var html = '<div class="heat-wrap"><div class="heat-grid"><div></div>';
+  for(var h = 0; h < 24; h++) html += '<div class="heat-h">' + (h % 3 === 0 ? pad2(h) : '') + '</div>';
+  heat.forEach(function(row, d){
+    html += '<div class="heat-row-label">' + labels[d] + '</div>';
+    row.forEach(function(v, h){
+      var lvl = v ? Math.min(4, Math.max(1, Math.ceil(v * 4 / max))) : 0;
+      var tip = labels[d] + ', ' + pad2(h) + ':00–' + pad2(h) + ':59 — ' + numFmt(v) + ' запитів';
+      html += '<div class="heat-cell' + (lvl ? ' l' + lvl : '') + '" title="' + esc(tip) + '"></div>';
+    });
+  });
+  html += '</div></div><div class="legend"><span><i style="background:rgba(56,189,248,.10)"></i>менше</span><span><i style="background:rgba(56,189,248,.24)"></i></span><span><i style="background:rgba(56,189,248,.42)"></i></span><span><i style="background:rgba(56,189,248,.65)"></i></span><span><i style="background:linear-gradient(135deg,#38bdf8,#a3e635)"></i>більше</span></div>';
+  return html;
+}
+function miniSeries(series){
+  if(!series || !series.length) return '<div class="empty sm">Немає даних</div>';
+  var max = 1, totAns = 0, totErr = 0, totOpens = 0, totTok = 0;
+  series.forEach(function(s){
+    max = Math.max(max, (s.answers || 0) + (s.errors || 0));
+    totAns += s.answers || 0; totErr += s.errors || 0; totOpens += s.opens || 0; totTok += s.tokens || 0;
+  });
+  var html = '<div class="mini-bars">';
+  series.forEach(function(s){
+    var total = (s.answers || 0) + (s.errors || 0);
+    var h = Math.round(total * 100 / max);
+    var eh = total ? Math.round((s.errors || 0) * 100 / total) : 0;
+    var tip = String(s.day || '') + ': ' + numFmt(s.answers) + ' відповідей · ' + numFmt(s.errors) + ' помилок · ' + numFmt(s.opens) + ' запусків';
+    html += '<div class="mini-bar" style="height:' + Math.max(4, h) + '%" title="' + esc(tip) + '">' + (eh ? '<div class="err" style="height:' + eh + '%"></div>' : '') + '</div>';
+  });
+  html += '</div><div class="mini-labels">';
+  series.forEach(function(s, i){
+    var day = String(s.day || '');
+    var lab = day.slice(8, 10) + '.' + day.slice(5, 7);
+    html += '<span>' + ((i % 2 === 1 || series.length <= 8) ? esc(lab) : '') + '</span>';
+  });
+  html += '</div><div class="row small muted" style="margin-top:10px;gap:8px 12px"><span>Відповіді: <b>' + numFmt(totAns) + '</b></span><span>Помилки: <b>' + numFmt(totErr) + '</b></span><span>Запуски: <b>' + numFmt(totOpens) + '</b></span><span>Токени: <b>' + numFmt(totTok) + '</b></span></div>';
+  return html;
+}
+function modeDetailTable(list){
+  if(!list || !list.length) return '<div class="empty sm">За період відповідей немає</div>';
+  var html = '<div class="table-wrap"><table class="table-compact"><thead><tr><th>Режим</th><th class="num">Запити</th><th class="num">Відповіді</th><th class="num">Помилки</th><th class="num">% помилок</th><th class="num">Сер. час</th><th class="num">Медіана</th></tr></thead><tbody>';
+  list.slice(0, 12).forEach(function(m){
+    html += '<tr><td>' + badge(m.mode || '(без режиму)', 'info') + '</td><td class="num">' + numFmt(m.requests) + '</td><td class="num">' + numFmt(m.answers) + '</td><td class="num">' + numFmt(m.errors) + '</td><td class="num">' + pctText(m.errorRatePct) + '</td><td class="num nowrap">' + fmtDur(m.avgDurationMs) + '</td><td class="num nowrap">' + fmtDur(m.medianDurationMs) + '</td></tr>';
+  });
+  html += '</tbody></table></div>';
+  return html;
+}
+function platformPeriodTable(pp){
+  pp = pp || {};
+  var rows = [['Android', pp.android || {}, ''], ['iOS', pp.ios || {}, 'purple']];
+  var html = '<div class="table-wrap"><table class="table-compact"><thead><tr><th>Платформа</th><th class="num">Користувачі</th><th class="num">Запити</th><th class="num">Відповіді</th><th class="num">Помилки</th><th class="num">% помилок</th><th class="num">Токени</th></tr></thead><tbody>';
+  rows.forEach(function(r){
+    var x = r[1];
+    html += '<tr><td>' + badge(r[0], r[2]) + '</td><td class="num">' + numFmt(x.users) + '</td><td class="num">' + numFmt(x.requests) + '</td><td class="num">' + numFmt(x.answers) + '</td><td class="num">' + numFmt(x.errors) + '</td><td class="num">' + pctText(x.errorRatePct) + '</td><td class="num">' + numFmt(x.tokens) + '</td></tr>';
+  });
+  html += '</tbody></table></div>';
+  return html;
+}
+function durationBars(buckets){
+  var keys = ['< 3 с','3–7 с','7–15 с','15–30 с','> 30 с'];
+  var total = 0, vals = [];
+  keys.forEach(function(k){ var v = Number(buckets && buckets[k] || 0); vals.push(v); total += v; });
+  if(!total) return '<div class="empty sm">За період відповідей немає</div>';
+  var max = Math.max.apply(null, vals.concat([1]));
+  return keys.map(function(k, i){
+    var v = vals[i];
+    var w = Math.max(2, Math.round(v * 100 / max));
+    return '<div class="bar-row"><div class="bar-label">' + k + '</div><div class="bar-track"><div class="bar-fill" style="width:' + w + '%"></div></div><div class="bar-val">' + numFmt(v) + ' · ' + pctText(total ? v * 100 / total : 0) + '</div></div>';
+  }).join('');
+}
+function topUsersTable(list){
+  if(!list || !list.length) return '<div class="empty sm">За період активності немає</div>';
+  var html = '<div class="table-wrap"><table class="table-compact"><thead><tr><th>Користувач</th><th>Платформа</th><th class="num">Запити</th><th class="num">Відповіді</th><th class="num">Помилки</th><th class="num">Токени</th><th class="num">Сер. час</th><th>Режим</th><th>Останній запит</th></tr></thead><tbody>';
+  list.slice(0, 10).forEach(function(u){
+    html += '<tr class="clickable" data-top-user="' + esc(u.installId) + '"><td><div>' + esc(u.device || u.idShort) + '</div><div class="small muted mono">' + esc(u.idShort) + '… ' + (u.appVersion ? ('· v' + esc(u.appVersion)) : '') + '</div></td><td>' + badge(u.platform === 'ios' ? 'iOS' : 'Android', u.platform === 'ios' ? 'purple' : '') + '</td><td class="num">' + numFmt(u.requests) + '</td><td class="num">' + numFmt(u.answers) + '</td><td class="num">' + numFmt(u.errors) + (u.errorRatePct ? ' <span class="muted small">' + pctText(u.errorRatePct) + '</span>' : '') + '</td><td class="num">' + numFmt(u.tokens) + '</td><td class="num nowrap">' + fmtDur(u.avgDurationMs) + '</td><td>' + esc(u.topMode || '—') + '</td><td class="small nowrap">' + esc(fmtShort(u.lastTs)) + '<div class="muted">' + esc(u.country || '') + '</div></td></tr>';
+  });
+  html += '</tbody></table></div>';
+  return html;
 }
 function paintOverview(){
   var d = state.overview; if(!d) return;
-  var t = d.totals, p = d.period, pt = p.totals, dl = p.delta || {};
+  var t = d.totals || {}, p = d.period || {}, pt = p.totals || {}, dl = p.delta || {};
   var html = '';
   html += '<div class="stack">';
-  html += '<div class="card"><div class="row between" style="align-items:flex-start"><div><h2>Період</h2><div class="hint">' + esc(d.range.label) + ' · оновлено ' + esc(fmtDate(Date.parse(d.generatedAt))) + '</div></div>' + rangeBarHtml('ovrange', state.overviewRange) + '</div></div>';
+  html += '<div class="card"><div class="row between" style="align-items:flex-start"><div><h2>Період</h2><div class="hint">' + esc(d.range && d.range.label || '') + ' · оновлено ' + esc(fmtDate(Date.parse(d.generatedAt))) + '</div></div>' + rangeBarHtml('ovrange', state.overviewRange) + '</div></div>';
   html += '<div class="grid g5">' +
-    kpi('Усього користувачів', numFmt(t.installs), 'активні: ' + numFmt(t.activeToday) + ' сьогодні · ' + numFmt(t.active7d) + ' за 7д · ' + numFmt(t.active30d) + ' за 30д') +
-    kpi('Відповідей усього', numFmt(t.answers), 'помилок: ' + numFmt(t.errors) + ' · ' + t.errorRatePct + '%') +
-    kpi('Токенів усього', numFmt(t.tokensTotal), 'пошук у ' + t.searchUsedPct + '% відповідей') +
-    kpi('Сер. час відповіді', fmtDur(t.avgDurationMs), 'медіана ' + fmtDur(t.medianDurationMs) + ' · p95 ' + fmtDur(t.p95DurationMs)) +
-    kpi('Нових сьогодні', numFmt(t.newToday), 'запусків усього: ' + numFmt(t.launches)) +
+    kpi('Усього користувачів', numFmt(t.installs), 'сьогодні: ' + numFmt(t.activeToday) + ' · 7д: ' + numFmt(t.active7d) + ' · 30д: ' + numFmt(t.active30d) + ' · DAU/MAU ' + pctText(t.dauMauPct) + ' · сер. днів активності ' + dec1(t.avgActiveDaysPerUser)) +
+    kpi('Відповідей усього', numFmt(t.answers), 'помилок: ' + numFmt(t.errors) + ' · ' + pctText(t.errorRatePct) + ' · успішність ' + pctText(t.successRatePct)) +
+    kpi('Токени всього', numFmt(t.tokensTotal), 'вхід ' + numFmt(t.tokensIn) + ' · вихід ' + numFmt(t.tokensOut) + (t.tokensUnsplit ? ' · без поділу ' + numFmt(t.tokensUnsplit) : '') + ' · ≈ ' + numFmt(t.avgTokensPerAnswer) + ' на відповідь') +
+    kpi('Сер. час відповіді', fmtDur(t.avgDurationMs), 'медіана ' + fmtDur(t.medianDurationMs) + ' · p95 ' + fmtDur(t.p95DurationMs) + ' · впевненість ' + (t.avgConfidence != null ? t.avgConfidence : '—')) +
+    kpi('Запусків усього', numFmt(t.launches), 'нових сьогодні: ' + numFmt(t.newToday) + ' · пошук у ' + pctText(t.searchUsedPct) + ' · сер. ' + numFmt(t.avgAnswersPerUser) + ' відп./кор.') +
   '</div>';
-  html += '<div class="grid g5">' +
-    kpi('Активні за період', numFmt(pt.activeUsers), 'нових: ' + numFmt(pt.installsNew), dl.activeUsers) +
-    kpi('Відповіді за період', numFmt(pt.answers), 'запитів: ' + numFmt(pt.requests) + (dl.answers !== undefined ? '' : ''), dl.answers) +
-    kpi('Помилки за період', numFmt(pt.errors), pt.errorRatePct + '% від запитів', dl.errors) +
-    kpi('Токени за період', numFmt(pt.tokensTotal), '≈ ' + numFmt(pt.avgTokensPerRequest) + ' на відповідь', dl.tokensTotal) +
-    kpi('Швидкість', fmtDur(pt.medianDurationMs), 'сер. ' + fmtDur(pt.avgDurationMs) + ' · p95 ' + fmtDur(pt.p95DurationMs)) +
+  html += '<div class="grid g6">' +
+    kpi('Активні за період', numFmt(pt.activeUsers), 'нових: ' + numFmt(pt.installsNew) + ' · сер. ' + numFmt(pt.avgRequestsPerActiveUser) + ' зап./акт.', dl.activeUsers) +
+    kpi('Нові за період', numFmt(pt.installsNew), 'запусків: ' + numFmt(pt.launches) + ' · сьогодні: ' + numFmt(t.newToday), dl.installsNew) +
+    kpi('Відповіді за період', numFmt(pt.answers), 'запитів: ' + numFmt(pt.requests) + ' · сер. ' + numFmt(pt.avgAnswersPerUser) + '/акт.', dl.answers) +
+    kpi('Помилки за період', numFmt(pt.errors), pctText(pt.errorRatePct) + ' від запитів · успішність ' + pctText(pt.successRatePct), dl.errors, true) +
+    kpi('Токени за період', numFmt(pt.tokensTotal), 'вхід ' + numFmt(pt.tokensIn) + ' · вихід ' + numFmt(pt.tokensOut) + ' · ≈ ' + numFmt(pt.avgTokensPerAnswer) + ' на відп.', dl.tokensTotal) +
+    kpi('Швидкість за період', fmtDur(pt.medianDurationMs), 'сер. ' + fmtDur(pt.avgDurationMs) + ' · p95 ' + fmtDur(pt.p95DurationMs) + ' · пошук ' + pctText(pt.searchPct)) +
   '</div>';
   var metrics = [['success','Відповіді'],['requests','Запити'],['errors','Помилки'],['tokens','Токени'],['users','Активні']];
-  html += '<div class="card"><div class="section-head"><div><h2>Динаміка</h2><div class="hint">' + esc(p.range.bucket) + ' · ' + esc(p.range.bucketMs >= 86400000 ? 'день' : (p.range.bucketMs >= 3600000 ? 'година' : 'хвилина')) + '</div></div><div class="tabs-chips" id="chartTabs">';
+  var bucket = p.range || {};
+  html += '<div class="card"><div class="section-head"><div><h2>Динаміка</h2><div class="hint">' + esc(bucket.bucket || '') + ' · крок ' + (bucket.bucketMs >= 86400000 ? 'день' : (bucket.bucketMs >= 3600000 ? 'година' : 'хвилина')) + '</div></div><div class="tabs-chips" id="chartTabs">';
   metrics.forEach(function(m){ html += '<button data-metric="' + m[0] + '" class="' + (state.chartMetric === m[0] ? 'active' : '') + '">' + m[1] + '</button>'; });
   html += '</div></div><div id="chartArea">' + buildChart(p.rateSeries, state.chartMetric) + '</div>';
-  html += '<div class="row small muted" style="margin-top:10px;gap:16px"><span>Пік/год: <b>' + numFmt(p.peaks.hour && p.peaks.hour.count) + '</b></span><span>Пік/день: <b>' + numFmt(p.peaks.day && p.peaks.day.count) + '</b></span><span>Сер. запитів/активного: <b>' + pt.avgRequestsPerActiveUser + '</b></span></div></div>';
+  html += '<div class="row small muted" style="margin-top:10px;gap:8px 16px"><span>Середньо: <b>' + Number((p.rates && p.rates.perHour) || 0) + '</b>/год · <b>' + Number((p.rates && p.rates.perMinute) || 0) + '</b>/хв</span><span>Пік/год: <b>' + esc(peakText(p.peaks && p.peaks.hour, 'hour')) + '</b></span><span>Пік/день: <b>' + esc(peakText(p.peaks && p.peaks.day, 'day')) + '</b></span>' + (p.peaks && p.peaks.minute && p.peaks.minute.count > 1 ? '<span>Пік/хв: <b>' + esc(peakText(p.peaks.minute, 'minute')) + '</b></span>' : '') + (p.peaks && p.peaks.second && p.peaks.second.count > 1 ? '<span>Пік/с: <b>' + esc(peakText(p.peaks.second, 'second')) + '</b></span>' : '') + '</div></div>';
 
   html += '<div class="grid g2">';
   html += '<div class="card"><div class="section-head"><div><h2>Воронка</h2><div class="hint">від встановлення до першої відповіді</div></div></div>';
-  var fun = d.funnel;
-  [['Встановили', fun.installs, 100], ['Дозвіл поверх вікон', fun.overlay, fun.overlayPct], ['Запуск помічника', fun.started, fun.startedPct], ['Отримали відповідь', fun.answered, fun.answeredPct]].forEach(function(x){
-    html += '<div class="bar-row"><div class="bar-label">' + x[0] + '</div><div class="bar-track"><div class="bar-fill" style="width:' + Math.max(2,Math.round(x[2])) + '%"></div></div><div class="bar-val">' + numFmt(x[1]) + ' · ' + x[2] + '%</div></div>';
+  var fun = d.funnel || {};
+  [['Встановили', fun.installs, 100, ''], ['Дозвіл поверх вікон', fun.overlay, fun.overlayPct, ''], ['Запуск помічника', fun.started, fun.startedPct, 'від дозволу: ' + pctText(fun.startedFromOverlayPct)], ['Отримали відповідь', fun.answered, fun.answeredPct, 'від запуску: ' + pctText(fun.answeredFromStartedPct)]].forEach(function(x){
+    html += '<div title="' + esc(x[0] + ': ' + numFmt(x[1]) + ' · ' + pctText(x[2])) + '"><div class="bar-row"><div class="bar-label">' + x[0] + '</div><div class="bar-track"><div class="bar-fill" style="width:' + Math.max(2, Math.round(x[2] || 0)) + '%"></div></div><div class="bar-val">' + numFmt(x[1]) + ' · ' + pctText(x[2]) + '</div></div>' + (x[3] ? '<div class="small muted" style="margin:-4px 0 4px 0;font-size:11px">' + esc(x[3]) + '</div>' : '') + '</div>';
   });
   html += '</div>';
-  html += '<div class="card"><div class="section-head"><div><h2>Повернення</h2><div class="hint">користувачі, що повернулись наступного дня</div></div></div>';
-  html += '<div class="grid g2">' + kpi('На 1-й день', d.retention.d1Pct + '%', 'база: ' + numFmt(d.retention.d1Base)) + kpi('На 7-й день', d.retention.d7Pct + '%', 'база: ' + numFmt(d.retention.d7Base)) + '</div>';
-  html += '<hr class="sep"><div class="row small muted"><span>Android: <b>' + numFmt(d.platform.android) + '</b></span><span>iOS: <b>' + numFmt(d.platform.ios) + '</b></span><span>Інші: <b>' + numFmt(d.platform.other) + '</b></span></div></div>';
+  var ret = d.retention || {};
+  html += '<div class="card"><div class="section-head"><div><h2>Повернення</h2><div class="hint">користувачі, що повернулися наступного дня / через тиждень / через місяць</div></div></div>';
+  html += '<div class="grid g3">' + kpi('На 1-й день', pctText(ret.d1Pct), 'база: ' + numFmt(ret.d1Base)) + kpi('На 7-й день', pctText(ret.d7Pct), 'база: ' + numFmt(ret.d7Base)) + kpi('На 30-й день', pctText(ret.d30Pct), 'база: ' + numFmt(ret.d30Base)) + '</div>';
+  html += '<div class="row small muted" style="margin-top:10px;gap:8px 14px"><span>2+ дні активності: <b>' + pctText(ret.multiDayPct) + '</b> (' + numFmt(ret.multiDayCount) + ')</span><span>Платформи за весь час: Android <b>' + numFmt(d.platform && d.platform.android) + '</b> · iOS <b>' + numFmt(d.platform && d.platform.ios) + '</b>' + (d.platform && d.platform.other ? ' · інші ' + numFmt(d.platform.other) : '') + '</span></div></div>';
   html += '</div>';
+
+  html += '<div class="grid g2">';
+  html += '<div class="card"><div class="section-head"><div><h2>Платформи за період</h2><div class="hint">розподіл користувачів, запитів і відповідей</div></div></div>' + platformPeriodTable(p.platform) + '</div>';
+  html += '<div class="card"><div class="section-head"><div><h2>Швидкість відповідей</h2><div class="hint">розподіл часу успішних відповідей за період</div></div></div>' + durationBars(p.durationBuckets) + '<div class="row small muted" style="margin-top:8px;gap:8px 12px"><span>Медіана: <b>' + fmtDur(pt.medianDurationMs) + '</b></span><span>Середнє: <b>' + fmtDur(pt.avgDurationMs) + '</b></span><span>p95: <b>' + fmtDur(pt.p95DurationMs) + '</b></span><span>Впевненість: <b>' + (pt.avgConfidence != null ? pt.avgConfidence : '—') + '</b></span></div></div>';
+  html += '</div>';
+
+  html += '<div class="grid g2">';
+  html += '<div class="card"><h2>Версії за період</h2><div class="hint" style="margin-bottom:10px">запити за версіями застосунку</div>' + barList(p.byVersion, 8, 'Немає даних') + '</div>';
+  html += '<div class="card"><h2>Події за період</h2><div class="hint" style="margin-bottom:10px">кількість подій кожного типу</div>' + barList(p.eventCounts, 10, 'Немає даних') + '</div>';
+  html += '</div>';
+
+  html += '<div class="grid g2">';
+  html += '<div class="card"><div class="section-head"><div><h2>Режими за період</h2><div class="hint">запити, помилки та час відповіді за режимами</div></div></div>' + modeDetailTable(p.byModeDetail) + '</div>';
+  html += '<div class="card"><div class="section-head"><div><h2>Помилки за період</h2><div class="hint">' + numFmt(pt.errors) + ' помилок · ' + pctText(pt.errorRatePct) + ' від запитів</div></div></div>' + barList(p.byError, 10, 'Помилок за період немає') + '</div>';
+  html += '</div>';
+
+  html += '<div class="card"><div class="section-head"><div><h2>Теплокарта активності</h2><div class="hint">запити за днями тижня та годинами (Київ)</div></div></div>' + heatmapHtml(p.heatmap) + '</div>';
+
+  html += '<div class="grid g3">';
+  html += '<div class="card"><h2>За годинами доби</h2><div class="hint" style="margin-bottom:10px">запити за період (Київ)</div>' + hourBars(p.byHour) + '</div>';
+  html += '<div class="card"><h2>За днями тижня</h2><div class="hint" style="margin-bottom:10px">запити за період (Київ)</div>' + weekdayBars(p.byWeekday) + '</div>';
+  html += '<div class="card"><h2>Останні 14 днів</h2><div class="hint" style="margin-bottom:10px">відповіді (синій) і помилки (червоний)</div>' + miniSeries(d.series) + '</div>';
+  html += '</div>';
+
+  html += '<div class="card"><div class="section-head"><div><h2>Топ користувачів за період</h2><div class="hint">натисніть на рядок, щоб відкрити картку користувача</div></div><button class="btn sm ghost" id="goUsers">Усі користувачі →</button></div>' + topUsersTable(d.topUsers) + '</div>';
 
   html += '<div class="card"><div class="section-head"><div><h2>Останні відповіді</h2><div class="hint">свіжі запити користувачів</div></div><button class="btn sm ghost" id="goAnswers">Усі відповіді →</button></div>';
   if(!d.recentAnswers || !d.recentAnswers.length) html += '<div class="empty">Ще немає відповідей</div>';
@@ -4680,22 +5062,10 @@ function paintOverview(){
       var ok = a.status === 'success';
       html += '<div class="list-item"><div class="row between"><div style="min-width:0;flex:1"><div class="question-snippet">' + esc(a.question || (ok ? '(без тексту питання)' : (a.error || 'Помилка'))) + '</div>';
       html += '<div class="answer-line">' + (ok ? ('<b>' + esc(a.answerLetter || '') + '</b> ' + esc(a.answerText || '')) : ('<span style="color:#fda4af">' + esc(a.error || 'error') + '</span>')) + '</div></div>';
-      html += '<div style="text-align:right;flex:0 0 auto"><div class="small">' + badge(ok ? 'ok' : 'error', ok ? 'ok' : 'danger') + '</div><div class="small muted" style="margin-top:4px">' + esc(a.device || '') + ' · v' + esc(a.appVersion || '—') + '</div><div class="small muted">' + esc(fmtDate(a.ts)) + ' · ' + fmtDur(a.durationMs) + '</div></div></div></div>';
+      html += '<div style="text-align:right;flex:0 0 auto"><div class="small">' + badge(ok ? 'ok' : 'error', ok ? 'ok' : 'danger') + '</div><div class="small muted" style="margin-top:4px">' + esc(a.device || '') + ' · v' + esc(a.appVersion || '—') + ' · ' + esc(a.platform || '') + '</div><div class="small muted">' + esc(fmtDate(a.ts)) + ' · ' + fmtDur(a.durationMs) + '</div></div></div></div>';
     });
     html += '</div>';
   }
-  html += '</div>';
-
-  html += '<div class="grid g3">';
-  html += '<div class="card"><h2>Пристрої</h2><div class="hint" style="margin-bottom:10px">за користувачами</div>' + barList(d.byDevice, 8, 'Немає пристроїв') + '</div>';
-  html += '<div class="card"><h2>Версії застосунку</h2><div class="hint" style="margin-bottom:10px">за користувачами</div>' + barList(d.byVersion, 8, 'Немає версій') + '</div>';
-  html += '<div class="card"><h2>Країни</h2><div class="hint" style="margin-bottom:10px">за користувачами</div>' + barList(d.byCountry, 8, 'Немає країн') + '</div>';
-  html += '</div>';
-
-  html += '<div class="grid g3">';
-  html += '<div class="card"><h2>Режими</h2><div class="hint" style="margin-bottom:10px">відповіді за весь час</div>' + barList(d.byMode, 8, 'Немає даних') + '</div>';
-  html += '<div class="card"><h2>Помилки</h2><div class="hint" style="margin-bottom:10px">за весь час</div>' + barList(d.byError, 8, 'Помилок немає') + '</div>';
-  html += '<div class="card"><h2>Активність за годинами</h2><div class="hint" style="margin-bottom:10px">запити за період (Київ)</div>' + hourBars(p.byHour) + '</div>';
   html += '</div>';
 
   html += '<div class="grid g2">';
@@ -4707,7 +5077,13 @@ function paintOverview(){
   var hist = d.history || {};
   var legacy = hist.legacy || {};
   html += '<div class="card"><div class="section-head"><div><h2>Архівна історія</h2><div class="hint">старі дані збережено, ключі й провайдери приховані</div></div><button class="btn sm ghost" id="goArchive">Архів →</button></div>';
-  html += '<div class="grid g3" style="margin-top:6px">' + kpi('Запитів старого пулу', numFmt(legacy.requests || 0), 'успішних: ' + numFmt(legacy.success || 0)) + kpi('Токенів старого пулу', numFmt((legacy.tokensIn || 0) + (legacy.tokensOut || 0)), 'вхід ' + numFmt(legacy.tokensIn || 0) + ' · вихід ' + numFmt(legacy.tokensOut || 0)) + kpi('Подій у базі', numFmt(hist.eventsCount || 0), 'з ' + esc(fmtDate(hist.eventsMinTs).slice(0,10)) + ' по ' + esc(fmtDate(hist.eventsMaxTs).slice(0,10))) + '</div></div>';
+  html += '<div class="grid g3" style="margin-top:6px">' + kpi('Запитів старого пулу', numFmt(legacy.requests || 0), 'успішних: ' + numFmt(legacy.success || 0)) + kpi('Токенів старого пулу', numFmt((legacy.tokensIn || 0) + (legacy.tokensOut || 0)), 'вхід ' + numFmt(legacy.tokensIn || 0) + ' · вихід ' + numFmt(legacy.tokensOut || 0)) + kpi('Подій у базі', numFmt(hist.eventsCount || 0), 'з ' + esc(fmtDate(hist.eventsMinTs)) + ' по ' + esc(fmtDate(hist.eventsMaxTs))) + '</div></div>';
+  html += '</div>';
+
+  html += '<div class="grid g3">';
+  html += '<div class="card"><h2>Пристрої</h2><div class="hint" style="margin-bottom:10px">за користувачами (за весь час)</div>' + barList(d.byDevice, 8, 'Немає пристроїв') + '</div>';
+  html += '<div class="card"><h2>Версії застосунку</h2><div class="hint" style="margin-bottom:10px">за користувачами (за весь час)</div>' + barList(d.byVersion, 8, 'Немає версій') + '</div>';
+  html += '<div class="card"><h2>Країни</h2><div class="hint" style="margin-bottom:10px">за користувачами (за весь час)</div>' + barList(d.byCountry, 8, 'Немає країн') + '</div>';
   html += '</div>';
 
   html += '</div>';
@@ -4721,9 +5097,11 @@ function paintOverview(){
     });
   });
   var ga = $('#goAnswers'); if(ga) ga.addEventListener('click', function(){ setTab('answers'); });
+  var gu = $('#goUsers'); if(gu) gu.addEventListener('click', function(){ setTab('users'); });
   var gr = $('#goReleases'); if(gr) gr.addEventListener('click', function(){ setTab('releases'); });
   var gr2 = $('#goReleases2'); if(gr2) gr2.addEventListener('click', function(){ setTab('releases'); });
   var gar = $('#goArchive'); if(gar) gar.addEventListener('click', function(){ setTab('archive'); });
+  $$('[data-top-user]').forEach(function(tr){ tr.addEventListener('click', function(){ openUser(tr.getAttribute('data-top-user')); }); });
 }
 function hourBars(arr){
   if(!arr || !arr.length) return '<div class="empty">Немає даних</div>';
@@ -4739,10 +5117,14 @@ function hourBars(arr){
 
 /* ================= USERS ================= */
 function loadUsers(){
-  setLoading();
+  var seq = beginLoad('users');
   var u = state.users;
   var q = '?page=' + u.page + '&search=' + encodeURIComponent(u.search) + '&status=' + encodeURIComponent(u.status) + '&platform=' + encodeURIComponent(u.platform) + '&version=' + encodeURIComponent(u.version) + '&sort=' + encodeURIComponent(u.sort);
-  api('/api/admin/users' + q).then(function(d){ u.data = d; paintUsers(); }).catch(showError);
+  return api('/api/admin/users' + q).then(function(d){
+    if(!isCurrentLoad('users', seq)) return;
+    u.data = d;
+    paintUsers();
+  }).catch(function(e){ failLoad('users', seq, e); });
 }
 function paintUsers(){
   var u = state.users, d = u.data;
@@ -4769,7 +5151,7 @@ function paintUsers(){
   html += '</div></div>';
   $('#view').innerHTML = html;
   var searchTimer = null;
-  function apply(){ u.page = 1; loadUsers(); }
+  function apply(){ if(state.tab !== 'users') return; u.page = 1; loadUsers(); }
   $('#uSearch').addEventListener('input', function(){ u.search = this.value; if(searchTimer) clearTimeout(searchTimer); searchTimer = setTimeout(apply, 350); });
   $('#uSearch').addEventListener('keydown', function(e){ if(e.key === 'Enter'){ if(searchTimer) clearTimeout(searchTimer); apply(); } });
   $('#uStatus').addEventListener('change', function(){ u.status = this.value; apply(); });
@@ -4788,34 +5170,48 @@ function statusBadge(x){
   return badge('активний','ok');
 }
 function openUser(id){
+  var seq = ++state.modalSeq;
   openModal('<div class="loading">Завантаження картки…</div>');
   api('/api/admin/user?id=' + encodeURIComponent(id)).then(function(d){
+    if(state.modalSeq !== seq || !$('#modalOverlay')) return;
     state.modal = d;
     paintUserModal(d);
-  }).catch(function(e){ openModal(modalHead('Помилка','') + '<div class="empty">' + esc(e.message || e) + '</div>'); });
+  }).catch(function(e){
+    if(state.modalSeq !== seq || !$('#modalOverlay')) return;
+    openModal(modalHead('Помилка','') + '<div class="empty">' + esc(e.message || e) + '</div>');
+  });
 }
 function paintUserModal(d){
   var x = d.user || {};
+  var timeline = d.timeline || [];
   var html = modalHead(x.device || x.idShort || 'Користувач', (x.id || d.id));
   html += '<div class="row" style="margin-bottom:12px">' + statusBadge(d.access) + (x.appVersion ? badge('v' + x.appVersion, 'info') : '') + (x.platform ? badge(x.platform, 'purple') : '') + (x.country ? badge(x.country, '') : '') + '<button class="btn sm ghost" data-copy="' + esc(d.id) + '">Копіювати ID</button></div>';
-  html += '<div class="grid g4" style="margin-bottom:12px">' +
-    kpi('Відповіді', numFmt(x.answers || 0), 'помилок: ' + numFmt(x.errors || 0)) +
-    kpi('Токени', numFmt(x.tokens || 0), 'середньо: ' + fmtDur(x.avgDurationMs || 0)) +
+  var successPct = x.requests ? Math.round((x.answers || 0) * 1000 / x.requests) / 10 : 0;
+  var avgTokens = x.avgTokensPerAnswer != null ? x.avgTokensPerAnswer : ((x.answers ? Math.round((x.tokens || 0) / x.answers) : 0));
+  html += '<div class="grid g5" style="margin-bottom:12px">' +
+    kpi('Відповіді', numFmt(x.answers || 0), 'помилок: ' + numFmt(x.errors || 0) + ' · успішність ' + pctText(successPct)) +
+    kpi('Токени', numFmt(x.tokens || 0), '≈ ' + numFmt(avgTokens) + ' на відповідь') +
+    kpi('Сер. час', fmtDur(x.avgDurationMs || 0), 'впевненість: ' + (x.avgConfidence != null ? x.avgConfidence : '—')) +
     kpi('Активність', numFmt(x.activeDays || 0) + ' дн.', 'запусків: ' + numFmt(x.launches || 0)) +
-    kpi('Перший візит', x.firstSeen || '—', 'останній: ' + (x.lastSeen || '—')) +
+    kpi('Перший візит', fmtShort(x.firstTs), 'останній: ' + fmtShort(x.lastTs)) +
   '</div>';
-  html += '<div class="row" style="margin-bottom:12px"><button class="btn sm danger" id="umBan">Заблокувати</button><button class="btn sm" id="umUnban">Розблокувати</button><button class="btn sm" id="umLimit">Ліміт на день</button><button class="btn sm ghost" id="umClear">Скинути доступ</button></div>';
+  html += '<div class="row" style="margin-bottom:12px"><button class="btn sm danger" id="umBan"' + (x.banned ? ' disabled' : '') + '>Заблокувати</button><button class="btn sm" id="umUnban"' + (!x.banned ? ' disabled' : '') + '>Розблокувати</button><button class="btn sm" id="umLimit">Ліміт на день</button><button class="btn sm ghost" id="umClear">Скинути доступ</button></div>';
   html += '<div id="userActionPanel"></div>';
-  html += '<div class="grid g2" style="margin-top:12px"><div class="card"><h3>Налаштування</h3>';
+  html += '<div class="grid g3" style="margin-top:12px">';
+  html += '<div class="card"><h3>Налаштування</h3>';
   var settings = x.settings || {};
   var keys = Object.keys(settings);
   if(!keys.length) html += '<div class="small muted" style="margin-top:8px">Немає збережених налаштувань</div>';
-  else { html += '<div class="kv" style="margin-top:8px">'; keys.forEach(function(k){ html += '<div class="k">' + esc(k) + '</div><div class="mono small">' + esc(settings[k]) + '</div>'; }); html += '</div>'; }
-  html += '</div><div class="card"><h3>Доступ</h3><div class="kv" style="margin-top:8px"><div class="k">Заблоковано</div><div>' + (d.access && d.access.banned ? 'так' : 'ні') + '</div><div class="k">Причина</div><div>' + esc((d.access && d.access.reason) || '—') + '</div><div class="k">Денний ліміт</div><div>' + ((d.access && d.access.dailyLimit) || 0) + '</div><div class="k">Оновлено</div><div>' + esc(d.access && d.access.updatedAt ? fmtDate(d.access.updatedAt) : '—') + '</div></div></div></div>';
-  html += '<div class="card" style="margin-top:12px"><h3>Хронологія <span class="muted small">(' + d.timeline.length + ')</span></h3><div class="timeline" style="margin-top:10px;max-height:360px;overflow:auto">';
-  if(!d.timeline.length) html += '<div class="empty">Подій немає</div>';
-  d.timeline.slice(0, 120).forEach(function(t){
-    var cls = t.kind === 'error' ? 'danger' : (t.kind === 'answer' ? 'ok' : (t.kind === 'launch' ? 'info' : ''));
+  else { keys.sort(); html += '<div class="kv" style="margin-top:8px">'; keys.forEach(function(k){ html += '<div class="k">' + esc(k) + '</div><div class="mono small">' + esc(settings[k]) + '</div>'; }); html += '</div>'; }
+  html += '</div>';
+  html += '<div class="card"><h3>Доступ</h3><div class="kv" style="margin-top:8px"><div class="k">Заблоковано</div><div>' + (d.access && d.access.banned ? 'так' : 'ні') + '</div><div class="k">Причина</div><div>' + esc((d.access && d.access.reason) || '—') + '</div><div class="k">Денний ліміт</div><div>' + ((d.access && d.access.dailyLimit) || 0) + '</div><div class="k">Оновлено</div><div>' + esc(d.access && d.access.updatedAt ? fmtDate(d.access.updatedAt) : '—') + '</div></div></div>';
+  html += '<div class="card"><h3>Режими <span class="muted small">(' + (x.lastMode ? 'останній: ' + esc(x.lastMode) : '—') + ')</span></h3><div style="margin-top:6px">' + barList(x.modes || {}, 6, 'Немає даних') + '</div></div>';
+  html += '</div>';
+  var shown = Math.min(timeline.length, 120);
+  html += '<div class="card" style="margin-top:12px"><h3>Хронологія <span class="muted small">(показано ' + shown + ' із ' + numFmt(d.eventsTotal || timeline.length) + ')</span></h3>';
+  html += '<div class="timeline" style="margin-top:10px;max-height:380px;overflow:auto">';
+  if(!timeline.length) html += '<div class="empty">Подій немає</div>';
+  timeline.slice(0, 120).forEach(function(t){
     html += '<div class="tl-item"><div class="tl-time">' + esc(fmtDate(t.ts)) + '</div><div><div class="row" style="gap:6px"><span class="tl-title">' + esc(t.title) + '</span>' + (t.kind === 'answer' ? badge('відповідь', 'ok') : (t.kind === 'error' ? badge('помилка', 'danger') : '')) + '</div>';
     if(t.kind === 'answer'){
       if(t.ansLetter || t.ansText) html += '<div class="tl-detail"><b>' + esc(t.ansLetter || '') + '</b> ' + esc(t.ansText || '') + (t.durationMs ? ' · ' + fmtDur(t.durationMs) : '') + (t.tokens ? ' · ' + numFmt(t.tokens) + ' ток.' : '') + '</div>';
@@ -4870,26 +5266,32 @@ function showUserActionPanel(kind, d){
     $('#banConfirm').addEventListener('click', function(){
       var reason = reasonEl.value.trim();
       if(!reason && !confirm('Заблокувати без тексту причини?')) return;
-      api('/api/admin/control', { json: { action: 'ban', installId: d.id, reason: reason } }).then(function(){ toast('Користувача заблоковано', 'ok'); openUser(d.id); if(state.users.data) loadUsers(); }).catch(function(e){ toast(e.message, 'err'); });
+      var btn = $('#banConfirm'); if(btn){ if(btn.disabled) return; btn.disabled = true; btn.textContent = 'Блокую…'; }
+      api('/api/admin/control', { json: { action: 'ban', installId: d.id, reason: reason } }).then(function(){ toast('Користувача заблоковано', 'ok'); openUser(d.id); if(state.users.data) loadUsers(); }).catch(function(e){ if(btn){ btn.disabled = false; btn.textContent = 'Заблокувати'; } toast(e.message, 'err'); });
     });
   } else {
     $$('[data-limit]').forEach(function(b){ b.addEventListener('click', function(){ $('#limitCustom').value = b.getAttribute('data-limit'); }); });
     $('#limitConfirm').addEventListener('click', function(){
       var lim = parseInt($('#limitCustom').value, 10) || 0;
-      api('/api/admin/control', { json: { action: 'set_limit', installId: d.id, dailyLimit: lim } }).then(function(){ toast('Ліміт оновлено', 'ok'); openUser(d.id); if(state.users.data) loadUsers(); }).catch(function(e){ toast(e.message, 'err'); });
+      var btn = $('#limitConfirm'); if(btn){ if(btn.disabled) return; btn.disabled = true; btn.textContent = 'Зберігаю…'; }
+      api('/api/admin/control', { json: { action: 'set_limit', installId: d.id, dailyLimit: lim } }).then(function(){ toast('Ліміт оновлено', 'ok'); openUser(d.id); if(state.users.data) loadUsers(); }).catch(function(e){ if(btn){ btn.disabled = false; btn.textContent = 'Застосувати'; } toast(e.message, 'err'); });
     });
   }
 }
 
 /* ================= ANSWERS / EVENTS ================= */
 function loadAnswers(){
-  setLoading();
+  var seq = beginLoad('answers');
   var a = state.answers;
   var m = rangeMs(state.answersRange);
   var q = '?kind=' + encodeURIComponent(a.kind) + '&page=' + a.page + '&search=' + encodeURIComponent(a.search) + '&status=' + encodeURIComponent(a.kind === 'answers' ? a.status : 'all') + '&platform=' + encodeURIComponent(a.platform) + '&mode=' + encodeURIComponent(a.mode) + '&version=' + encodeURIComponent(a.version) + '&eventType=' + encodeURIComponent(a.kind === 'events' ? a.eventType : '');
-  if(m.from) q += '&from=' + encodeURIComponent(m.from);
-  if(m.to) q += '&to=' + encodeURIComponent(m.to);
-  api('/api/admin/answers' + q).then(function(d){ a.data = d; paintAnswers(); }).catch(showError);
+  if(m.from != null) q += '&from=' + encodeURIComponent(m.from);
+  if(m.to != null) q += '&to=' + encodeURIComponent(m.to);
+  return api('/api/admin/answers' + q).then(function(d){
+    if(!isCurrentLoad('answers', seq)) return;
+    a.data = d;
+    paintAnswers();
+  }).catch(function(e){ failLoad('answers', seq, e); });
 }
 function paintAnswers(){
   var a = state.answers, d = a.data;
@@ -4930,7 +5332,7 @@ function paintAnswers(){
     d.rows.forEach(function(r, idx){
       var detail = r.event === 'answer_success' ? (r.answerLetter + ' ' + r.answerText + (r.question ? ' · ' + r.question : '')) :
         (r.event === 'answer_error' ? (r.error || 'error') :
-        (r.event === 'setting_change' ? (r.settingKey + ' = ' + r.settingValue) :
+        (r.event === 'setting_change' ? (r.privateSetting ? 'оновлено налаштування' : (r.settingKey + ' = ' + r.settingValue)) :
         (r.event === 'settings_snapshot' ? '' : (r.mode || r.error || ''))));
       html += '<tr class="clickable" data-row="' + idx + '"><td class="nowrap small">' + esc(fmtDate(r.ts)) + '</td><td>' + badge(r.event, r.event === 'answer_error' ? 'danger' : (r.event === 'answer_success' ? 'ok' : 'info')) + '</td><td class="mono small">' + esc(r.installShort) + '…</td><td class="small">' + esc(r.device || '') + '<div class="muted">v' + esc(r.appVersion || '—') + '</div></td><td class="small pre">' + esc(String(detail).slice(0, 220)) + '</td></tr>';
     });
@@ -4942,7 +5344,7 @@ function paintAnswers(){
   bindRangeBar('ansrange', state.answersRange, function(){ state.answers.page = 1; loadAnswers(); });
   $$('#ansKind button').forEach(function(b){ b.addEventListener('click', function(){ a.kind = b.getAttribute('data-kind'); a.page = 1; loadAnswers(); }); });
   var st = null;
-  function apply(){ a.page = 1; loadAnswers(); }
+  function apply(){ if(state.tab !== 'answers') return; a.page = 1; loadAnswers(); }
   $('#aSearch').addEventListener('input', function(){ a.search = this.value; if(st) clearTimeout(st); st = setTimeout(apply, 350); });
   $('#aSearch').addEventListener('keydown', function(e){ if(e.key === 'Enter'){ if(st) clearTimeout(st); apply(); } });
   var sSel = $('#aStatus'); if(sSel) sSel.addEventListener('change', function(){ a.status = this.value; apply(); });
@@ -4975,8 +5377,10 @@ function openEventModal(r){
     html += '<div class="card" style="margin-top:10px"><div class="label small muted">Відповідь</div><div style="font-size:19px;font-weight:800;margin-top:6px">' + esc(r.answerLetter || '') + ' ' + esc(r.answerText || '') + '</div>' + (r.explanation ? '<div class="small muted pre" style="margin-top:8px">' + esc(r.explanation) + '</div>' : '') + '</div>';
   }
   if(r.error) html += '<div class="card" style="margin-top:10px;border-color:rgba(251,113,133,.35)"><div class="label small muted">Помилка</div><div style="margin-top:6px;color:#fda4af">' + esc(r.error) + '</div></div>';
-  html += '<div class="grid g3" style="margin-top:10px">' + kpi('Час відповіді', fmtDur(r.durationMs)) + kpi('Токени', numFmt(r.tokens), 'вхід ' + numFmt(r.promptTokens) + ' · вихід ' + numFmt(r.completionTokens)) + kpi('Впевненість', r.confidence == null ? '—' : String(r.confidence)) + '</div>';
-  html += '<div class="kv" style="margin-top:12px"><div class="k">Install ID</div><div class="mono small">' + esc(r.installId) + ' <button class="btn sm ghost" data-copy="' + esc(r.installId) + '">Копіювати</button></div><div class="k">Пристрій</div><div>' + esc(r.rawDevice) + '</div><div class="k">Країна</div><div>' + esc(r.country || '—') + '</div><div class="k">Android / iOS</div><div>' + esc(r.android || '—') + '</div>' + (r.settingKey ? '<div class="k">' + esc(r.settingKey) + '</div><div class="pre small">' + esc(r.settingValue) + '</div>' : '') + '</div>';
+  if(r.status === 'success' || r.status === 'error'){
+    html += '<div class="grid g3" style="margin-top:10px">' + kpi('Час відповіді', fmtDur(r.durationMs)) + kpi('Токени', numFmt(r.tokens), 'вхід ' + numFmt(r.promptTokens) + ' · вихід ' + numFmt(r.completionTokens)) + kpi('Впевненість', r.confidence == null ? '—' : String(r.confidence)) + '</div>';
+  }
+  html += '<div class="kv" style="margin-top:12px"><div class="k">Install ID</div><div class="mono small">' + esc(r.installId) + ' <button class="btn sm ghost" data-copy="' + esc(r.installId) + '">Копіювати</button></div><div class="k">Пристрій</div><div>' + esc(r.rawDevice || r.device || '—') + '</div><div class="k">Країна</div><div>' + esc(r.country || '—') + '</div><div class="k">Платформа</div><div>' + esc(r.platform || '—') + ' · v' + esc(r.appVersion || '—') + '</div>' + (r.privateSetting ? '<div class="k">Налаштування</div><div class="small muted">ключ і значення приховано зі статистики</div>' : (r.settingKey ? '<div class="k">' + esc(r.settingKey) + '</div><div class="pre small">' + esc(r.settingValue) + '</div>' : '')) + '</div>';
   openModal(html);
   $$('[data-copy]', $('#modalBox')).forEach(function(b){ b.addEventListener('click', function(){ copyText(b.getAttribute('data-copy')); }); });
 }
@@ -4986,12 +5390,14 @@ function emptyReleaseForm(settings){
   return { id: null, platform: 'android', version: '', versionCode: '', title: '', notes: '', showLater: true, showTelegram: true, showBanner: true, telegramUrl: (settings && settings.defaultTgUrl) || 'https://t.me/qrewsolver', mirrorGithub: false, presetName: '', active: false, file: null, inspect: null };
 }
 function loadReleases(){
-  setLoading();
-  api('/api/admin/releases').then(function(d){
+  var seq = beginLoad('releases');
+  return api('/api/admin/releases').then(function(d){
+    if(!isCurrentLoad('releases', seq)) return;
     state.releases.data = d;
     if(!state.releases.form) state.releases.form = emptyReleaseForm(d.settings);
     paintReleases();
-  }).catch(showError);
+    updateReleaseBadge(d.releases);
+  }).catch(function(e){ failLoad('releases', seq, e); });
 }
 function syncReleaseFormFromDom(){
   var f = state.releases.form; if(!f) return;
@@ -5215,7 +5621,7 @@ function bindReleaseEvents(){
   $$('[data-rel-edit]').forEach(function(b){ b.addEventListener('click', function(){ loadReleaseIntoForm(b.getAttribute('data-rel-edit')); }); });
   $$('[data-rel-activate]').forEach(function(b){ b.addEventListener('click', function(){
     var id = Number(b.getAttribute('data-rel-activate'));
-    api('/api/admin/release/update', { json: { id: id, active: true, mirrorGithub: false } }).then(function(res){ if(res.mirror && !res.mirror.ok && !res.mirror.skipped) toast('GitHub: ' + res.mirror.message, 'err'); else toast('Реліз активовано', 'ok'); loadReleases(); }).catch(function(e){ toast(e.message, 'err'); });
+    api('/api/admin/release/update', { json: { id: id, active: true } }).then(function(res){ if(res.mirror && !res.mirror.ok && !res.mirror.skipped) toast('GitHub: ' + res.mirror.message, 'err'); else toast('Реліз активовано', 'ok'); loadReleases(); }).catch(function(e){ toast(e.message, 'err'); });
   }); });
   $$('[data-rel-deactivate]').forEach(function(b){ b.addEventListener('click', function(){
     var id = Number(b.getAttribute('data-rel-deactivate'));
@@ -5232,13 +5638,14 @@ function bindReleaseEvents(){
 
 /* ================= RESTRICTIONS ================= */
 function loadRestrictions(){
-  setLoading();
-  api('/api/admin/restrictions').then(function(d){
+  var seq = beginLoad('restrictions');
+  return api('/api/admin/restrictions').then(function(d){
+    if(!isCurrentLoad('restrictions', seq)) return;
     state.restrictions.data = d;
     if(!state.restrictions.blockForm) state.restrictions.blockForm = emptyBlockForm('android');
     if(!state.restrictions.gateForm) state.restrictions.gateForm = emptyGateForm(d.control);
     paintRestrictions();
-  }).catch(showError);
+  }).catch(function(e){ failLoad('restrictions', seq, e); });
 }
 function emptyBlockForm(platform){
   return { originalVersion: '', version: '', platform: platform || 'android', title: '', message: '', showTelegram: true, allowLater: false, telegramUrl: '', enabled: true };
@@ -5374,6 +5781,9 @@ function bindRestrictionsEvents(){
     syncBlock();
     var b = state.restrictions.blockForm;
     if(!b.version){ toast('Вкажіть версію', 'err'); return; }
+    if(saveBlk.disabled) return;
+    var oldLabel = saveBlk.textContent;
+    saveBlk.disabled = true; saveBlk.textContent = 'Зберігаю…';
     api('/api/admin/control', { json: {
       action: 'save_block', version: b.version, originalVersion: b.originalVersion || '', platform: b.platform,
       title: b.title, message: b.message, showTelegram: b.showTelegram, allowLater: b.allowLater,
@@ -5382,12 +5792,15 @@ function bindRestrictionsEvents(){
       toast('Блок збережено', 'ok');
       state.restrictions.blockForm = emptyBlockForm(b.platform);
       return api('/api/admin/restrictions');
-    }).then(function(d){ state.restrictions.data = d; paintRestrictions(); }).catch(function(e){ toast(e.message, 'err'); });
+    }).then(function(d){ state.restrictions.data = d; paintRestrictions(); }).catch(function(e){ saveBlk.disabled = false; saveBlk.textContent = oldLabel; toast(e.message, 'err'); });
   });
   var gs = $('#gateSave');
   if(gs) gs.addEventListener('click', function(){
     syncGate();
     var g = state.restrictions.gateForm;
+    if(gs.disabled) return;
+    var oldLabel = gs.textContent;
+    gs.disabled = true; gs.textContent = 'Зберігаю…';
     api('/api/admin/control', { json: {
       action: 'set_gate_settings', killSwitch: g.killSwitch, minVersionCode: g.minVersionCode,
       gateTitle: g.gateTitle, showTg: g.showTg, allowOutdatedLater: g.allowOutdatedLater,
@@ -5395,7 +5808,7 @@ function bindRestrictionsEvents(){
     } }).then(function(){
       toast('Загальні обмеження збережено', 'ok');
       return api('/api/admin/restrictions');
-    }).then(function(d){ state.restrictions.data = d; state.restrictions.gateForm = emptyGateForm(d.control); paintRestrictions(); }).catch(function(e){ toast(e.message, 'err'); });
+    }).then(function(d){ state.restrictions.data = d; state.restrictions.gateForm = emptyGateForm(d.control); paintRestrictions(); }).catch(function(e){ gs.disabled = false; gs.textContent = oldLabel; toast(e.message, 'err'); });
   });
   var gap = $('#gateApplyPreset');
   if(gap) gap.addEventListener('click', function(){
@@ -5464,8 +5877,12 @@ function promoDaysLeft(until){
   return Math.max(1, Math.ceil(ms / 86400000));
 }
 function loadPromos(){
-  setLoading();
-  api('/api/admin/promos').then(function(d){ state.promos.data = d; paintPromos(); }).catch(showError);
+  var seq = beginLoad('promos');
+  return api('/api/admin/promos').then(function(d){
+    if(!isCurrentLoad('promos', seq)) return;
+    state.promos.data = d;
+    paintPromos();
+  }).catch(function(e){ failLoad('promos', seq, e); });
 }
 function paintPromos(){
   var pm = state.promos, d = pm.data; if(!d) return;
@@ -5479,7 +5896,7 @@ function paintPromos(){
   html += '<div class="grid g5">' +
     kpi('Усього кодів', numFmt(st.total || 0), 'типово 30 днів преміуму') +
     kpi('Вільні', numFmt(st.unused || 0), 'можна активувати') +
-    kpi('Використані', numFmt(st.used || 0), 'привʼязані до встановлень') +
+    kpi('Використані', numFmt(st.used || 0), 'активовані · не скасовані') +
     kpi('Скасовані', numFmt(st.revoked || 0), 'не діють') +
     kpi('Активний преміум', numFmt(st.activePremium || 0), 'зараз діє') +
   '</div>';
@@ -5575,8 +5992,12 @@ function paintPromos(){
 
 /* ================= ARCHIVE ================= */
 function loadArchive(){
-  setLoading();
-  api('/api/admin/archive').then(function(d){ state.archive = d; paintArchive(); }).catch(showError);
+  var seq = beginLoad('archive');
+  return api('/api/admin/archive').then(function(d){
+    if(!isCurrentLoad('archive', seq)) return;
+    state.archive = d;
+    paintArchive();
+  }).catch(function(e){ failLoad('archive', seq, e); });
 }
 function paintArchive(){
   var d = state.archive; if(!d) return;
@@ -5635,16 +6056,24 @@ function paintArchive(){
     if(!confirm('Видалити архівний знімок? Самі дані залишаться в базі.')) return;
     api('/api/admin/archive/snapshot', { json: { action: 'delete', id: Number(b.getAttribute('data-snap-del')) } }).then(function(){ toast('Знімок видалено', 'ok'); loadArchive(); }).catch(function(e){ toast(e.message, 'err'); });
   }); });
-  var sps = $('#sitePassSave');
-  if(sps) sps.addEventListener('click', function(){
-    var pass = $('#sitePassInput').value;
+  function saveSitePass(){
+    var inp = $('#sitePassInput');
+    var pass = inp ? inp.value : '';
     if(!pass){ toast('Введіть новий пароль', 'err'); return; }
-    api('/api/admin/control', { json: { action: 'set_site_password', password: pass } }).then(function(){ toast('Пароль сайту збережено', 'ok'); loadArchive(); }).catch(function(e){ toast(e.message, 'err'); });
-  });
+    if(sps && sps.disabled) return;
+    if(sps){ sps.disabled = true; sps.textContent = 'Зберігаю…'; }
+    api('/api/admin/control', { json: { action: 'set_site_password', password: pass } }).then(function(){ toast('Пароль сайту збережено', 'ok'); loadArchive(); }).catch(function(e){ if(sps){ sps.disabled = false; sps.textContent = 'Зберегти'; } toast(e.message, 'err'); });
+  }
+  var sps = $('#sitePassSave');
+  if(sps) sps.addEventListener('click', saveSitePass);
+  var spi = $('#sitePassInput');
+  if(spi) spi.addEventListener('keydown', function(e){ if(e.key === 'Enter'){ e.preventDefault(); saveSitePass(); } });
   var spc = $('#sitePassClear');
   if(spc) spc.addEventListener('click', function(){
     if(!confirm('Прибрати пароль сайту? Вхід залишиться через ADMIN_TOKEN.')) return;
-    api('/api/admin/control', { json: { action: 'clear_site_password' } }).then(function(){ toast('Пароль сайту прибрано', 'ok'); loadArchive(); }).catch(function(e){ toast(e.message, 'err'); });
+    if(spc.disabled) return;
+    spc.disabled = true; spc.textContent = 'Прибираю…';
+    api('/api/admin/control', { json: { action: 'clear_site_password' } }).then(function(){ toast('Пароль сайту прибрано', 'ok'); loadArchive(); }).catch(function(e){ spc.disabled = false; spc.textContent = 'Прибрати пароль'; toast(e.message, 'err'); });
   });
 }
 
@@ -5761,16 +6190,19 @@ async function handleAdminControl(env, body) {
     const accessNow = await loadAccessControl(env, true);
     let list = (accessNow.control.blockedVersions || []).slice();
     let changed = false;
+    let nowEnabled = false;
     for (const x of list) {
       if (String(x.version || '').toLowerCase() === version.toLowerCase()) {
-        x.enabled = body.enabled !== undefined ? !!body.enabled : !(x.enabled !== false);
+        const hasEnabled = body.enabled !== undefined && body.enabled !== null;
+        x.enabled = hasEnabled ? boolParam(body.enabled, x.enabled !== false) : !(x.enabled !== false);
+        nowEnabled = !!x.enabled;
         x.updatedAt = Date.now();
         changed = true;
       }
     }
     if (!changed) return { error: 'block not found', status: 404 };
     await setControlValue(env, 'blocked_versions', JSON.stringify(list));
-    await logAction(env, 'toggle_block', version, body.enabled ? 'enabled' : 'disabled');
+    await logAction(env, 'toggle_block', version, nowEnabled ? 'enabled' : 'disabled');
   } else if (action === 'save_preset') {
     const res = await savePreset(env, body.preset || body);
     if (res.error) return { error: res.error, status: 400 };
@@ -5911,7 +6343,10 @@ async function handleReleaseUpdate(env, body, origin) {
     if (!/^[0-9A-Za-z._-]{1,30}$/.test(v)) return { error: 'Некоректна версія', status: 400 };
     fields.version = v;
   }
-  if (body.versionCode !== undefined) fields.version_code = parseInt(body.versionCode, 10) || 0;
+  if (body.versionCode !== undefined) {
+    const vc = parseInt(body.versionCode, 10) || 0;
+    fields.version_code = vc > 0 ? vc : (release.versionCode || 0);
+  }
   if (body.title !== undefined) fields.title = str(body.title, 200).trim();
   if (body.notes !== undefined) fields.notes = str(body.notes, 4000).trim();
   if (body.presetName !== undefined) fields.preset_name = str(body.presetName, 80).trim();
@@ -6422,7 +6857,18 @@ export default {
         if (result.error && result.status) return json({ error: result.error }, result.status);
         if (result.error) return json({ error: result.error }, 400);
         try { result.accessControl = await loadAccessControl(env, true); } catch { /* ignore */ }
-        return json(result);
+        const extraHeaders = {};
+        if (body.action === 'set_site_password' || body.action === 'clear_site_password') {
+          // Changing the site password invalidates the previous session cookie:
+          // issue a fresh one for the current owner session.
+          const nextPass = await getSitePassword(env);
+          const cookieSecret = nextPass || (env.ADMIN_TOKEN || '').trim();
+          if (cookieSecret) {
+            const token = await sessionCookieValue(env, cookieSecret);
+            extraHeaders['Set-Cookie'] = cookieName() + '=' + encodeURIComponent(token) + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000';
+          }
+        }
+        return json(result, 200, extraHeaders);
       }
 
       if (path === '/api/admin/promos' && request.method === 'GET') {
@@ -6435,7 +6881,7 @@ export default {
           stats: {
             total: codes.length,
             unused: codes.filter(c => !c.usedBy && !c.revoked).length,
-            used: codes.filter(c => !!c.usedBy).length,
+            used: codes.filter(c => !!c.usedBy && !c.revoked).length,
             revoked: codes.filter(c => c.revoked).length,
             activePremium: entitlements.filter(e => e.active).length
           }
