@@ -3267,10 +3267,10 @@
         '<div class="solver-sec">Пошук в інтернеті (Exa)</div>' +
         '<div class="solver-card">' +
           '<div class="solver-field"><label>Ключ Exa (необов\'язково)</label><div class="solver-key-row"><input id="solver-exa-key-input" type="password" placeholder="Вставте ключ Exa; у пошук іде лише текст питання" autocapitalize="off" autocorrect="off" spellcheck="false"><button type="button" id="solver-exa-key-eye" class="solver-key-eye" aria-label="Показати ключ Exa">' + ICON.eye + '</button></div></div>' +
-          '<button type="button" data-exa-auto="1" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Перевіряти всі відповіді з пошуком</span><span class="solver-row-sub">Exa шукатиме перед запитом до моделі</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
+          '<button type="button" data-exa-auto="1" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Використовувати Exa</span><span class="solver-row-sub">Вимкнений перемикач лишає ключ, але вимикає пошук</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
         '</div>' +
         '<div class="solver-key-state" id="solver-exa-state"><span class="solver-key-state-dot"></span><span id="solver-exa-state-text" style="flex:1">Ключ Exa не додано</span><button type="button" id="solver-exa-clear" class="solver-key-remove" style="display:none">Видалити</button></div>' +
-        '<div class="solver-note">Необов\'язково: Exa лише допомагає перевірити відповідь за результатами пошуку. Якщо перемикач вимкнено, пошук не використовується. Ключ зберігається на пристрої; ключі провайдера й Exa не надсилаються на сервер Solver. Exa Starter — безкоштовно $10/міс (скидається 1-го числа).</div>' +
+        '<div class="solver-note">Необов\'язково: Exa лише допомагає перевірити відповідь за результатами пошуку. Якщо перемикач вимкнено, ключ залишається на пристрої, але пошук не використовується. Ключ зберігається на пристрої; ключі провайдера й Exa не надсилаються на сервер Solver. Exa Starter — безкоштовно $10/міс (скидається 1-го числа).</div>' +
         '<div class="solver-sec">Автоприховування відповіді</div>' +
         '<div class="solver-seg">' +
           '<button type="button" data-autohide="0" class="solver-seg-btn">Не ховати</button>' +

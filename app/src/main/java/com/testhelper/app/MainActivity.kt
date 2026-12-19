@@ -3062,7 +3062,7 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                     )
                     Text(
                         if (exaSaved) {
-                            "Увімкніть перемикач нижче, щоб перевіряти відповіді з пошуком"
+                            "Ключ збережено — Exa вмикається перемикачем нижче"
                         } else {
                             "Додайте ключ, щоб перевіряти відповіді з пошуком"
                         },
@@ -3152,13 +3152,13 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        "Перевіряти всі відповіді з пошуком",
+                        "Використовувати Exa",
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = p.ink
                     )
                     Text(
-                        "Після кожного питання Solver шукатиме в Exa й робитиме другий запит до моделі — це подвійний ліміт. Якщо перемикач вимкнено, пошук не використовується.",
+                        "Увімкнено: після кожного питання Solver шукає в Exa й робить другий запит до моделі (подвійний ліміт). Вимкнено: ключ залишається збереженим, але пошук не використовується.",
                         fontSize = 11.5.sp,
                         lineHeight = 15.sp,
                         color = p.muted
