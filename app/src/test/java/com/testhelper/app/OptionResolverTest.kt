@@ -510,7 +510,8 @@ class OptionResolverTest {
         )
         val nemotron = OwnProviders.presetModels("openrouter")
             .first { it.id == "nvidia/nemotron-3.5-super-vl:free" }
-        assertTrue(nemotron.note.contains("10–25"))
+        assertTrue(nemotron.speed.contains("10–25"))
+        assertTrue(nemotron.note.contains("думає довго"))
     }
 
     @Test

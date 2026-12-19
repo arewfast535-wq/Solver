@@ -133,10 +133,23 @@ class UnlabeledOptionsTest {
     @Test
     fun catalogKnowsWhichFallbackModelsCannotSeeScreenshots() {
         assertEquals(false, OwnProviders.modelVision("groq", "openai/gpt-oss-120b"))
-        assertEquals(false, OwnProviders.modelVision("groq", "openai/gpt-oss-20b"))
         assertEquals(true, OwnProviders.modelVision("groq", "qwen/qwen3.8-27b"))
         assertEquals(true, OwnProviders.modelVision("gemini", "gemini-3.5-flash-lite"))
         assertNull(OwnProviders.modelVision("custom", "any-model"))
+        // GPT-OSS 20B was the weakest preset in the benchmark and was removed.
+        assertNull(OwnProviders.modelVision("groq", "openai/gpt-oss-20b"))
+    }
+
+    @Test
+    fun removedGptOss20bMigratesTo120b() {
+        assertEquals(
+            "openai/gpt-oss-120b",
+            OwnProviders.migrateModelId("groq", "openai/gpt-oss-20b")
+        )
+        assertEquals(
+            "openai/gpt-oss-20b",
+            OwnProviders.migrateModelId("custom", "openai/gpt-oss-20b")
+        )
     }
 
     @Test
