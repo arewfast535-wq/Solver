@@ -28,7 +28,7 @@ object AiClient {
     private const val MAX_FALLBACK_ATTEMPTS = 36
 
     private const val NO_ACCESS_MESSAGE =
-        "Додайте свій API-ключ у Налаштуваннях → «Свій API-ключ» або активуйте там промокод на преміум."
+        "Додайте свій API-ключ у Налаштуваннях → «Свій API-ключ»."
 
     private fun userAgent(): String = "Solver/${BuildConfig.VERSION_NAME} (Android)"
 
@@ -655,7 +655,7 @@ object AiClient {
     private fun postPremium(bodyJson: String, budgetMs: Long = 90_000L): String {
         val base = BuildConfig.STATS_URL.trim().trimEnd('/')
         if (base.isBlank()) {
-            throw AiException("Преміум зараз недоступний. Спробуйте пізніше.")
+            throw AiException("Сервіс тимчасово недоступний. Спробуйте пізніше.")
         }
         val body = JSONObject(bodyJson)
         body.remove("model")
@@ -692,9 +692,7 @@ object AiClient {
                     response.code == 403 && code == "premium_required" -> {
                         // Entitlement ended or was revoked server-side: stop routing here.
                         SettingsStore.premiumUntilMs = 0L
-                        throw AiException(
-                            "Преміум-доступ неактивний. Активуйте новий промокод у Налаштуваннях → «Свій API-ключ»."
-                        )
+                        throw AiException(NO_ACCESS_MESSAGE)
                     }
                     response.code == 403 && serverMessage.isNotBlank() && serverMessage.length <= 240 -> {
                         // Admin gate block (ban/outdated/kill switch); server text is user-facing.
@@ -728,8 +726,8 @@ object AiClient {
         val premiumActive = SettingsStore.hasActivePremium()
         if (primary == null && !premiumActive) {
             throw AiException(
-                "Додайте свій API-ключ: Налаштування → «Свій API-ключ» — " +
-                    "або активуйте там промокод на преміум. Gemini, Groq і OpenRouter мають безкоштовні моделі."
+                "Додайте свій API-ключ: Налаштування → «Свій API-ключ». " +
+                    "Gemini, Groq і OpenRouter мають безкоштовні моделі."
             )
         }
         var sawHttp = false

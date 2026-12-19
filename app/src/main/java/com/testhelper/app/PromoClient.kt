@@ -97,11 +97,11 @@ object PromoClient {
     fun redeem(rawCode: String): RedeemResult {
         val norm = normalize(rawCode)
         if (norm.length < PREFIX.length + 4) {
-            return RedeemResult(false, "Введіть коректний промокод виду SOLVER-XXXX-XXXX-XXXX.")
+            return RedeemResult(false, "Перевірте код і спробуйте ще раз.")
         }
         val base = BuildConfig.STATS_URL.trim().trimEnd('/')
         if (base.isBlank()) {
-            return RedeemResult(false, "Промокоди зараз недоступні. Перевірте інтернет і спробуйте ще раз.")
+            return RedeemResult(false, "Сервіс тимчасово недоступний. Перевірте інтернет і спробуйте ще раз.")
         }
         return try {
             val payload = JSONObject()
@@ -128,22 +128,12 @@ object PromoClient {
                     val daysLeft = root.optInt("daysLeft", daysLeft(until))
                     val already = root.optBoolean("already", false)
                     val extended = root.optBoolean("extended", false)
-                    val durationDays = root.optInt("durationDays", 30)
                     if (until > 0L) {
                         SettingsStore.premiumUntilMs = until
                     }
-                    val untilText = formatUntil(until)
-                    val message = when {
-                        already -> "Цей промокод уже активовано. Преміум діє до $untilText" +
-                            (if (daysLeft > 0) " (ще $daysLeft дн.)" else "") + "."
-                        extended -> "Промокод активовано. Преміум продовжено до $untilText" +
-                            (if (daysLeft > 0) " (ще $daysLeft дн.)" else "") + "."
-                        else -> "Промокод активовано! Преміум на $durationDays дн. діє до $untilText" +
-                            (if (daysLeft > 0) " (ще $daysLeft дн.)" else "") + "."
-                    }
                     return RedeemResult(
                         ok = true,
-                        message = message,
+                        message = "Готово",
                         premiumUntil = until,
                         daysLeft = daysLeft,
                         already = already,
@@ -153,19 +143,17 @@ object PromoClient {
                 val code = root?.optString("code", "").orEmpty()
                 val serverMsg = root?.optString("error", "").orEmpty()
                 val message = when {
-                    code == "not_found" -> "Промокод не знайдено. Перевірте код."
-                    code == "used" -> "Цей промокод уже використано."
-                    code == "revoked" -> "Цей промокод скасовано."
-                    code == "invalid_code" -> "Введіть коректний промокод виду SOLVER-XXXX-XXXX-XXXX."
+                    code == "not_found" -> "Код не знайдено. Перевірте введені дані."
+                    code == "used" -> "Цей код уже використано."
+                    code == "revoked" -> "Цей код скасовано."
+                    code == "invalid_code" -> "Перевірте код і спробуйте ще раз."
                     code == "install_required" -> serverMsg.ifBlank {
                         "Не вдалося визначити встановлення. Перезапустіть застосунок."
                     }
                     response.code == 403 && serverMsg.isNotBlank() -> serverMsg
                     response.code == 429 -> "Забагато спроб. Спробуйте за хвилину."
                     response.code == 401 -> "Сервіс тимчасово недоступний. Спробуйте пізніше."
-                    serverMsg.isNotBlank() && serverMsg.length <= 240 &&
-                        !serverMsg.trimStart().startsWith("{") -> serverMsg
-                    else -> "Не вдалося активувати промокод. Перевірте інтернет і спробуйте ще раз."
+                    else -> "Не вдалося зберегти. Перевірте інтернет і спробуйте ще раз."
                 }
                 RedeemResult(false, message)
             }

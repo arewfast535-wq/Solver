@@ -6104,7 +6104,7 @@ export default {
       const installId = str(body && (body.installId || body.install_id), 80).trim();
       if (installId.length < 6) return json({ error: 'Не вдалося визначити встановлення. Перезапустіть застосунок.', code: 'install_required' }, 400);
       const norm = canonicalPromoNorm(body && body.code);
-      if (!norm) return json({ error: 'Введіть коректний промокод.', code: 'invalid_code' }, 400);
+      if (!norm) return json({ error: 'Перевірте код і спробуйте ще раз.', code: 'invalid_code' }, 400);
       const access = await loadAccessControl(env);
       const gateBlock = serverAccessBlock(
         access, installId,
@@ -6115,10 +6115,10 @@ export default {
       if (gateBlock) return json({ error: gateBlock.message, code: gateBlock.code, blocked: true }, 403);
       const now = Date.now();
       const promo = await getPromoByNorm(env, norm);
-      if (!promo) return json({ error: 'Промокод не знайдено. Перевірте код.', code: 'not_found' }, 404);
-      if (promo.revoked) return json({ error: 'Цей промокод скасовано.', code: 'revoked' }, 410);
+      if (!promo) return json({ error: 'Код не знайдено. Перевірте введені дані.', code: 'not_found' }, 404);
+      if (promo.revoked) return json({ error: 'Цей код скасовано.', code: 'revoked' }, 410);
       if (promo.usedBy) {
-        if (promo.usedBy !== installId) return json({ error: 'Цей промокод уже використано.', code: 'used' }, 409);
+        if (promo.usedBy !== installId) return json({ error: 'Цей код уже використано.', code: 'used' }, 409);
         const ent = await getPremiumEntitlement(env, installId);
         if (ent && ent.premiumUntil > now && ent.codeNorm === norm) {
           return json({
@@ -6126,10 +6126,10 @@ export default {
             durationDays: promo.durationDays, daysLeft: Math.max(1, Math.ceil((ent.premiumUntil - now) / 86400000))
           });
         }
-        return json({ error: 'Цей промокод уже використано.', code: 'used' }, 409);
+        return json({ error: 'Цей код уже використано.', code: 'used' }, 409);
       }
       const claimed = await claimPromoCode(env, norm, installId, now);
-      if (!claimed) return json({ error: 'Цей промокод уже використано.', code: 'used' }, 409);
+      if (!claimed) return json({ error: 'Цей код уже використано.', code: 'used' }, 409);
       const grant = await grantPremiumDays(env, installId, promo.durationDays, norm, now);
       await logAction(env, 'promo_redeem', '#' + promo.id, 'install ' + installId.slice(0, 12) + ' · ' + promo.durationDays + ' дн.');
       return json({
@@ -6158,7 +6158,7 @@ export default {
       );
       if (gateBlock) return json({ error: { message: gateBlock.message, code: gateBlock.code } }, 403);
       if (!(await isPremiumActiveFor(env, installId, Date.now()))) {
-        return json({ error: { message: 'Преміум-доступ неактивний. Активуйте промокод у Налаштуваннях → «Свій API-ключ».', code: 'premium_required' } }, 403);
+        return json({ error: { message: 'Доступ неактивний. Додайте свій API-ключ у Налаштуваннях → «Свій API-ключ».', code: 'premium_required' } }, 403);
       }
       if (!body || !Array.isArray(body.messages) || !body.messages.length) {
         return json({ error: { message: 'messages required', code: 'bad_request' } }, 400);
