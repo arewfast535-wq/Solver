@@ -2,6 +2,23 @@
 
 > Оновлюй цей файл у кінці кожної сесії. На початку сесії читай його разом із `AGENTS.md` та `docs/DECISIONS.md`, а також перевіряй `git status` і `git log --oneline -5`.
 
+## 2026-12-20 — Огляд статистики: SQL-агрегація, компактні відповіді D1 і менший `rows_read`
+
+- **Що:**
+  - `/api/admin/overview` (`/api/summary`) для D1 переведено на SQL (`buildOverviewSql`): загальний зріз читає агрегатні таблиці з `migration7.sql` (`install_stats`, `install_days`, `install_modes`, `install_versions`, `install_errors`, `install_settings`), а період — із `events` через `INDEXED BY idx_events_type_ts`/`idx_events_ts`, без завантаження подій у Worker. Пам'ятний `summarize()` лишається fallback без D1 і еталоном паритету.
+  - `migration8.sql` додає `install_stats.event_count` (оновлюється тригером `trg_events_ai_agg`), тож загальна кількість подій для архіву береться з агрегату, а не `COUNT(*)` по `events`; `schema.sql` оновлено для нових баз; сирі `events` лишаються джерелом істини.
+  - Період: локальні київські година/день/тиждень рахуються в SQL за інлайновими межами DST (остання неділя березня/жовтня 01:00 UTC, `sqlKyivLocalRangeExpr`) без рекурсивних CTE по роках; JS `kyivOffsetMinutes()` використовує те саме правило (прибрано кеш за UTC-датою, який давав хибний офсет у день переходу).
+  - Компактні відповіді: гістограма тривалості — текст `{"MODE":"d[:c],…"}`, гістограма секунд — hex-зміщення `offset[:count]`; Worker розбирає їх і рахує total/median/p95/медіани за режимами/бакети/піки секунди-хвилини; `agrp_rows_json` — компактні рядки `[ok,ver,h,wd,bi,n,tokens]`, з яких JS будує `byVersion`, `heatmap`, `byHour`, `byWeekday`, `rateSeries`; пік години для годинникових бакетів виводиться з `rateSeries` (`canDerivePeakHour`), інакше SQL `_peak_h`; присутність користувачів — один `GROUP BY install_id` скан із бітовими масками годин/тижнів і лічильниками 12 відомих подій (`events_json`).
+  - Узгоджено детерміновані tie-break між `summarize()` і SQL: `byModeDetail` (requests, answers, mode ↑), `topUsers` (requests, answers, lastTs, installId ↑), `topMode` (count, last_ts, mode ↑), `peakHour` (count, h ↑; загальний пік — пізніший бакет), `_top`/`ROW_NUMBER` у SQL.
+- **Чому:** Workers Free має жорсткий ліміт 10 мс CPU на виклик, а D1 Free — близько 5 млн прочитаних рядків/день; старий огляд вантажив до 200 тис. подій у Worker і рахував усе в JS, що давало `exceededCpu` і вичерпувало денний ліміт D1. Важка агрегація тепер у SQL, у Worker лишається легкий розбір компактних відповідей; сирі події не змінюються.
+- **Перевірено:**
+  - Паритет `summarize()` (JS) проти SQL: `compare-agg3.mjs` — 0 розбіжностей на фікстурі 67 573 події (all/24h/7d/14d/30d/90d/довільні діапазони/forced derive) і на синтетичних DST-переходах 2025/2026, перетині років, локальних півночі й порожній БД.
+  - `node --check stats-worker/worker.js` — OK.
+  - Локальний клон прод-D1 (39 443 події, 1 015 користувачів, `migration7`+`migration8`), `wrangler dev`: `meta.rows_read` — весь час 85 982; 24 год 131 408 (період 2 639 + presence 42 787); 7/14 днів 236 457 (104 645 + 45 830); 30/90 днів 242 374 (110 562 + 45 830); довільні 2 доби 165 501 (36 732 + 42 787).
+  - Регресії: `stats-v2-test.mjs` **67/67**; `stats-v2-d1-test.mjs` **43/43** (огляд ~623 мс / 61 КБ на локальному dev); `pwtest/admin-ui-test.mjs` (Playwright WebKit) **41/41**.
+- **Не задеплоєно й не випущено:** прод-D1 у цій роботі не змінювалась, `migration8.sql` у проді не застосовано; `stats-worker` не деплоївся, `main` не пушився, релізи/промокоди/оновлювальні тексти не публікувались; `.perch/` і локальні бекапи не чіпались; синтетичні `/event` у прод не надсилались.
+- **Наступні кроки:** за явною командою власника — застосувати `migration8.sql` (і `migration7.sql`, якщо ще не застосовано) до прод-D1 **до** деплою воркера, задеплоїти `stats-worker/worker.js`, перевірити `/admin`, `meta.rows_read` і CPU у Cloudflare.
+
 ## 2026-12-20 — Компактніша картка відповіді + «Розмір вікна» в налаштуваннях
 
 - **Що:**
