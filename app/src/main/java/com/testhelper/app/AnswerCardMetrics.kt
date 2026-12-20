@@ -10,14 +10,20 @@ data class AnswerCardMetrics(
     val horizontalPaddingDp: Float,
     val topPaddingDp: Float,
     val bottomPaddingDp: Float,
-    /** Gap between the drag/close header and the answer text. */
+    /** Gap between the brand/close header row and the answer letter. */
     val headerGapDp: Float,
+    /** Subtle circular close button at the right of the header. */
     val closeSizeDp: Float,
-    val handleWidthDp: Float,
-    val handleHeightDp: Float,
+    /** Small coral star brand mark at the left of the header. */
+    val brandSizeDp: Float,
+    /** Big answer letter(s) in «Літера» / «Разом» modes. */
     val letterTextSp: Float,
+    /** Main answer text when there are no visible option letters. */
     val answerTextSp: Float,
-    val bodyTextSp: Float,
+    /** Option text under the letter («Разом» and unlabeled pages). */
+    val secondaryTextSp: Float,
+    /** Explanation line under the answer. */
+    val detailTextSp: Float,
     val verifyTextSp: Float,
     val minLetterWidthDp: Float,
     val minTextWidthDp: Float,
@@ -33,57 +39,57 @@ data class AnswerCardMetrics(
             LARGE -> AnswerCardMetrics(
                 cornerRadiusDp = 26f,
                 horizontalPaddingDp = 20f,
-                topPaddingDp = 15f,
-                bottomPaddingDp = 17f,
-                headerGapDp = 6f,
-                closeSizeDp = 34f,
-                handleWidthDp = 46f,
-                handleHeightDp = 6f,
-                letterTextSp = 25f,
+                topPaddingDp = 13f,
+                bottomPaddingDp = 16f,
+                headerGapDp = 5f,
+                closeSizeDp = 28f,
+                brandSizeDp = 15f,
+                letterTextSp = 34f,
                 answerTextSp = 19f,
-                bodyTextSp = 13.5f,
+                secondaryTextSp = 15.5f,
+                detailTextSp = 13.5f,
                 verifyTextSp = 14f,
-                minLetterWidthDp = 176f,
-                minTextWidthDp = 204f,
+                minLetterWidthDp = 164f,
+                minTextWidthDp = 200f,
                 maxWidthDp = 344f,
                 elevationDp = 12f
             )
             NORMAL -> AnswerCardMetrics(
                 cornerRadiusDp = 22f,
                 horizontalPaddingDp = 17f,
-                topPaddingDp = 13f,
-                bottomPaddingDp = 15f,
-                headerGapDp = 5f,
-                closeSizeDp = 30f,
-                handleWidthDp = 40f,
-                handleHeightDp = 5f,
-                letterTextSp = 22f,
+                topPaddingDp = 11f,
+                bottomPaddingDp = 14f,
+                headerGapDp = 4f,
+                closeSizeDp = 24f,
+                brandSizeDp = 13f,
+                letterTextSp = 30f,
                 answerTextSp = 17f,
-                bodyTextSp = 12f,
+                secondaryTextSp = 14f,
+                detailTextSp = 12f,
                 verifyTextSp = 13f,
-                minLetterWidthDp = 150f,
-                minTextWidthDp = 176f,
+                minLetterWidthDp = 136f,
+                minTextWidthDp = 172f,
                 maxWidthDp = 300f,
                 elevationDp = 10f
             )
             // Default (and the fallback for unknown saved values).
             else -> AnswerCardMetrics(
-                cornerRadiusDp = 17f,
-                horizontalPaddingDp = 12f,
+                cornerRadiusDp = 18f,
+                horizontalPaddingDp = 14f,
                 topPaddingDp = 8f,
                 bottomPaddingDp = 10f,
-                headerGapDp = 4f,
-                closeSizeDp = 24f,
-                handleWidthDp = 28f,
-                handleHeightDp = 4f,
-                letterTextSp = 21f,
+                headerGapDp = 3f,
+                closeSizeDp = 18f,
+                brandSizeDp = 10f,
+                letterTextSp = 28f,
                 answerTextSp = 15f,
-                bodyTextSp = 11.5f,
-                verifyTextSp = 12f,
-                minLetterWidthDp = 104f,
+                secondaryTextSp = 12.5f,
+                detailTextSp = 11f,
+                verifyTextSp = 11.5f,
+                minLetterWidthDp = 96f,
                 minTextWidthDp = 136f,
                 maxWidthDp = 264f,
-                elevationDp = 6f
+                elevationDp = 8f
             )
         }
     }

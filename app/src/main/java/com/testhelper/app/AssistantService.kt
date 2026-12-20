@@ -10,7 +10,10 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.PorterDuff
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -26,6 +29,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -961,17 +966,16 @@ class AssistantService : Service() {
         // top, answer text below it. Text mode: no letter at all. When the
         // page has no visible labels the letter is only a position, so the
         // option text is shown below it even in letter mode.
-        val bodyText = when {
-            hasLetters && SettingsStore.answerDisplay == "both" ->
-                answerText + if (explanation.isNotBlank()) "\n$explanation" else ""
-            hasLetters && SettingsStore.answerDisplay == "letter" && !result.labelsVisible ->
-                answerText + if (explanation.isNotBlank()) "\n$explanation" else ""
-            else -> explanation
+        val secondaryText = when {
+            hasLetters && SettingsStore.answerDisplay == "both" -> answerText
+            hasLetters && SettingsStore.answerDisplay == "letter" && !result.labelsVisible -> answerText
+            else -> ""
         }
         showCard(
             title = if (result.answers.isEmpty()) "Підказка" else "Правильна відповідь",
             answer = answerText,
-            body = bodyText,
+            body = secondaryText,
+            detail = explanation,
             autoDismissMs = if (SettingsStore.answerHoldSec <= 0) {
                 Long.MAX_VALUE
             } else {
@@ -998,6 +1002,7 @@ class AssistantService : Service() {
         title: String,
         answer: String,
         body: String,
+        detail: String = "",
         autoDismissMs: Long,
         isError: Boolean = false,
         boxes: List<BoxNorm> = emptyList(),
@@ -1019,7 +1024,7 @@ class AssistantService : Service() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             // Taps on the card body do nothing (no copy and no click-through
-            // to the test underneath); the close button and drag header still
+            // to the test underneath); the close button and header still
             // receive their own touches.
             isClickable = true
             setPadding(
@@ -1028,67 +1033,82 @@ class AssistantService : Service() {
                 pd(m.horizontalPaddingDp),
                 pd(m.bottomPaddingDp)
             )
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = pd(m.cornerRadiusDp).toFloat()
-                // Stealth: dim translucent card with no colored rim.
-                if (SettingsStore.stealthMode && !isError) {
+            // Stealth: dim translucent card with no colored rim.
+            if (SettingsStore.stealthMode && !isError) {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = pd(m.cornerRadiusDp).toFloat()
                     setColor(0xD91A1A1E.toInt())
                     setStroke(pd(1f), Color.parseColor("#3A3A42"))
-                } else {
+                }
+            } else {
+                val rim = if (isError) Color.parseColor("#F59E0B") else Color.parseColor("#FF5A2E")
+                val base = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = pd(m.cornerRadiusDp).toFloat()
                     gradientType = GradientDrawable.LINEAR_GRADIENT
                     orientation = GradientDrawable.Orientation.TOP_BOTTOM
                     colors = intArrayOf(
-                        Color.parseColor("#23232F"),
-                        Color.parseColor("#14141A")
+                        Color.parseColor("#2C2C3C"),
+                        Color.parseColor("#121218")
                     )
-                    setStroke(
-                        pd(1f),
-                        if (isError) Color.parseColor("#F59E0B") else Color.parseColor("#FF4D2E")
-                    )
+                    setStroke(pd(1.25f), rim)
+                }
+                // Soft top gloss inside the rim, like the floating bubble.
+                val gloss = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(0x1FFFFFFF, 0x00FFFFFF)
+                ).apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = pd(m.cornerRadiusDp - 1.5f).toFloat()
+                }
+                val inset = pd(1.5f)
+                background = LayerDrawable(arrayOf<Drawable>(base, gloss)).apply {
+                    setLayerInset(1, inset, inset, inset, inset)
                 }
             }
             elevation = pd(m.elevationDp).toFloat()
         }
 
-        // One compact header row: a small drag handle in the middle and the
-        // close button at the right edge. It replaces the old handle bar +
-        // separate close row, so a one-letter answer no longer needs ~44 dp
-        // of vertical chrome.
-        val header = android.widget.FrameLayout(this)
-        val handle = View(this).apply {
-            layoutParams = android.widget.FrameLayout.LayoutParams(
-                pd(m.handleWidthDp), pd(m.handleHeightDp), Gravity.CENTER
+        // Header row: a small coral star brand mark on the left and a subtle
+        // close button on the right (the whole row drags the card). There is
+        // no gray handle bar — the star replaces it and keeps the card clean.
+        val header = FrameLayout(this)
+        val brand = ImageView(this).apply {
+            setImageResource(R.drawable.ic_star_white)
+            setColorFilter(Color.parseColor("#FF7A4A"), PorterDuff.Mode.SRC_IN)
+            layoutParams = FrameLayout.LayoutParams(
+                pd(m.brandSizeDp), pd(m.brandSizeDp), Gravity.START or Gravity.CENTER_VERTICAL
             )
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = pd(m.handleHeightDp / 2f).toFloat()
-                setColor(Color.parseColor("#555560"))
-            }
         }
         val closeView = TextView(this).apply {
             text = "✕"
-            textSize = m.closeSizeDp * 0.4f
+            textSize = m.closeSizeDp * 0.48f
             typeface = fontBold
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor("#C4C4CF"))
             gravity = Gravity.CENTER
-            layoutParams = android.widget.FrameLayout.LayoutParams(
+            includeFontPadding = false
+            layoutParams = FrameLayout.LayoutParams(
                 pd(m.closeSizeDp), pd(m.closeSizeDp), Gravity.END or Gravity.CENTER_VERTICAL
             )
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#2E2E36"))
+                setColor(Color.parseColor("#1FFFFFFF"))
             }
             setOnClickListener { removeAnswerCard() }
         }
-        header.addView(handle)
+        header.addView(brand)
         header.addView(closeView)
         card.addView(header)
 
         val answerTextView = TextView(this).apply {
             text = letterText.ifBlank { answer }
             textSize = if (letterText.isNotBlank()) m.letterTextSp else m.answerTextSp
-            typeface = ResourcesCompat.getFont(this@AssistantService, R.font.inter_extrabold)
+            typeface = if (letterText.isNotBlank()) {
+                ResourcesCompat.getFont(this@AssistantService, R.font.inter_extrabold)
+            } else {
+                fontBold
+            }
             setTextColor(Color.WHITE)
             setLineSpacing(0f, 1.12f)
             // A single letter (or a few letters) reads better centered in the
@@ -1097,21 +1117,39 @@ class AssistantService : Service() {
             setPadding(0, pd(m.headerGapDp), 0, 0)
             maxLines = if (letterText.isNotBlank()) 3 else 6
             ellipsize = android.text.TextUtils.TruncateAt.END
+            includeFontPadding = false
         }
         card.addView(answerTextView)
 
         if (body.isNotBlank()) {
             val bodyView = TextView(this).apply {
                 text = body
-                textSize = m.bodyTextSp
-                typeface = fontRegular
-                setTextColor(Color.parseColor("#C9C9D1"))
-                setLineSpacing(0f, 1.25f)
-                setPadding(0, pd(m.headerGapDp * 0.8f), 0, 0)
+                textSize = m.secondaryTextSp
+                typeface = fontSemi
+                setTextColor(Color.parseColor("#ECECF3"))
+                setLineSpacing(0f, 1.2f)
+                gravity = if (letterText.isNotBlank()) Gravity.CENTER_HORIZONTAL else Gravity.START
+                setPadding(0, pd(m.headerGapDp + 1f), 0, 0)
                 maxLines = 2
                 ellipsize = android.text.TextUtils.TruncateAt.END
+                includeFontPadding = false
             }
             card.addView(bodyView)
+        }
+
+        if (detail.isNotBlank()) {
+            val detailView = TextView(this).apply {
+                text = detail
+                textSize = m.detailTextSp
+                typeface = fontRegular
+                setTextColor(Color.parseColor("#A7A7B5"))
+                setLineSpacing(0f, 1.22f)
+                setPadding(0, pd(m.headerGapDp + 1f), 0, 0)
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                includeFontPadding = false
+            }
+            card.addView(detailView)
         }
 
         if (verifyLabel.isNotBlank()) {
@@ -1120,22 +1158,24 @@ class AssistantService : Service() {
                 textSize = m.verifyTextSp
                 typeface = fontSemi
                 gravity = Gravity.CENTER
-                setTextColor(Color.parseColor("#4ADE80"))
+                setTextColor(Color.parseColor("#6EE7A0"))
                 setPadding(
-                    pd(m.horizontalPaddingDp * 0.7f),
-                    pd(m.headerGapDp * 1.6f),
-                    pd(m.horizontalPaddingDp * 0.7f),
-                    pd(m.headerGapDp * 1.6f)
+                    pd(m.horizontalPaddingDp * 0.6f),
+                    pd(m.headerGapDp * 1.5f),
+                    pd(m.horizontalPaddingDp * 0.6f),
+                    pd(m.headerGapDp * 1.5f)
                 )
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
-                    cornerRadius = pd(m.cornerRadiusDp * 0.55f).toFloat()
-                    setColor(Color.parseColor("#24242B"))
+                    cornerRadius = pd(m.cornerRadiusDp * 0.5f).toFloat()
+                    setColor(Color.parseColor("#16281D"))
+                    setStroke(pd(1f), Color.parseColor("#2D6B42"))
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = pd(m.headerGapDp * 1.8f) }
+                ).apply { topMargin = pd(m.headerGapDp * 1.6f) }
+                includeFontPadding = false
             }
             card.addView(verifyView)
         }
@@ -1150,7 +1190,7 @@ class AssistantService : Service() {
         )
         val desiredW = (
             answerTextView.paint.measureText(letterText.ifBlank { answer }) +
-                pd(m.horizontalPaddingDp * 2f + 4f)
+                pd(m.horizontalPaddingDp * 2f + 2f)
             ).toInt()
         val verifyW = if (verifyLabel.isNotBlank()) {
             val paint = android.graphics.Paint().apply {
@@ -1159,7 +1199,7 @@ class AssistantService : Service() {
                 )
                 typeface = fontSemi
             }
-            (paint.measureText(verifyLabel) + pd(m.horizontalPaddingDp * 2f + 24f)).toInt()
+            (paint.measureText(verifyLabel) + pd(m.horizontalPaddingDp * 2f + 20f)).toInt()
         } else {
             0
         }
@@ -1284,7 +1324,8 @@ class AssistantService : Service() {
             }
         }
 
-        // Dragging by the handle/header; the chosen spot is remembered.
+        // Dragging anywhere on the card (except the close button); the
+        // chosen spot is remembered for this showing.
         val dragListener = View.OnTouchListener { _, event ->
             val isDown = event.actionMasked == MotionEvent.ACTION_DOWN
             val isMove = event.actionMasked == MotionEvent.ACTION_MOVE
@@ -1326,15 +1367,24 @@ class AssistantService : Service() {
                 true
             }
         }
-        header.setOnTouchListener(dragListener)
+        card.setOnTouchListener(dragListener)
 
         answerView = card
+        card.alpha = 0f
+        card.scaleX = 0.94f
+        card.scaleY = 0.94f
         try {
             windowManager.addView(card, params)
         } catch (_: Exception) {
             answerView = null
             return
         }
+        // Soft pop-in so the card does not just flash onto the test.
+        card.animate()
+            .alpha(1f).scaleX(1f).scaleY(1f)
+            .setDuration(170L)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .start()
 
         answerJob?.cancel()
         answerJob = scope.launch {
