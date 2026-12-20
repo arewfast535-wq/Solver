@@ -238,6 +238,7 @@ CREATE TABLE IF NOT EXISTS promo_codes (
   label TEXT DEFAULT '',
   source TEXT DEFAULT '',
   duration_days INTEGER DEFAULT 30,
+  daily_limit INTEGER DEFAULT 0,
   created_at INTEGER NOT NULL,
   used_by TEXT DEFAULT '',
   used_at INTEGER DEFAULT 0,
@@ -246,14 +247,80 @@ CREATE TABLE IF NOT EXISTS promo_codes (
 CREATE INDEX IF NOT EXISTS idx_promo_codes_used ON promo_codes(used_by);
 
 -- Active premium entitlements keyed by the app's stable install_id.
+-- `daily_limit` is used for manual admin grants (0 = unlimited); code-based
+-- entitlements read the live limit from promo_codes.daily_limit.
 CREATE TABLE IF NOT EXISTS premium_entitlements (
   install_id TEXT PRIMARY KEY,
   premium_until INTEGER NOT NULL DEFAULT 0,
   source TEXT DEFAULT '',
   code_norm TEXT DEFAULT '',
+  daily_limit INTEGER DEFAULT 0,
   updated_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_premium_entitlements_until ON premium_entitlements(premium_until);
+
+-- Custom OpenAI-compatible providers for the premium route (managed in
+-- /admin -> «Промокоди»). Keys stay server-side and are never returned to
+-- clients; the admin API only exposes a masked form.
+CREATE TABLE IF NOT EXISTS premium_providers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT DEFAULT '',
+  base_url TEXT NOT NULL,
+  model TEXT NOT NULL,
+  api_key TEXT NOT NULL,
+  vision INTEGER DEFAULT 1,
+  enabled INTEGER DEFAULT 1,
+  priority INTEGER DEFAULT 100,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  last_used_ts INTEGER DEFAULT 0,
+  last_ok_ts INTEGER DEFAULT 0,
+  last_error_ts INTEGER DEFAULT 0,
+  last_error TEXT DEFAULT '',
+  success_count INTEGER DEFAULT 0,
+  error_count INTEGER DEFAULT 0,
+  tokens_in INTEGER DEFAULT 0,
+  tokens_out INTEGER DEFAULT 0,
+  cooldown_until INTEGER DEFAULT 0,
+  cooldown_reason TEXT DEFAULT ''
+);
+
+-- Global premium route settings (single row id = 1): optional global daily
+-- request cap and whether the legacy server pool stays as a fallback after
+-- custom providers fail.
+CREATE TABLE IF NOT EXISTS premium_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  global_daily_limit INTEGER DEFAULT 0,
+  legacy_fallback INTEGER DEFAULT 1,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+-- Per-install daily usage of server premium answers (Kyiv calendar day).
+CREATE TABLE IF NOT EXISTS premium_usage (
+  install_id TEXT NOT NULL,
+  day TEXT NOT NULL,
+  code_norm TEXT DEFAULT '',
+  requests INTEGER DEFAULT 0,
+  success INTEGER DEFAULT 0,
+  errors INTEGER DEFAULT 0,
+  tokens_in INTEGER DEFAULT 0,
+  tokens_out INTEGER DEFAULT 0,
+  duration_sum INTEGER DEFAULT 0,
+  duration_count INTEGER DEFAULT 0,
+  last_ts INTEGER DEFAULT 0,
+  last_provider TEXT DEFAULT '',
+  last_model TEXT DEFAULT '',
+  PRIMARY KEY (install_id, day)
+);
+CREATE INDEX IF NOT EXISTS idx_premium_usage_day ON premium_usage(day);
+CREATE INDEX IF NOT EXISTS idx_premium_usage_code ON premium_usage(code_norm);
+
+-- Global daily request counter for the premium route (atomic cap enforcement).
+CREATE TABLE IF NOT EXISTS premium_global_daily (
+  day TEXT PRIMARY KEY,
+  requests INTEGER DEFAULT 0,
+  updated_at INTEGER DEFAULT 0
+);
 
 -- Aggregate tables (migration7.sql): per-install rollups maintained by triggers on
 -- events so dashboard queries do not rescan the whole events table. Raw events

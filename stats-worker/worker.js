@@ -145,7 +145,12 @@ const memoryStore = {
   nextAuditId: 1,
   promoCodes: [],
   nextPromoId: 1,
-  premiumEntitlements: new Map()
+  premiumEntitlements: new Map(),
+  premiumProviders: [],
+  nextPremiumProviderId: 1,
+  premiumSettings: { globalDailyLimit: 0, legacyFallback: true, updatedAt: 0 },
+  premiumUsage: new Map(),
+  premiumGlobalDaily: new Map()
 };
 
 // ---------- event ingestion (buffered batch writes) ----------
@@ -674,6 +679,11 @@ function promoDays(v) {
   if (!isFinite(n) || n <= 0) return PROMO_DEFAULT_DAYS;
   return Math.min(3650, Math.max(1, n));
 }
+function promoDailyLimit(v) {
+  const n = parseInt(v, 10);
+  if (!isFinite(n) || n <= 0) return 0;
+  return Math.min(100000, n);
+}
 function mapPromoRow(r) {
   return {
     id: r.id,
@@ -682,6 +692,7 @@ function mapPromoRow(r) {
     label: r.label || '',
     source: r.source || '',
     durationDays: r.duration_days || PROMO_DEFAULT_DAYS,
+    dailyLimit: r.daily_limit || 0,
     createdAt: r.created_at || 0,
     usedBy: r.used_by || '',
     usedAt: r.used_at || 0,
@@ -694,6 +705,7 @@ function mapEntitlementRow(r) {
     premiumUntil: r.premium_until || 0,
     source: r.source || '',
     codeNorm: r.code_norm || '',
+    dailyLimit: r.daily_limit || 0,
     updatedAt: r.updated_at || 0
   };
 }
@@ -726,6 +738,7 @@ async function insertPromoCode(env, item) {
     label: str(item.label, 80),
     source: str(item.source, 40) || 'admin',
     durationDays: promoDays(item.durationDays),
+    dailyLimit: promoDailyLimit(item.dailyLimit),
     createdAt: now,
     usedBy: '',
     usedAt: 0,
@@ -733,10 +746,12 @@ async function insertPromoCode(env, item) {
   };
   if (env.DB) {
     try {
-      await env.DB.prepare(
-        'INSERT INTO promo_codes (code, code_norm, label, source, duration_days, created_at, used_by, used_at, revoked) ' +
-        'VALUES (?, ?, ?, ?, ?, ?, \'\', 0, 0)'
-      ).bind(row.code, row.codeNorm, row.label, row.source, row.durationDays, row.createdAt).run();
+      const res = await env.DB.prepare(
+        'INSERT INTO promo_codes (code, code_norm, label, source, duration_days, daily_limit, created_at, used_by, used_at, revoked) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?, \'\', 0, 0)'
+      ).bind(row.code, row.codeNorm, row.label, row.source, row.durationDays, row.dailyLimit, row.createdAt).run();
+      const newId = (res && res.meta && res.meta.last_row_id) || 0;
+      if (newId) row.id = newId;
       return { row };
     } catch (e) {
       if (/UNIQUE|constraint/i.test(String((e && e.message) || e))) return { duplicate: true };
@@ -800,13 +815,31 @@ async function setPromoRevoked(env, id, revoked) {
   mem.revoked = !!revoked;
   return true;
 }
+async function setPromoDailyLimit(env, id, dailyLimit) {
+  const pid = parseInt(id, 10) || 0;
+  if (!pid) return false;
+  const limit = promoDailyLimit(dailyLimit);
+  if (env.DB) {
+    try {
+      const res = await env.DB.prepare('UPDATE promo_codes SET daily_limit = ? WHERE id = ?').bind(limit, pid).run();
+      const changes = (res && res.meta && typeof res.meta.changes === 'number') ? res.meta.changes : 0;
+      const mem = memoryStore.promoCodes.find(c => c.id === pid);
+      if (mem) mem.dailyLimit = limit;
+      return changes > 0;
+    } catch { /* fall through */ }
+  }
+  const mem = memoryStore.promoCodes.find(c => c.id === pid);
+  if (!mem) return false;
+  mem.dailyLimit = limit;
+  return true;
+}
 async function getPremiumEntitlement(env, installId) {
   const id = str(installId, 80);
   if (!id) return null;
   if (env.DB) {
     try {
       const row = await env.DB.prepare(
-        'SELECT install_id, premium_until, source, code_norm, updated_at FROM premium_entitlements WHERE install_id = ?'
+        'SELECT install_id, premium_until, source, code_norm, daily_limit, updated_at FROM premium_entitlements WHERE install_id = ?'
       ).bind(id).first();
       if (row) return mapEntitlementRow(row);
       const mem = memoryStore.premiumEntitlements.get(id);
@@ -816,7 +849,7 @@ async function getPremiumEntitlement(env, installId) {
   const mem = memoryStore.premiumEntitlements.get(id);
   return mem ? { ...mem } : null;
 }
-async function grantPremiumDays(env, installId, days, codeNorm, now) {
+async function grantPremiumDays(env, installId, days, codeNorm, now, dailyLimit, source) {
   const id = str(installId, 80);
   const addDays = promoDays(days);
   const existing = await getPremiumEntitlement(env, id);
@@ -826,16 +859,17 @@ async function grantPremiumDays(env, installId, days, codeNorm, now) {
   const row = {
     installId: id,
     premiumUntil,
-    source: 'promo',
+    source: source || 'promo',
     codeNorm: codeNorm || '',
+    dailyLimit: promoDailyLimit(dailyLimit),
     updatedAt: now
   };
   if (env.DB) {
     try {
       await env.DB.prepare(
-        'INSERT INTO premium_entitlements (install_id, premium_until, source, code_norm, updated_at) VALUES (?, ?, ?, ?, ?) ' +
-        'ON CONFLICT(install_id) DO UPDATE SET premium_until = excluded.premium_until, source = excluded.source, code_norm = excluded.code_norm, updated_at = excluded.updated_at'
-      ).bind(row.installId, row.premiumUntil, row.source, row.codeNorm, row.updatedAt).run();
+        'INSERT INTO premium_entitlements (install_id, premium_until, source, code_norm, daily_limit, updated_at) VALUES (?, ?, ?, ?, ?, ?) ' +
+        'ON CONFLICT(install_id) DO UPDATE SET premium_until = excluded.premium_until, source = excluded.source, code_norm = excluded.code_norm, daily_limit = excluded.daily_limit, updated_at = excluded.updated_at'
+      ).bind(row.installId, row.premiumUntil, row.source, row.codeNorm, row.dailyLimit, row.updatedAt).run();
       memoryStore.premiumEntitlements.set(id, { ...row });
       return { premiumUntil, extended: prevUntil > now, previousUntil: prevUntil };
     } catch { /* fall through */ }
@@ -861,7 +895,7 @@ async function listPremiumEntitlements(env) {
   if (env.DB) {
     try {
       const { results } = await env.DB.prepare(
-        'SELECT install_id, premium_until, source, code_norm, updated_at FROM premium_entitlements ORDER BY premium_until DESC LIMIT 1000'
+        'SELECT install_id, premium_until, source, code_norm, daily_limit, updated_at FROM premium_entitlements ORDER BY premium_until DESC LIMIT 1000'
       ).all();
       return (results || []).map(mapEntitlementRow);
     } catch { /* fall through */ }
@@ -871,6 +905,532 @@ async function listPremiumEntitlements(env) {
 async function isPremiumActiveFor(env, installId, now) {
   const ent = await getPremiumEntitlement(env, installId);
   return !!(ent && ent.premiumUntil > (now || Date.now()));
+}
+
+// ---------- premium providers, limits and usage tracking ----------
+function maskSecretKey(key) {
+  const k = String(key || '').trim();
+  if (!k) return '';
+  if (k.length <= 8) return '•'.repeat(Math.max(4, k.length));
+  return k.slice(0, 4) + '…' + k.slice(-4);
+}
+function normalizePremiumBaseUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!/^https:\/\//i.test(s)) return '';
+  let p;
+  try { p = new URL(s); } catch { return ''; }
+  if (p.protocol !== 'https:') return '';
+  const host = p.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return '';
+  if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(host)) return '';
+  const m172 = /^172\.(\d+)\./.exec(host);
+  if (m172) {
+    const oct = parseInt(m172[1], 10);
+    if (oct >= 16 && oct <= 31) return '';
+  }
+  if (/^\[(::1|fe80:|fc|fd)/i.test(host)) return '';
+  let base = (p.origin + p.pathname).replace(/\/+$/g, '');
+  base = base.replace(/\/chat\/completions$/i, '').replace(/\/+$/g, '');
+  try {
+    const bp = new URL(base);
+    if (!bp.pathname || bp.pathname === '/') base += '/v1';
+  } catch { return ''; }
+  return base;
+}
+function premiumProviderEndpoint(baseUrl) {
+  return String(baseUrl || '').replace(/\/+$/g, '') + '/chat/completions';
+}
+function mapPremiumProviderRow(r) {
+  return {
+    id: r.id,
+    name: r.name || '',
+    baseUrl: r.base_url || '',
+    model: r.model || '',
+    apiKeyMasked: maskSecretKey(r.api_key || ''),
+    hasKey: !!(r.api_key || ''),
+    vision: r.vision === undefined ? true : !!r.vision,
+    enabled: r.enabled === undefined ? true : !!r.enabled,
+    priority: r.priority === undefined ? 100 : (r.priority || 0),
+    createdAt: r.created_at || 0,
+    updatedAt: r.updated_at || 0,
+    lastUsedTs: r.last_used_ts || 0,
+    lastOkTs: r.last_ok_ts || 0,
+    lastErrorTs: r.last_error_ts || 0,
+    lastError: r.last_error || '',
+    successCount: r.success_count || 0,
+    errorCount: r.error_count || 0,
+    tokensIn: r.tokens_in || 0,
+    tokensOut: r.tokens_out || 0,
+    cooldownUntil: r.cooldown_until || 0,
+    cooldownReason: r.cooldown_reason || ''
+  };
+}
+async function loadPremiumProviderRows(env) {
+  if (env.DB) {
+    try {
+      const { results } = await env.DB.prepare('SELECT * FROM premium_providers ORDER BY priority ASC, id ASC LIMIT 200').all();
+      return (results || []).map(r => ({ ...r }));
+    } catch { /* table may not be migrated yet */ }
+  }
+  return memoryStore.premiumProviders
+    .slice()
+    .sort((a, b) => (a.priority || 0) - (b.priority || 0) || (a.id || 0) - (b.id || 0))
+    .map(r => ({ ...r }));
+}
+async function listPremiumProviders(env) {
+  const rows = await loadPremiumProviderRows(env);
+  return rows.map(mapPremiumProviderRow);
+}
+async function getPremiumProviderRow(env, id) {
+  const pid = parseInt(id, 10) || 0;
+  if (!pid) return null;
+  if (env.DB) {
+    try {
+      const row = await env.DB.prepare('SELECT * FROM premium_providers WHERE id = ?').bind(pid).first();
+      if (row) return { ...row };
+      const mem = memoryStore.premiumProviders.find(p => p.id === pid);
+      return mem ? { ...mem } : null;
+    } catch { /* fall through */ }
+  }
+  const mem = memoryStore.premiumProviders.find(p => p.id === pid);
+  return mem ? { ...mem } : null;
+}
+async function savePremiumProvider(env, input) {
+  const src = input && typeof input === 'object' ? input : {};
+  const id = parseInt(src.id, 10) || 0;
+  const existing = id ? await getPremiumProviderRow(env, id) : null;
+  if (id && !existing) return { error: 'Провайдера не знайдено' };
+  const pick = (key, cur) => (Object.prototype.hasOwnProperty.call(src, key) && src[key] !== undefined ? src[key] : cur);
+  const now = Date.now();
+  const name = str(pick('name', existing ? existing.name : ''), 80).trim();
+  const baseUrl = normalizePremiumBaseUrl(pick('baseUrl', existing ? existing.base_url : ''));
+  if (!baseUrl) return { error: 'Вкажіть коректний Base URL, що починається з https://' };
+  const model = str(pick('model', existing ? existing.model : ''), 160).trim();
+  if (!model) return { error: 'Вкажіть ID моделі' };
+  const newKey = str(pick('apiKey', ''), 500).trim();
+  if (!existing && !newKey) return { error: 'Вкажіть API-ключ' };
+  const apiKey = newKey || (existing ? existing.api_key : '');
+  const vision = boolParam(pick('vision', existing ? existing.vision : 1), true) ? 1 : 0;
+  const enabled = boolParam(pick('enabled', existing ? existing.enabled : 1), true) ? 1 : 0;
+  const prioNum = parseInt(pick('priority', existing ? existing.priority : 100), 10);
+  const priority = isFinite(prioNum) ? Math.min(10000, Math.max(0, prioNum)) : 100;
+  const row = {
+    id,
+    name,
+    base_url: baseUrl,
+    model,
+    api_key: apiKey,
+    vision,
+    enabled,
+    priority,
+    created_at: existing ? (existing.created_at || now) : now,
+    updated_at: now,
+    last_used_ts: existing ? (existing.last_used_ts || 0) : 0,
+    last_ok_ts: existing ? (existing.last_ok_ts || 0) : 0,
+    last_error_ts: existing ? (existing.last_error_ts || 0) : 0,
+    last_error: existing ? (existing.last_error || '') : '',
+    success_count: existing ? (existing.success_count || 0) : 0,
+    error_count: existing ? (existing.error_count || 0) : 0,
+    tokens_in: existing ? (existing.tokens_in || 0) : 0,
+    tokens_out: existing ? (existing.tokens_out || 0) : 0,
+    cooldown_until: 0,
+    cooldown_reason: ''
+  };
+  if (env.DB) {
+    try {
+      if (existing) {
+        await env.DB.prepare(
+          'UPDATE premium_providers SET name = ?, base_url = ?, model = ?, api_key = ?, vision = ?, enabled = ?, priority = ?, updated_at = ?, cooldown_until = 0, cooldown_reason = \'\' WHERE id = ?'
+        ).bind(name, baseUrl, model, apiKey, vision, enabled, priority, now, existing.id).run();
+        row.id = existing.id;
+      } else {
+        const res = await env.DB.prepare(
+          'INSERT INTO premium_providers (name, base_url, model, api_key, vision, enabled, priority, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        ).bind(name, baseUrl, model, apiKey, vision, enabled, priority, now, now).run();
+        row.id = (res && res.meta && res.meta.last_row_id) || 0;
+        if (!row.id) {
+          const found = await env.DB.prepare('SELECT id FROM premium_providers ORDER BY id DESC LIMIT 1').first();
+          row.id = found ? found.id : 0;
+        }
+      }
+      memoryStore.premiumProviders = memoryStore.premiumProviders.filter(p => p.id !== row.id);
+      memoryStore.premiumProviders.push({ ...row });
+      return { provider: mapPremiumProviderRow(row) };
+    } catch (e) {
+      return { error: 'Не вдалося зберегти провайдера' };
+    }
+  }
+  if (existing) {
+    const idx = memoryStore.premiumProviders.findIndex(p => p.id === existing.id);
+    if (idx >= 0) memoryStore.premiumProviders[idx] = { ...row };
+  } else {
+    row.id = memoryStore.nextPremiumProviderId++;
+    memoryStore.premiumProviders.push({ ...row });
+  }
+  return { provider: mapPremiumProviderRow(row) };
+}
+async function deletePremiumProvider(env, id) {
+  const pid = parseInt(id, 10) || 0;
+  if (!pid) return false;
+  if (env.DB) {
+    try {
+      const res = await env.DB.prepare('DELETE FROM premium_providers WHERE id = ?').bind(pid).run();
+      const changes = (res && res.meta && typeof res.meta.changes === 'number') ? res.meta.changes : 0;
+      memoryStore.premiumProviders = memoryStore.premiumProviders.filter(p => p.id !== pid);
+      return changes > 0;
+    } catch { /* fall through */ }
+  }
+  const before = memoryStore.premiumProviders.length;
+  memoryStore.premiumProviders = memoryStore.premiumProviders.filter(p => p.id !== pid);
+  return memoryStore.premiumProviders.length < before;
+}
+async function recordPremiumProviderSuccess(env, id, durationMs, usage, now) {
+  const pid = parseInt(id, 10) || 0;
+  if (!pid) return;
+  const tin = (usage && (usage.prompt_tokens || usage.input_tokens)) || 0;
+  const tout = (usage && (usage.completion_tokens || usage.output_tokens)) || 0;
+  if (env.DB) {
+    try {
+      await env.DB.prepare(
+        'UPDATE premium_providers SET success_count = success_count + 1, last_used_ts = ?, last_ok_ts = ?, tokens_in = tokens_in + ?, tokens_out = tokens_out + ?, cooldown_until = 0, cooldown_reason = \'\' WHERE id = ?'
+      ).bind(now, now, tin, tout, pid).run();
+    } catch { /* ignore stats errors */ }
+  }
+  const mem = memoryStore.premiumProviders.find(p => p.id === pid);
+  if (mem) {
+    mem.success_count = (mem.success_count || 0) + 1;
+    mem.last_used_ts = now;
+    mem.last_ok_ts = now;
+    mem.tokens_in = (mem.tokens_in || 0) + tin;
+    mem.tokens_out = (mem.tokens_out || 0) + tout;
+    mem.cooldown_until = 0;
+    mem.cooldown_reason = '';
+  }
+}
+async function recordPremiumProviderFailure(env, id, reason, cooldownMs, errorText, now) {
+  const pid = parseInt(id, 10) || 0;
+  if (!pid) return;
+  const cdUntil = cooldownMs > 0 ? now + cooldownMs : 0;
+  const msg = str(errorText, 240);
+  const rsn = str(reason, 40);
+  if (env.DB) {
+    try {
+      await env.DB.prepare(
+        'UPDATE premium_providers SET error_count = error_count + 1, last_used_ts = ?, last_error_ts = ?, last_error = ?, ' +
+        'cooldown_reason = CASE WHEN ? > cooldown_until THEN ? ELSE cooldown_reason END, ' +
+        'cooldown_until = CASE WHEN ? > cooldown_until THEN ? ELSE cooldown_until END WHERE id = ?'
+      ).bind(now, now, msg, cdUntil, rsn, cdUntil, cdUntil, pid).run();
+    } catch { /* ignore stats errors */ }
+  }
+  const mem = memoryStore.premiumProviders.find(p => p.id === pid);
+  if (mem) {
+    mem.error_count = (mem.error_count || 0) + 1;
+    mem.last_used_ts = now;
+    mem.last_error_ts = now;
+    mem.last_error = msg;
+    if (cdUntil > (mem.cooldown_until || 0)) {
+      mem.cooldown_until = cdUntil;
+      mem.cooldown_reason = rsn;
+    }
+  }
+}
+function mapPremiumSettings(r) {
+  const row = r || {};
+  return {
+    globalDailyLimit: promoDailyLimit(row.global_daily_limit),
+    legacyFallback: row.legacy_fallback === undefined ? true : !!row.legacy_fallback,
+    updatedAt: row.updated_at || 0
+  };
+}
+async function getPremiumSettings(env) {
+  if (env.DB) {
+    try {
+      const row = await env.DB.prepare('SELECT global_daily_limit, legacy_fallback, updated_at FROM premium_settings WHERE id = 1').first();
+      if (row) return mapPremiumSettings(row);
+      return { globalDailyLimit: 0, legacyFallback: true, updatedAt: 0 };
+    } catch { /* table may not be migrated yet */ }
+  }
+  return { ...memoryStore.premiumSettings };
+}
+async function savePremiumSettings(env, patch) {
+  const cur = await getPremiumSettings(env);
+  const src = patch && typeof patch === 'object' ? patch : {};
+  const next = {
+    globalDailyLimit: src.globalDailyLimit !== undefined ? promoDailyLimit(src.globalDailyLimit) : cur.globalDailyLimit,
+    legacyFallback: src.legacyFallback !== undefined ? boolParam(src.legacyFallback, cur.legacyFallback) : cur.legacyFallback,
+    updatedAt: Date.now()
+  };
+  if (env.DB) {
+    try {
+      await env.DB.prepare(
+        'INSERT INTO premium_settings (id, global_daily_limit, legacy_fallback, updated_at) VALUES (1, ?, ?, ?) ' +
+        'ON CONFLICT(id) DO UPDATE SET global_daily_limit = excluded.global_daily_limit, legacy_fallback = excluded.legacy_fallback, updated_at = excluded.updated_at'
+      ).bind(next.globalDailyLimit, next.legacyFallback ? 1 : 0, next.updatedAt).run();
+      memoryStore.premiumSettings = { ...next };
+      return next;
+    } catch { /* fall through */ }
+  }
+  memoryStore.premiumSettings = { ...next };
+  return next;
+}
+function premiumUsageKey(installId, day) { return installId + '|' + day; }
+async function reservePremiumUsage(env, opts) {
+  const installId = str(opts && opts.installId, 80);
+  const codeNorm = str(opts && opts.codeNorm, 80);
+  const day = str(opts && opts.day, 20) || kyivDayKey(Date.now());
+  const now = (opts && opts.now) || Date.now();
+  const limit = promoDailyLimit(opts && opts.limit);
+  const globalLimit = promoDailyLimit(opts && opts.globalLimit);
+  if (env.DB) {
+    try {
+      await env.DB.prepare(
+        'INSERT INTO premium_global_daily (day, requests, updated_at) VALUES (?, 0, ?) ON CONFLICT(day) DO NOTHING'
+      ).bind(day, now).run();
+      if (globalLimit > 0) {
+        const gres = await env.DB.prepare(
+          'UPDATE premium_global_daily SET requests = requests + 1, updated_at = ? WHERE day = ? AND requests < ?'
+        ).bind(now, day, globalLimit).run();
+        const gchanges = (gres && gres.meta && typeof gres.meta.changes === 'number') ? gres.meta.changes : 0;
+        if (gchanges <= 0) return { ok: false, reason: 'global_limit', limit: globalLimit };
+      } else {
+        await env.DB.prepare('UPDATE premium_global_daily SET requests = requests + 1, updated_at = ? WHERE day = ?')
+          .bind(now, day).run();
+      }
+      let ires;
+      if (limit > 0) {
+        ires = await env.DB.prepare(
+          'INSERT INTO premium_usage (install_id, day, code_norm, requests, last_ts) VALUES (?, ?, ?, 1, ?) ' +
+          'ON CONFLICT(install_id, day) DO UPDATE SET requests = requests + 1, code_norm = excluded.code_norm, last_ts = excluded.last_ts ' +
+          'WHERE premium_usage.requests < ?'
+        ).bind(installId, day, codeNorm, now, limit).run();
+      } else {
+        ires = await env.DB.prepare(
+          'INSERT INTO premium_usage (install_id, day, code_norm, requests, last_ts) VALUES (?, ?, ?, 1, ?) ' +
+          'ON CONFLICT(install_id, day) DO UPDATE SET requests = requests + 1, code_norm = excluded.code_norm, last_ts = excluded.last_ts'
+        ).bind(installId, day, codeNorm, now).run();
+      }
+      const ichanges = (ires && ires.meta && typeof ires.meta.changes === 'number') ? ires.meta.changes : 0;
+      if (ichanges <= 0) {
+        try {
+          await env.DB.prepare(
+            'UPDATE premium_global_daily SET requests = CASE WHEN requests > 0 THEN requests - 1 ELSE 0 END, updated_at = ? WHERE day = ?'
+          ).bind(now, day).run();
+        } catch { /* ignore rollback error */ }
+        return { ok: false, reason: 'daily_limit', limit };
+      }
+      return { ok: true, limit };
+    } catch {
+      // Never break premium answers because usage bookkeeping failed.
+      return { ok: true, skipped: true, limit };
+    }
+  }
+  const g = memoryStore.premiumGlobalDaily.get(day) || 0;
+  if (globalLimit > 0 && g >= globalLimit) return { ok: false, reason: 'global_limit', limit: globalLimit };
+  const key = premiumUsageKey(installId, day);
+  let u = memoryStore.premiumUsage.get(key);
+  const used = u ? (u.requests || 0) : 0;
+  if (limit > 0 && used >= limit) return { ok: false, reason: 'daily_limit', limit };
+  if (!u) {
+    u = {
+      installId, day, codeNorm,
+      requests: 0, success: 0, errors: 0,
+      tokensIn: 0, tokensOut: 0, durationSum: 0, durationCount: 0,
+      lastTs: 0, lastProvider: '', lastModel: ''
+    };
+    memoryStore.premiumUsage.set(key, u);
+  }
+  u.requests++;
+  u.codeNorm = codeNorm;
+  u.lastTs = now;
+  memoryStore.premiumGlobalDaily.set(day, g + 1);
+  return { ok: true, limit };
+}
+async function recordPremiumUsageResult(env, opts) {
+  const installId = str(opts && opts.installId, 80);
+  const day = str(opts && opts.day, 20);
+  if (!installId || !day) return;
+  const now = (opts && opts.now) || Date.now();
+  const ok = !!(opts && opts.ok);
+  const tin = Math.max(0, parseInt(opts && opts.tokensIn, 10) || 0);
+  const tout = Math.max(0, parseInt(opts && opts.tokensOut, 10) || 0);
+  const dur = Math.max(0, parseInt(opts && opts.durationMs, 10) || 0);
+  const provider = str(opts && opts.provider, 80);
+  const model = str(opts && opts.model, 120);
+  if (env.DB) {
+    try {
+      await env.DB.prepare(
+        'UPDATE premium_usage SET success = success + ?, errors = errors + ?, tokens_in = tokens_in + ?, tokens_out = tokens_out + ?, duration_sum = duration_sum + ?, duration_count = duration_count + 1, ' +
+        'last_provider = CASE WHEN ? != \'\' THEN ? ELSE last_provider END, ' +
+        'last_model = CASE WHEN ? != \'\' THEN ? ELSE last_model END, last_ts = ? WHERE install_id = ? AND day = ?'
+      ).bind(ok ? 1 : 0, ok ? 0 : 1, tin, tout, dur, provider, provider, model, model, now, installId, day).run();
+    } catch { /* ignore stats errors */ }
+  }
+  const u = memoryStore.premiumUsage.get(premiumUsageKey(installId, day));
+  if (!u) return;
+  if (ok) u.success++; else u.errors++;
+  u.tokensIn += tin;
+  u.tokensOut += tout;
+  u.durationSum += dur;
+  u.durationCount += 1;
+  if (provider) u.lastProvider = provider;
+  if (model) u.lastModel = model;
+  u.lastTs = now;
+}
+async function loadPremiumUsageSummary(env, day) {
+  const today = day || kyivDayKey(Date.now());
+  if (env.DB) {
+    try {
+      const dailyRes = await env.DB.prepare(
+        'SELECT day, SUM(requests) AS requests, SUM(success) AS success, SUM(errors) AS errors, SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out, COUNT(DISTINCT install_id) AS users FROM premium_usage GROUP BY day ORDER BY day DESC LIMIT 30'
+      ).all();
+      const daily = (dailyRes.results || []).map(r => ({
+        day: r.day,
+        requests: r.requests || 0,
+        success: r.success || 0,
+        errors: r.errors || 0,
+        tokens: (r.tokens_in || 0) + (r.tokens_out || 0),
+        users: r.users || 0
+      }));
+      const totRes = await env.DB.prepare(
+        'SELECT COALESCE(SUM(requests),0) AS requests, COALESCE(SUM(success),0) AS success, COALESCE(SUM(errors),0) AS errors, COALESCE(SUM(tokens_in),0) AS tokens_in, COALESCE(SUM(tokens_out),0) AS tokens_out FROM premium_usage'
+      ).first();
+      const todayRes = await env.DB.prepare(
+        'SELECT COALESCE(SUM(requests),0) AS requests, COALESCE(SUM(success),0) AS success, COALESCE(SUM(errors),0) AS errors, COALESCE(SUM(tokens_in),0) AS tokens_in, COALESCE(SUM(tokens_out),0) AS tokens_out, COUNT(DISTINCT install_id) AS users FROM premium_usage WHERE day = ?'
+      ).bind(today).first();
+      const codeRes = await env.DB.prepare(
+        'SELECT code_norm, SUM(requests) AS requests, COUNT(DISTINCT install_id) AS users FROM premium_usage WHERE day = ? GROUP BY code_norm'
+      ).bind(today).all();
+      const instRes = await env.DB.prepare(
+        'SELECT p.install_id AS install_id, SUM(p.requests) AS requests, SUM(p.success) AS success, SUM(p.errors) AS errors, ' +
+        'SUM(p.tokens_in) AS tokens_in, SUM(p.tokens_out) AS tokens_out, SUM(p.duration_sum) AS duration_sum, SUM(p.duration_count) AS duration_count, ' +
+        'MAX(p.last_ts) AS last_ts, SUM(CASE WHEN p.day = ? THEN p.requests ELSE 0 END) AS requests_today, ' +
+        '(SELECT code_norm FROM premium_usage x WHERE x.install_id = p.install_id ORDER BY x.day DESC LIMIT 1) AS code_norm, ' +
+        '(SELECT last_provider FROM premium_usage x WHERE x.install_id = p.install_id ORDER BY x.day DESC LIMIT 1) AS last_provider, ' +
+        '(SELECT last_model FROM premium_usage x WHERE x.install_id = p.install_id ORDER BY x.day DESC LIMIT 1) AS last_model ' +
+        'FROM premium_usage p GROUP BY p.install_id ORDER BY last_ts DESC LIMIT 300'
+      ).bind(today).all();
+      let globalToday = 0;
+      try {
+        const gr = await env.DB.prepare('SELECT requests FROM premium_global_daily WHERE day = ?').bind(today).first();
+        globalToday = gr ? (gr.requests || 0) : 0;
+      } catch { globalToday = 0; }
+      const installs = (instRes.results || []).map(r => ({
+        installId: r.install_id,
+        codeNorm: r.code_norm || '',
+        requestsToday: r.requests_today || 0,
+        requests: r.requests || 0,
+        success: r.success || 0,
+        errors: r.errors || 0,
+        tokens: (r.tokens_in || 0) + (r.tokens_out || 0),
+        avgMs: (r.duration_count || 0) > 0 ? Math.round((r.duration_sum || 0) / r.duration_count) : 0,
+        lastTs: r.last_ts || 0,
+        lastProvider: r.last_provider || '',
+        lastModel: r.last_model || ''
+      }));
+      const codeToday = (codeRes.results || []).map(r => ({
+        codeNorm: r.code_norm || '',
+        requests: r.requests || 0,
+        users: r.users || 0
+      }));
+      return {
+        day: today,
+        daily,
+        installs,
+        codeToday,
+        totals: {
+          requests: totRes ? (totRes.requests || 0) : 0,
+          success: totRes ? (totRes.success || 0) : 0,
+          errors: totRes ? (totRes.errors || 0) : 0,
+          tokens: totRes ? ((totRes.tokens_in || 0) + (totRes.tokens_out || 0)) : 0,
+          requestsToday: todayRes ? (todayRes.requests || 0) : 0,
+          usersToday: todayRes ? (todayRes.users || 0) : 0,
+          globalToday: Math.max(globalToday, todayRes ? (todayRes.requests || 0) : 0)
+        }
+      };
+    } catch { /* fall through to memory */ }
+  }
+  const usageRows = Array.from(memoryStore.premiumUsage.values());
+  const dailyMap = new Map();
+  const codeMap = new Map();
+  const instMap = new Map();
+  let totRequests = 0, totSuccess = 0, totErrors = 0, totTokens = 0;
+  let todayRequests = 0, todayUsersSet = new Set();
+  for (const row of usageRows) {
+    const tokens = (row.tokensIn || 0) + (row.tokensOut || 0);
+    totRequests += row.requests || 0;
+    totSuccess += row.success || 0;
+    totErrors += row.errors || 0;
+    totTokens += tokens;
+    const d = dailyMap.get(row.day) || { day: row.day, requests: 0, success: 0, errors: 0, tokens: 0, users: new Set() };
+    d.requests += row.requests || 0;
+    d.success += row.success || 0;
+    d.errors += row.errors || 0;
+    d.tokens += tokens;
+    d.users.add(row.installId);
+    dailyMap.set(row.day, d);
+    if (row.day === today) {
+      todayRequests += row.requests || 0;
+      todayUsersSet.add(row.installId);
+      const c = codeMap.get(row.codeNorm || '') || { codeNorm: row.codeNorm || '', requests: 0, usersSet: new Set() };
+      c.requests += row.requests || 0;
+      c.usersSet.add(row.installId);
+      codeMap.set(row.codeNorm || '', c);
+    }
+    let inst = instMap.get(row.installId);
+    if (!inst) {
+      inst = {
+        installId: row.installId, codeNorm: row.codeNorm || '', requestsToday: 0, requests: 0,
+        success: 0, errors: 0, tokens: 0, durationSum: 0, durationCount: 0,
+        lastTs: 0, lastProvider: row.lastProvider || '', lastModel: row.lastModel || '', lastDay: ''
+      };
+      instMap.set(row.installId, inst);
+    }
+    inst.requests += row.requests || 0;
+    inst.success += row.success || 0;
+    inst.errors += row.errors || 0;
+    inst.tokens += tokens;
+    inst.durationSum += row.durationSum || 0;
+    inst.durationCount += row.durationCount || 0;
+    inst.lastTs = Math.max(inst.lastTs || 0, row.lastTs || 0);
+    if ((row.day || '') >= (inst.lastDay || '')) {
+      inst.lastDay = row.day || '';
+      inst.codeNorm = row.codeNorm || inst.codeNorm;
+      inst.lastProvider = row.lastProvider || inst.lastProvider;
+      inst.lastModel = row.lastModel || inst.lastModel;
+    }
+    if (row.day === today) inst.requestsToday += row.requests || 0;
+  }
+  const daily = Array.from(dailyMap.values())
+    .map(d => ({ day: d.day, requests: d.requests, success: d.success, errors: d.errors, tokens: d.tokens, users: d.users.size }))
+    .sort((a, b) => (a.day < b.day ? 1 : -1))
+    .slice(0, 30);
+  const installs = Array.from(instMap.values())
+    .sort((a, b) => (b.lastTs || 0) - (a.lastTs || 0))
+    .slice(0, 300)
+    .map(i => ({
+      installId: i.installId,
+      codeNorm: i.codeNorm,
+      requestsToday: i.requestsToday,
+      requests: i.requests,
+      success: i.success,
+      errors: i.errors,
+      tokens: i.tokens,
+      avgMs: i.durationCount > 0 ? Math.round(i.durationSum / i.durationCount) : 0,
+      lastTs: i.lastTs,
+      lastProvider: i.lastProvider,
+      lastModel: i.lastModel
+    }));
+  const globalToday = Math.max(memoryStore.premiumGlobalDaily.get(today) || 0, todayRequests);
+  return {
+    day: today,
+    daily,
+    installs,
+    codeToday: Array.from(codeMap.values()).map(c => ({ codeNorm: c.codeNorm, requests: c.requests, users: c.usersSet.size })),
+    totals: {
+      requests: totRequests, success: totSuccess, errors: totErrors, tokens: totTokens,
+      requestsToday: todayRequests, usersToday: todayUsersSet.size, globalToday
+    }
+  };
 }
 
 // ---------- presets ----------
@@ -3178,6 +3738,204 @@ async function routeLlm(env, incoming, excludeIds, ctx) {
   return { error: lastError };
 }
 
+// ---------- custom OpenAI-compatible premium providers ----------
+const PREMIUM_PROVIDER_TIMEOUT_MS = 18000;
+const PREMIUM_CUSTOM_DEADLINE_MS = 25000;
+
+function sanitizeProviderErrorText(text, apiKey) {
+  let s = String(text || '').replace(/\s+/g, ' ').trim();
+  const key = String(apiKey || '').trim();
+  if (key) s = s.split(key).join('[ключ]');
+  return s.slice(0, 220);
+}
+function extractOpenAiMessageContent(data) {
+  const choice = data && Array.isArray(data.choices) ? data.choices[0] : null;
+  const msg = (choice && choice.message) || {};
+  let content = msg.content;
+  if (Array.isArray(content)) {
+    content = content.map(p => (p && typeof p === 'object' ? (p.text || '') : String(p || ''))).join('');
+  }
+  if (!content && typeof msg.reasoning_content === 'string') content = msg.reasoning_content;
+  if (!content && typeof msg.reasoning === 'string') content = msg.reasoning;
+  if (content && typeof content === 'object') {
+    try { content = JSON.stringify(content); } catch { content = ''; }
+  }
+  return {
+    content: typeof content === 'string' ? content : '',
+    finish: (choice && choice.finish_reason) || ''
+  };
+}
+function usageFromOpenAiData(data) {
+  const u = (data && data.usage) || {};
+  const p = parseInt(u.prompt_tokens !== undefined ? u.prompt_tokens : u.input_tokens, 10) || 0;
+  const c = parseInt(u.completion_tokens !== undefined ? u.completion_tokens : u.output_tokens, 10) || 0;
+  const t = parseInt(u.total_tokens, 10) || (p + c);
+  return { prompt_tokens: p, completion_tokens: c, total_tokens: t };
+}
+function premiumProviderCooldown(status, text, headers) {
+  if (status === 401) return { ms: 24 * 3600 * 1000, reason: 'auth' };
+  if (status === 403) return { ms: 60 * 60 * 1000, reason: 'forbidden' };
+  if (status === 402) return { ms: 60 * 60 * 1000, reason: 'quota' };
+  if (status === 429) {
+    const explicit = parseRetryDelayMs(text, headers);
+    let ms = explicit > 0 ? explicit : 60 * 1000;
+    ms = Math.min(Math.max(ms, 20 * 1000), 26 * 3600 * 1000);
+    return { ms, reason: 'quota' };
+  }
+  if (status === 400 || status === 404) return { ms: 5 * 60 * 1000, reason: 'model' };
+  if (status >= 500) return { ms: 60 * 1000, reason: 'error' };
+  return { ms: 60 * 1000, reason: 'error' };
+}
+async function callPremiumProviderOnce(env, row, incoming, hasImage, timeoutMs) {
+  const endpoint = premiumProviderEndpoint(row.base_url);
+  const payload = {
+    model: row.model,
+    messages: incoming.messages,
+    stream: false,
+    temperature: typeof incoming.temperature === 'number' ? incoming.temperature : 0.1
+  };
+  const maxTokens = parseInt(incoming.max_tokens, 10) || 0;
+  if (maxTokens > 0) payload.max_tokens = maxTokens;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
+  const t0 = Date.now();
+  try {
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + row.api_key,
+        'User-Agent': 'Solver-Premium/1.0'
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+    const text = await resp.text();
+    const ms = Date.now() - t0;
+    if (!resp.ok) {
+      const errText = sanitizeProviderErrorText(text, row.api_key);
+      const cd = premiumProviderCooldown(resp.status, text, resp.headers);
+      return {
+        ok: false, status: resp.status, ms, reason: cd.reason, cooldownMs: cd.ms,
+        error: 'HTTP ' + resp.status + (errText ? ': ' + errText : '')
+      };
+    }
+    let data;
+    try { data = JSON.parse(text); } catch {
+      return { ok: false, status: resp.status, ms, reason: 'bad_json', cooldownMs: 30000, error: 'Некоректний JSON від провайдера' };
+    }
+    const parsed = extractOpenAiMessageContent(data);
+    const content = parsed.content || '';
+    if (!content || !extractFirstJsonObject(content)) {
+      return {
+        ok: false, status: resp.status, ms, reason: 'unparseable', cooldownMs: 60000,
+        error: 'Відповідь не схожа на очікуваний JSON' + (content ? ': ' + sanitizeProviderErrorText(content, row.api_key).slice(0, 120) : ' (порожньо)')
+      };
+    }
+    return { ok: true, status: resp.status, ms, content, finish: parsed.finish || 'stop', usage: usageFromOpenAiData(data) };
+  } catch (e) {
+    const ms = Date.now() - t0;
+    const aborted = e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')));
+    return {
+      ok: false, status: 0, ms, reason: aborted ? 'timeout' : 'network', cooldownMs: 60 * 1000,
+      error: aborted ? 'Таймаут запиту до провайдера' : sanitizeProviderErrorText((e && e.message) || 'Помилка мережі', row.api_key)
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function routePremiumLlm(env, incoming, ctx, settings) {
+  const cfg = settings || await getPremiumSettings(env);
+  const hasImage = hasImageInMessages(incoming.messages);
+  const rows = await loadPremiumProviderRows(env);
+  const deadline = Date.now() + PREMIUM_CUSTOM_DEADLINE_MS;
+  for (const row of rows) {
+    if (!row.enabled) continue;
+    if (hasImage && !row.vision) continue;
+    if ((row.cooldown_until || 0) > Date.now()) continue;
+    const remaining = deadline - Date.now();
+    if (remaining < 1500) break;
+    const timeoutMs = Math.min(PREMIUM_PROVIDER_TIMEOUT_MS, remaining);
+    const res = await callPremiumProviderOnce(env, row, incoming, hasImage, timeoutMs);
+    const now = Date.now();
+    if (res.ok) {
+      await recordPremiumProviderSuccess(env, row.id, res.ms, res.usage, now);
+      return {
+        provider: 'custom',
+        providerLabel: row.name ? row.name : ('custom#' + row.id),
+        providerId: row.id,
+        model: row.model,
+        content: res.content,
+        usage: res.usage,
+        finish: res.finish || 'stop'
+      };
+    }
+    await recordPremiumProviderFailure(env, row.id, res.reason, res.cooldownMs, res.error, now);
+  }
+  if (cfg.legacyFallback !== false) {
+    const routed = await routeLlm(env, incoming, undefined, ctx);
+    if (routed && !routed.error && routed.content) {
+      routed.providerLabel = routed.provider || 'pool';
+      return routed;
+    }
+    return routed;
+  }
+  return { error: 'Сервіс тимчасово недоступний. Спробуйте ще раз.' };
+}
+async function testPremiumProvider(env, row) {
+  const endpoint = premiumProviderEndpoint(row.base_url);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+  const t0 = Date.now();
+  try {
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + row.api_key,
+        'User-Agent': 'Solver-Premium/1.0'
+      },
+      body: JSON.stringify({
+        model: row.model,
+        messages: [
+          { role: 'system', content: 'Reply with one JSON object only.' },
+          { role: 'user', content: 'Return exactly {"ok":true}' }
+        ],
+        stream: false,
+        temperature: 0,
+        max_tokens: 512
+      }),
+      signal: controller.signal
+    });
+    const text = await resp.text();
+    const ms = Date.now() - t0;
+    if (!resp.ok) {
+      return {
+        ok: false, status: resp.status, ms,
+        error: 'HTTP ' + resp.status + (text ? ': ' + sanitizeProviderErrorText(text, row.api_key) : '')
+      };
+    }
+    let data = null;
+    try { data = JSON.parse(text); } catch { /* ignore */ }
+    const parsed = data ? extractOpenAiMessageContent(data) : { content: '', finish: '' };
+    const content = parsed.content || '';
+    return {
+      ok: !!content, status: resp.status, ms,
+      sample: sanitizeProviderErrorText(content, row.api_key).slice(0, 200),
+      error: content ? '' : 'Порожня відповідь моделі'
+    };
+  } catch (e) {
+    const ms = Date.now() - t0;
+    const aborted = e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')));
+    return {
+      ok: false, status: 0, ms,
+      error: aborted ? 'Таймаут 20 с' : sanitizeProviderErrorText((e && e.message) || 'Помилка мережі', row.api_key)
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function searchViaPool(env, query, numResults, ctx) {
   const now = Date.now();
   const allRows = await loadPoolRows(env);
@@ -3307,7 +4065,12 @@ async function autoSearchRefine(env, baseBody, firstContent, ctx, opts = {}) {
   if (!searchText) return null;
   const followBody = buildSearchFollowupBody(baseBody, searchText, firstContent);
   let routed2;
-  try { routed2 = await routeLlm(env, followBody, undefined, ctx); } catch { return null; }
+  try {
+    const routeFn = typeof opts.route === 'function'
+      ? opts.route
+      : ((e, b) => routeLlm(e, b, undefined, ctx));
+    routed2 = await routeFn(env, followBody);
+  } catch { return null; }
   if (!routed2 || routed2.error || !routed2.content || !extractFirstJsonObject(routed2.content)) return null;
   return { content: routed2.content, routed: routed2, query, count: Array.isArray(found.data.results) ? found.data.results.length : 0 };
 }
@@ -6261,7 +7024,7 @@ var state = {
   answers: { page: 1, kind: 'answers', search: '', status: 'all', platform: 'all', mode: '', version: '', eventType: '', data: null },
   releases: { data: null, form: null, file: null, inspect: null, saving: false, presetManage: false },
   restrictions: { data: null, blockForm: null, gateForm: null, saving: false },
-  promos: { data: null, lastCreated: [] },
+  promos: { data: null, lastCreated: [], editingProviderId: 0 },
   archive: null,
   modal: null,
   modalSeq: 0
@@ -6274,7 +7037,7 @@ var SUBS = {
   answers: 'Журнал відповідей і подій',
   releases: 'Завантаження APK і роздача оновлень у застосунку',
   restrictions: 'Блокування версій, тексти й загальні обмеження',
-  promos: 'Одноразові коди преміуму (серверні відповіді на 30 днів)',
+  promos: 'Промокоди, серверні провайдери, денні ліміти й статистика преміуму',
   archive: 'Збережені дані, знімки, експорт і безпека'
 };
 
@@ -7581,6 +8344,10 @@ function paintPromos(){
   var st = d.stats || {};
   var codes = d.codes || [];
   var ents = d.entitlements || [];
+  var providers = d.providers || [];
+  var settings = d.settings || {};
+  var usage = d.usage || {};
+  var ut = usage.totals || {};
   var html = '<div class="stack">';
   if(pm.lastCreated && pm.lastCreated.length){
     html += '<div class="card" style="border-color:rgba(52,211,153,.4)"><div class="section-head"><div><h2>Щойно додані коди <span class="muted small">(' + pm.lastCreated.length + ')</span></h2><div class="hint">Скопіюйте або надішліть переможцям. Кожен код одноразовий.</div></div><div class="row"><button class="btn sm primary" id="pmCopyCreated">Копіювати всі</button><button class="btn sm ghost" id="pmDismissCreated">Сховати</button></div></div><textarea id="pmCreatedText" readonly style="min-height:110px">' + esc(pm.lastCreated.join('\n')) + '</textarea></div>';
@@ -7592,34 +8359,125 @@ function paintPromos(){
     kpi('Скасовані', numFmt(st.revoked || 0), 'не діють') +
     kpi('Активний преміум', numFmt(st.activePremium || 0), 'зараз діє') +
   '</div>';
+  html += '<div class="grid g5">' +
+    kpi('Запитів сьогодні', numFmt(st.requestsToday || 0), 'усього ' + numFmt(st.requestsTotal || 0)) +
+    kpi('Користувачів сьогодні', numFmt(st.activeUsersToday || 0), 'преміум-відповіді') +
+    kpi('Глобальний ліміт', (settings.globalDailyLimit > 0 ? numFmt(st.globalToday || 0) + ' / ' + numFmt(settings.globalDailyLimit) : 'без ліміту'), 'оновлюється опівночі за Києвом') +
+    kpi('Токенів усього', numFmt(st.tokensTotal || 0), 'вхід + вихід') +
+    kpi('Помилок', numFmt(ut.errors || 0), 'успішних ' + numFmt(ut.success || 0)) +
+  '</div>';
 
+  /* ---- premium providers ---- */
+  html += '<div class="card"><div class="section-head"><div><h2>Провайдери преміум-маршруту <span class="muted small">(' + providers.length + ')</span></h2><div class="hint">OpenAI-сумісні API (base URL + модель + ключ). Перебираються за пріоритетом (менше = раніше); після помилок тимчасово ставляться на паузу.</div></div><div class="row"><button class="btn sm primary" id="pmAddProvider">Додати провайдера</button></div></div>';
+  if(!providers.length) html += '<div class="empty">Провайдерів ще немає — преміум працює через старий пул (якщо він увімкнений нижче)</div>';
+  else providers.forEach(function(p){
+    var now = Date.now();
+    var bits = [];
+    if(p.lastUsedTs) bits.push('останній раз ' + ago(p.lastUsedTs));
+    bits.push('OK: ' + numFmt(p.successCount || 0));
+    bits.push('помилок: ' + numFmt(p.errorCount || 0));
+    if(((p.tokensIn || 0) + (p.tokensOut || 0)) > 0) bits.push('токенів: ' + numFmt((p.tokensIn || 0) + (p.tokensOut || 0)));
+    html += '<div class="list-item"><div class="row between"><div style="min-width:0;flex:1">' +
+      '<b>' + esc(p.name || ('Провайдер #' + p.id)) + '</b> ' +
+      (p.enabled ? badge('увімкнено', 'ok') : badge('вимкнено', 'danger')) +
+      (p.vision ? ' ' + badge('vision', 'info') : ' ' + badge('без зображень', '')) +
+      ' ' + badge('пріоритет ' + (p.priority || 0), 'purple') +
+      (p.cooldownUntil > now ? ' ' + badge('пауза до ' + fmtClock(p.cooldownUntil), 'warn') : '') +
+      '<div class="small muted mono" style="margin-top:3px;overflow-wrap:anywhere">' + esc(p.baseUrl || '') + ' · ' + esc(p.model || '') + ' · ключ ' + esc(p.apiKeyMasked || '—') + '</div>' +
+      '<div class="small muted" style="margin-top:3px">' + esc(bits.join(' · ')) + (p.lastOkTs ? ' · відповів ' + esc(ago(p.lastOkTs)) : '') + '</div>' +
+      (p.lastError ? '<div class="small" style="margin-top:3px;color:#fda4af;overflow-wrap:anywhere">Остання помилка: ' + esc(p.lastError) + '</div>' : '') +
+      '</div><div class="row" style="flex-wrap:wrap;justify-content:flex-end">' +
+      '<button class="btn sm" data-pm-prov-test="' + p.id + '">Перевірити</button>' +
+      '<button class="btn sm" data-pm-prov-edit="' + p.id + '">Редагувати</button>' +
+      '<button class="btn sm ghost" data-pm-prov-toggle="' + p.id + '">' + (p.enabled ? 'Вимкнути' : 'Увімкнути') + '</button>' +
+      '<button class="btn sm danger" data-pm-prov-del="' + p.id + '">Видалити</button>' +
+      '</div></div></div>';
+  });
+  html += '<hr class="sep"><div id="pmProviderForm"><h3 id="pmProvFormTitle">Новий провайдер</h3><div class="hint">Base URL має починатися з https://; можна вказувати як api.example.com/v1, так і повний шлях до /chat/completions.</div>';
+  html += '<div class="filters" style="margin-top:10px">' +
+    '<div class="field f3"><label>Назва</label><input type="text" id="pmProvName" placeholder="Напр. DeepSeek Pool" maxlength="80"></div>' +
+    '<div class="field f6"><label>Base URL (https)</label><input type="text" id="pmProvBase" placeholder="https://api.example.com/v1" maxlength="300"></div>' +
+    '<div class="field f3"><label>Модель</label><input type="text" id="pmProvModel" placeholder="deepseek-chat" maxlength="160"></div>' +
+    '<div class="field f6"><label>API-ключ</label><input type="password" id="pmProvKey" placeholder="sk-..." maxlength="500" autocomplete="off"></div>' +
+    '<div class="field f3"><label>Пріоритет (менше — раніше)</label><input type="number" id="pmProvPriority" min="0" max="10000" value="100"></div>' +
+  '</div>';
+  html += '<div class="row" style="margin-top:10px">' +
+    '<label class="check" style="flex:1"><input type="checkbox" id="pmProvVision" checked><span><b>Vision</b><span>модель приймає зображення (скріншоти)</span></span></label>' +
+    '<label class="check" style="flex:1"><input type="checkbox" id="pmProvEnabled" checked><span><b>Увімкнено</b><span>використовувати в ланцюжку</span></span></label>' +
+  '</div>';
+  html += '<div class="row" style="margin-top:10px"><button class="btn sm primary" id="pmProvSave">Зберегти провайдера</button><button class="btn sm ghost" id="pmProvReset">Очистити форму</button><span class="small muted">Ключ зберігається на сервері й у панелі показується лише замаскованим.</span></div>';
+  html += '</div></div>';
+
+  /* ---- settings + manual grant ---- */
   html += '<div class="grid g2">';
-  html += '<div class="card"><h2>Створити коди</h2><div class="hint">Згенерувати нові одноразові коди формату SOLVER-XXXX-XXXX-XXXX.</div>';
-  html += '<div class="filters" style="margin-top:10px"><div class="field f6"><label>Мітка (необовʼязково)</label><input type="text" id="pmGenLabel" placeholder="Напр. Telegram giveaway"></div><div class="field f3"><label>Кількість</label><input type="number" id="pmGenCount" min="1" max="100" value="10"></div><div class="field f3"><label>Днів</label><input type="number" id="pmGenDays" min="1" max="3650" value="30"></div></div>';
+  html += '<div class="card"><h2>Глобальні ліміти й запасний пул</h2><div class="hint">Денний ліміт запитів на весь преміум-маршрут (0 = без ліміту) і старий серверний пул як запасний варіант.</div>';
+  html += '<div class="filters" style="margin-top:10px"><div class="field f4"><label>Глобальний ліміт / день</label><input type="number" id="pmGlobalLimit" min="0" max="100000" value="' + (Number(settings.globalDailyLimit) || 0) + '"></div><div class="field f6"><label>Сьогодні використано</label><div style="padding:8px 0">' + numFmt(st.globalToday || 0) + (settings.globalDailyLimit > 0 ? ' / ' + numFmt(settings.globalDailyLimit) : ' · без ліміту') + '</div></div></div>';
+  html += '<label class="check" style="margin-top:10px"><input type="checkbox" id="pmLegacyFallback"' + (settings.legacyFallback !== false ? ' checked' : '') + '><span><b>Старий пул як запасний</b><span>Якщо кастомні провайдери не відповіли, пробувати ключі з llm_keys</span></span></label>';
+  html += '<div class="row" style="margin-top:10px"><button class="btn sm primary" id="pmSaveSettings">Зберегти налаштування</button></div></div>';
+  html += '<div class="card"><h2>Видати преміум вручну</h2><div class="hint">Без промокоду — для конкретного install_id (наприклад, переможцю вручну). Дні додаються до поточного терміну.</div>';
+  html += '<div class="filters" style="margin-top:10px"><div class="field f6"><label>install_id</label><input type="text" id="pmGrantInstall" placeholder="UUID встановлення" maxlength="80"></div><div class="field f3"><label>Днів</label><input type="number" id="pmGrantDays" min="1" max="3650" value="30"></div><div class="field f3"><label>Ліміт / день</label><input type="number" id="pmGrantLimit" min="0" max="100000" value="0"></div></div>';
+  html += '<div class="row" style="margin-top:10px"><button class="btn sm primary" id="pmGrant">Видати преміум</button></div></div>';
+  html += '</div>';
+
+  /* ---- create / import ---- */
+  html += '<div class="grid g2">';
+  html += '<div class="card"><h2>Створити коди</h2><div class="hint">Згенерувати нові одноразові коди формату SOLVER-XXXX-XXXX-XXXX. Ліміт 0 = без денного обмеження.</div>';
+  html += '<div class="filters" style="margin-top:10px"><div class="field f4"><label>Мітка (необовʼязково)</label><input type="text" id="pmGenLabel" placeholder="Напр. Telegram giveaway"></div><div class="field f2"><label>Кількість</label><input type="number" id="pmGenCount" min="1" max="100" value="10"></div><div class="field f3"><label>Днів</label><input type="number" id="pmGenDays" min="1" max="3650" value="30"></div><div class="field f3"><label>Ліміт / день</label><input type="number" id="pmGenLimit" min="0" max="100000" value="50"></div></div>';
   html += '<div class="row" style="margin-top:10px"><button class="btn sm primary" id="pmGenerate">Створити коди</button></div></div>';
 
   html += '<div class="card"><h2>Імпортувати свої коди</h2><div class="hint">Один код у рядку або через кому. Префікс SOLVER і дефіси додаються автоматично.</div>';
-  html += '<div class="filters" style="margin-top:10px"><div class="field f6"><label>Мітка</label><input type="text" id="pmImpLabel" placeholder="Напр. Ручні коди"></div><div class="field f3"><label>Днів</label><input type="number" id="pmImpDays" min="1" max="3650" value="30"></div></div>';
+  html += '<div class="filters" style="margin-top:10px"><div class="field f6"><label>Мітка</label><input type="text" id="pmImpLabel" placeholder="Напр. Ручні коди"></div><div class="field f3"><label>Днів</label><input type="number" id="pmImpDays" min="1" max="3650" value="30"></div><div class="field f3"><label>Ліміт / день</label><input type="number" id="pmImpLimit" min="0" max="100000" value="50"></div></div>';
   html += '<div class="field" style="margin-top:10px"><label>Коди</label><textarea id="pmImportText" placeholder="SOLVER-ABCD-EFGH-JKLM&#10;SOLVER-NPQR-STUV-WXYZ" style="min-height:78px"></textarea></div>';
   html += '<div class="row" style="margin-top:10px"><button class="btn sm" id="pmImport">Імпортувати</button></div></div>';
   html += '</div>';
 
+  /* ---- active entitlements ---- */
   html += '<div class="card"><div class="section-head"><div><h2>Активні преміуми <span class="muted small">(' + ents.length + ')</span></h2><div class="hint">Привʼязка до install_id пристрою. Завершення прибирає доступ одразу.</div></div></div>';
   if(!ents.length) html += '<div class="empty">Ще ніхто не активував преміум</div>';
   else ents.forEach(function(e){
     var left = promoDaysLeft(e.premiumUntil);
-    html += '<div class="list-item"><div class="row between"><div><b class="mono">' + esc(String(e.installId || '').slice(0, 18)) + '…</b> ' + (left > 0 ? badge('активний · ще ' + left + ' дн.', 'ok') : badge('завершився', '')) + '<div class="small muted" style="margin-top:3px">до ' + esc(fmtDate(e.premiumUntil)) + ' · джерело: ' + esc(e.source || 'promo') + (e.codeNorm ? ' · код ' + esc(promoDisplay(e.codeNorm)) : '') + '</div><div class="small muted mono">' + esc(e.installId || '') + '</div></div><div class="row" style="flex-wrap:nowrap"><button class="btn sm ghost" data-pm-copy="' + esc(e.installId || '') + '">Копіювати ID</button>' + (left > 0 ? '<button class="btn sm danger" data-pm-end="' + esc(e.installId || '') + '">Завершити</button>' : '') + '</div></div></div>';
+    var lim = e.dailyLimit > 0 ? (numFmt(e.usedToday || 0) + ' / ' + numFmt(e.dailyLimit) + ' за сьогодні') : (numFmt(e.usedToday || 0) + ' за сьогодні · без ліміту');
+    html += '<div class="list-item"><div class="row between"><div><b class="mono">' + esc(String(e.installId || '').slice(0, 18)) + '…</b> ' + (left > 0 ? badge('активний · ще ' + left + ' дн.', 'ok') : badge('завершився', '')) + '<div class="small muted" style="margin-top:3px">до ' + esc(fmtDate(e.premiumUntil)) + ' · джерело: ' + esc(e.source || 'promo') + (e.codeNorm ? ' · код ' + esc(promoDisplay(e.codeNorm)) : '') + ' · ' + esc(lim) + ' · усього ' + numFmt(e.requestsTotal || 0) + '</div><div class="small muted mono">' + esc(e.installId || '') + '</div></div><div class="row" style="flex-wrap:nowrap"><button class="btn sm ghost" data-pm-copy="' + esc(e.installId || '') + '">Копіювати ID</button>' + (left > 0 ? '<button class="btn sm danger" data-pm-end="' + esc(e.installId || '') + '">Завершити</button>' : '') + '</div></div></div>';
   });
   html += '</div>';
 
+  /* ---- usage ---- */
+  var daily = usage.daily || [];
+  var insts = usage.installs || [];
+  html += '<div class="card"><div class="section-head"><div><h2>Використання преміуму</h2><div class="hint">Серверні відповіді за київськими днями (останні 30 днів) і активність по встановленнях.</div></div></div>';
+  if(!daily.length && !insts.length) html += '<div class="empty">Ще не було преміум-запитів</div>';
+  else {
+    if(daily.length){
+      html += '<div class="table-wrap" style="margin-top:8px"><table class="table-compact"><thead><tr><th>День</th><th>Запитів</th><th>Успішно</th><th>Помилок</th><th>Токенів</th><th>Користувачів</th></tr></thead><tbody>';
+      daily.slice(0, 14).forEach(function(r){
+        html += '<tr><td class="mono">' + esc(r.day || '') + '</td><td>' + numFmt(r.requests) + '</td><td>' + numFmt(r.success) + '</td><td>' + numFmt(r.errors) + '</td><td>' + numFmt(r.tokens) + '</td><td>' + numFmt(r.users) + '</td></tr>';
+      });
+      html += '</tbody></table></div>';
+    }
+    if(insts.length){
+      html += '<h3 style="margin-top:14px">За встановленнями <span class="muted small">(' + insts.length + ')</span></h3><div class="table-wrap"><table class="table-compact"><thead><tr><th>Встановлення</th><th>Код</th><th>Сьогодні</th><th>Усього</th><th>Успішно / помилок</th><th>Токенів</th><th>Сер. час</th><th>Останній запит</th><th>Останній провайдер</th></tr></thead><tbody>';
+      insts.slice(0, 50).forEach(function(r){
+        var code = r.codeNorm ? promoDisplay(r.codeNorm) : '—';
+        var prov = (r.lastProvider || '') + (r.lastModel ? ' · ' + r.lastModel : '');
+        html += '<tr><td class="mono" title="' + esc(r.installId || '') + '">' + esc(String(r.installId || '').slice(0, 12)) + '…</td><td class="mono">' + esc(code) + '</td><td>' + numFmt(r.requestsToday) + '</td><td>' + numFmt(r.requests) + '</td><td>' + numFmt(r.success) + ' / ' + numFmt(r.errors) + '</td><td>' + numFmt(r.tokens) + '</td><td>' + esc(fmtDur(r.avgMs)) + '</td><td>' + esc(fmtDate(r.lastTs)) + '</td><td class="small">' + esc(prov || '—') + '</td></tr>';
+      });
+      html += '</tbody></table></div>';
+      if(insts.length > 50) html += '<div class="small muted" style="margin-top:6px">Показано перші 50 із ' + insts.length + '.</div>';
+    }
+  }
+  html += '</div>';
+
+  /* ---- codes ---- */
   var unusedCodes = codes.filter(function(c){ return !c.usedBy && !c.revoked; }).map(function(c){ return c.code; });
-  html += '<div class="card"><div class="section-head"><div><h2>Усі коди <span class="muted small">(' + codes.length + ')</span></h2><div class="hint">Нові зверху. Використаний код не можна активувати повторно.</div></div><div class="row"><button class="btn sm" id="pmCopyUnused"' + (unusedCodes.length ? '' : ' disabled') + '>Копіювати вільні (' + unusedCodes.length + ')</button></div></div>';
+  html += '<div class="card"><div class="section-head"><div><h2>Усі коди <span class="muted small">(' + codes.length + ')</span></h2><div class="hint">Нові зверху. Використаний код не можна активувати повторно. Ліміт змінюється кнопкою «Ліміт».</div></div><div class="row"><button class="btn sm" id="pmCopyUnused"' + (unusedCodes.length ? '' : ' disabled') + '>Копіювати вільні (' + unusedCodes.length + ')</button></div></div>';
   if(!codes.length) html += '<div class="empty">Кодів ще немає</div>';
   else {
     html += '<div class="stack" style="gap:8px">';
     codes.forEach(function(c){
       var status = c.revoked ? badge('скасовано', 'danger') : (c.usedBy ? badge('використано', 'info') : badge('вільний', 'ok'));
-      html += '<div class="list-item"' + (c.revoked || c.usedBy ? ' style="opacity:.82"' : '') + '><div class="row between"><div><b class="mono">' + esc(c.code) + '</b> ' + status + (c.label ? ' ' + badge(c.label, 'purple') : '') + '<div class="small muted" style="margin-top:3px">' + c.durationDays + ' дн. · створено ' + esc(fmtDate(c.createdAt)) + (c.usedAt ? ' · використано ' + esc(fmtDate(c.usedAt)) : '') + (c.usedBy ? ' · ID ' + esc(String(c.usedBy).slice(0, 14)) + '…' : '') + '</div></div><div class="row" style="flex-wrap:nowrap"><button class="btn sm ghost" data-pm-copy="' + esc(c.code) + '">Копіювати</button>' + (c.revoked ? '<button class="btn sm" data-pm-restore="' + c.id + '">Відновити</button>' : '<button class="btn sm danger" data-pm-revoke="' + c.id + '">Скасувати</button>') + '</div></div></div>';
+      var limitText = c.dailyLimit > 0 ? (c.dailyLimit + '/день') : 'без ліміту';
+      var todayText = (c.usedToday || 0) > 0 ? ' · сьогодні ' + numFmt(c.usedToday) : '';
+      html += '<div class="list-item"' + (c.revoked || c.usedBy ? ' style="opacity:.82"' : '') + '><div class="row between"><div><b class="mono">' + esc(c.code) + '</b> ' + status + (c.label ? ' ' + badge(c.label, 'purple') : '') + ((c.usedToday || 0) > 0 ? ' ' + badge('сьогодні ' + numFmt(c.usedToday), 'warn') : '') + '<div class="small muted" style="margin-top:3px">' + c.durationDays + ' дн. · ліміт ' + esc(limitText) + todayText + ' · створено ' + esc(fmtDate(c.createdAt)) + (c.usedAt ? ' · використано ' + esc(fmtDate(c.usedAt)) : '') + (c.usedBy ? ' · ID ' + esc(String(c.usedBy).slice(0, 14)) + '…' : '') + '</div></div><div class="row" style="flex-wrap:wrap;justify-content:flex-end"><button class="btn sm ghost" data-pm-copy="' + esc(c.code) + '">Копіювати</button><button class="btn sm" data-pm-limit="' + c.id + '" data-pm-limit-cur="' + (Number(c.dailyLimit) || 0) + '">Ліміт</button>' + (c.revoked ? '<button class="btn sm" data-pm-restore="' + c.id + '">Відновити</button>' : '<button class="btn sm danger" data-pm-revoke="' + c.id + '">Скасувати</button>') + '</div></div></div>';
     });
     html += '</div>';
     if(codes.length >= 1000) html += '<div class="small muted" style="margin-top:8px">Показано останні 1000 кодів.</div>';
@@ -7635,13 +8493,130 @@ function paintPromos(){
   if(dismissCreated) dismissCreated.addEventListener('click', function(){ state.promos.lastCreated = []; paintPromos(); });
   var copyUnused = $('#pmCopyUnused');
   if(copyUnused) copyUnused.addEventListener('click', function(){ copyText(unusedCodes.join('\n')); });
+
+  /* providers handlers */
+  function resetProviderForm(){
+    pm.editingProviderId = 0;
+    var t = $('#pmProvFormTitle'); if(t) t.textContent = 'Новий провайдер';
+    ['pmProvName','pmProvBase','pmProvModel','pmProvKey'].forEach(function(id){ var el = $('#' + id); if(el) el.value = ''; });
+    var pr = $('#pmProvPriority'); if(pr) pr.value = '100';
+    var v = $('#pmProvVision'); if(v) v.checked = true;
+    var en = $('#pmProvEnabled'); if(en) en.checked = true;
+    var k = $('#pmProvKey'); if(k) k.placeholder = 'sk-...';
+  }
+  var addProvBtn = $('#pmAddProvider');
+  if(addProvBtn) addProvBtn.addEventListener('click', function(){
+    resetProviderForm();
+    var box = $('#pmProviderForm'); if(box && box.scrollIntoView) box.scrollIntoView({behavior:'smooth', block:'center'});
+    var n = $('#pmProvName'); if(n) { try { n.focus(); } catch(e){} }
+  });
+  var provReset = $('#pmProvReset');
+  if(provReset) provReset.addEventListener('click', resetProviderForm);
+  $$('[data-pm-prov-edit]').forEach(function(b){ b.addEventListener('click', function(){
+    var id = Number(b.getAttribute('data-pm-prov-edit'));
+    var p = providers.filter(function(x){ return x.id === id; })[0]; if(!p) return;
+    pm.editingProviderId = id;
+    $('#pmProvName').value = p.name || '';
+    $('#pmProvBase').value = p.baseUrl || '';
+    $('#pmProvModel').value = p.model || '';
+    $('#pmProvKey').value = '';
+    $('#pmProvKey').placeholder = 'Порожньо — залишити поточний (' + (p.apiKeyMasked || '') + ')';
+    $('#pmProvPriority').value = String(p.priority == null ? 100 : p.priority);
+    $('#pmProvVision').checked = !!p.vision;
+    $('#pmProvEnabled').checked = !!p.enabled;
+    var t = $('#pmProvFormTitle'); if(t) t.textContent = 'Редагувати провайдера #' + p.id;
+    var box = $('#pmProviderForm'); if(box && box.scrollIntoView) box.scrollIntoView({behavior:'smooth', block:'center'});
+  }); });
+  var provSave = $('#pmProvSave');
+  if(provSave) provSave.addEventListener('click', function(){
+    var base = ($('#pmProvBase').value || '').trim();
+    var model = ($('#pmProvModel').value || '').trim();
+    if(!base){ toast('Вкажіть Base URL', 'err'); return; }
+    if(!model){ toast('Вкажіть ID моделі', 'err'); return; }
+    var prio = parseInt($('#pmProvPriority').value, 10);
+    if(!isFinite(prio) || prio < 0) prio = 100;
+    var payload = {
+      action: 'save_provider',
+      name: ($('#pmProvName').value || '').trim(),
+      baseUrl: base,
+      model: model,
+      apiKey: ($('#pmProvKey').value || '').trim(),
+      priority: prio,
+      vision: !!$('#pmProvVision').checked,
+      enabled: !!$('#pmProvEnabled').checked
+    };
+    if(pm.editingProviderId) payload.id = pm.editingProviderId;
+    provSave.disabled = true; provSave.textContent = 'Зберігаю…';
+    api('/api/admin/promos', { json: payload }).then(function(){
+      toast('Провайдера збережено', 'ok');
+      pm.editingProviderId = 0;
+      loadPromos();
+    }).catch(function(e){ provSave.disabled = false; provSave.textContent = 'Зберегти провайдера'; toast(e.message, 'err'); });
+  });
+  $$('[data-pm-prov-toggle]').forEach(function(b){ b.addEventListener('click', function(){
+    var id = Number(b.getAttribute('data-pm-prov-toggle'));
+    var p = providers.filter(function(x){ return x.id === id; })[0]; if(!p) return;
+    b.disabled = true;
+    api('/api/admin/promos', { json: { action: 'save_provider', id: id, enabled: !p.enabled } }).then(function(){
+      toast(p.enabled ? 'Провайдера вимкнено' : 'Провайдера увімкнено', 'ok');
+      loadPromos();
+    }).catch(function(e){ b.disabled = false; toast(e.message, 'err'); });
+  }); });
+  $$('[data-pm-prov-del]').forEach(function(b){ b.addEventListener('click', function(){
+    var id = Number(b.getAttribute('data-pm-prov-del'));
+    if(!confirm('Видалити цього провайдера разом із ключем?')) return;
+    b.disabled = true;
+    api('/api/admin/promos', { json: { action: 'delete_provider', id: id } }).then(function(){
+      toast('Провайдера видалено', 'ok');
+      if(pm.editingProviderId === id) pm.editingProviderId = 0;
+      loadPromos();
+    }).catch(function(e){ b.disabled = false; toast(e.message, 'err'); });
+  }); });
+  $$('[data-pm-prov-test]').forEach(function(b){ b.addEventListener('click', function(){
+    var id = Number(b.getAttribute('data-pm-prov-test'));
+    b.disabled = true; var old = b.textContent; b.textContent = 'Перевіряю…';
+    api('/api/admin/promos', { json: { action: 'test_provider', id: id } }).then(function(res){
+      if(res && res.ok) toast('Провайдер відповів за ' + (Number(res.ms) || 0) + ' мс', 'ok');
+      else toast('Помилка: ' + ((res && res.error) || 'немає відповіді'), 'err');
+      b.disabled = false; b.textContent = old;
+    }).catch(function(e){ b.disabled = false; b.textContent = old; toast(e.message, 'err'); });
+  }); });
+
+  /* settings handler */
+  var saveSettings = $('#pmSaveSettings');
+  if(saveSettings) saveSettings.addEventListener('click', function(){
+    var gl = parseInt($('#pmGlobalLimit').value, 10);
+    if(!isFinite(gl) || gl < 0) gl = 0;
+    saveSettings.disabled = true; saveSettings.textContent = 'Зберігаю…';
+    api('/api/admin/promos', { json: { action: 'set_settings', globalDailyLimit: gl, legacyFallback: !!$('#pmLegacyFallback').checked } }).then(function(){
+      toast('Налаштування збережено', 'ok');
+      loadPromos();
+    }).catch(function(e){ saveSettings.disabled = false; saveSettings.textContent = 'Зберегти налаштування'; toast(e.message, 'err'); });
+  });
+  var grantBtn = $('#pmGrant');
+  if(grantBtn) grantBtn.addEventListener('click', function(){
+    var iid = ($('#pmGrantInstall').value || '').trim();
+    if(iid.length < 6){ toast('Вкажіть install_id', 'err'); return; }
+    var gd = parseInt($('#pmGrantDays').value, 10) || 30;
+    var glmt = parseInt($('#pmGrantLimit').value, 10);
+    if(!isFinite(glmt) || glmt < 0) glmt = 0;
+    grantBtn.disabled = true; grantBtn.textContent = 'Видаю…';
+    api('/api/admin/promos', { json: { action: 'grant_premium', installId: iid, durationDays: gd, dailyLimit: glmt } }).then(function(){
+      toast('Преміум видано', 'ok');
+      loadPromos();
+    }).catch(function(e){ grantBtn.disabled = false; grantBtn.textContent = 'Видати преміум'; toast(e.message, 'err'); });
+  });
+
+  /* codes handlers */
   var genBtn = $('#pmGenerate');
   if(genBtn) genBtn.addEventListener('click', function(){
     var count = parseInt($('#pmGenCount').value, 10) || 10;
     var days = parseInt($('#pmGenDays').value, 10) || 30;
+    var lim = parseInt($('#pmGenLimit').value, 10);
+    if(!isFinite(lim) || lim < 0) lim = 0;
     var label = ($('#pmGenLabel').value || '').trim();
     genBtn.disabled = true; genBtn.textContent = 'Створюю…';
-    api('/api/admin/promos', { json: { action: 'generate', count: count, durationDays: days, label: label, source: 'admin' } }).then(function(res){
+    api('/api/admin/promos', { json: { action: 'generate', count: count, durationDays: days, dailyLimit: lim, label: label, source: 'admin' } }).then(function(res){
       state.promos.lastCreated = (res.created || []).map(function(c){ return c.code; });
       toast('Створено кодів: ' + state.promos.lastCreated.length, 'ok');
       loadPromos();
@@ -7652,9 +8627,11 @@ function paintPromos(){
     var text = $('#pmImportText').value || '';
     if(!text.trim()){ toast('Вставте один або кілька кодів', 'err'); return; }
     var days = parseInt($('#pmImpDays').value, 10) || 30;
+    var lim = parseInt($('#pmImpLimit').value, 10);
+    if(!isFinite(lim) || lim < 0) lim = 0;
     var label = ($('#pmImpLabel').value || '').trim();
     impBtn.disabled = true; impBtn.textContent = 'Імпортую…';
-    api('/api/admin/promos', { json: { action: 'import', codes: text, durationDays: days, label: label, source: 'import' } }).then(function(res){
+    api('/api/admin/promos', { json: { action: 'import', codes: text, durationDays: days, dailyLimit: lim, label: label, source: 'import' } }).then(function(res){
       state.promos.lastCreated = (res.created || []).map(function(c){ return c.code; });
       var msg = 'Додано: ' + state.promos.lastCreated.length;
       if(res.duplicates && res.duplicates.length) msg += ' · дублікатів: ' + res.duplicates.length;
@@ -7664,6 +8641,18 @@ function paintPromos(){
     }).catch(function(e){ impBtn.disabled = false; impBtn.textContent = 'Імпортувати'; toast(e.message, 'err'); });
   });
   $$('[data-pm-copy]').forEach(function(b){ b.addEventListener('click', function(){ copyText(b.getAttribute('data-pm-copy')); }); });
+  $$('[data-pm-limit]').forEach(function(b){ b.addEventListener('click', function(){
+    var id = Number(b.getAttribute('data-pm-limit'));
+    var cur = Number(b.getAttribute('data-pm-limit-cur')) || 0;
+    var raw = window.prompt('Денний ліміт запитів для цього коду (0 = без ліміту):', String(cur));
+    if(raw === null) return;
+    var lim = parseInt(raw, 10);
+    if(!isFinite(lim) || lim < 0) lim = 0;
+    api('/api/admin/promos', { json: { action: 'set_limit', id: id, dailyLimit: lim } }).then(function(){
+      toast(lim > 0 ? 'Ліміт встановлено: ' + lim + '/день' : 'Ліміт знято', 'ok');
+      loadPromos();
+    }).catch(function(e){ toast(e.message, 'err'); });
+  }); });
   $$('[data-pm-revoke]').forEach(function(b){ b.addEventListener('click', function(){
     if(!confirm('Скасувати цей промокод? Якщо він уже активований, преміум буде завершено.')) return;
     api('/api/admin/promos', { json: { action: 'revoke', id: Number(b.getAttribute('data-pm-revoke')) } }).then(function(res){
@@ -8284,7 +9273,9 @@ export default {
         'android'
       );
       if (gateBlock) return json({ error: { message: gateBlock.message, code: gateBlock.code } }, 403);
-      if (!(await isPremiumActiveFor(env, installId, Date.now()))) {
+      const nowSolve = Date.now();
+      const entitlement = await getPremiumEntitlement(env, installId);
+      if (!entitlement || entitlement.premiumUntil <= nowSolve) {
         return json({ error: { message: 'Доступ неактивний. Додайте свій API-ключ у Налаштуваннях → «Свій API-ключ».', code: 'premium_required' } }, 403);
       }
       if (!body || !Array.isArray(body.messages) || !body.messages.length) {
@@ -8293,10 +9284,36 @@ export default {
       if (body.messages.length > 40) {
         return json({ error: { message: 'too many messages', code: 'bad_request' } }, 400);
       }
+      let dailyLimit = entitlement.dailyLimit || 0;
+      if (entitlement.codeNorm) {
+        const promo = await getPromoByNorm(env, entitlement.codeNorm);
+        dailyLimit = promo ? (promo.dailyLimit || 0) : (entitlement.dailyLimit || 0);
+      }
+      const premiumSettings = await getPremiumSettings(env);
+      const usageDay = kyivDayKey(nowSolve);
+      const reservation = await reservePremiumUsage(env, {
+        installId,
+        codeNorm: entitlement.codeNorm || '',
+        day: usageDay,
+        limit: dailyLimit,
+        globalLimit: premiumSettings.globalDailyLimit,
+        now: nowSolve
+      });
+      if (!reservation.ok) {
+        const quotaMessage = reservation.reason === 'global_limit'
+          ? 'Сервіс тимчасово перевищив денний ліміт. Спробуйте завтра.'
+          : 'Ліміт запитів на сьогодні вичерпано. Спробуйте завтра.';
+        return json({ error: { message: quotaMessage, code: reservation.reason || 'daily_limit' } }, 403);
+      }
+      const solveStarted = Date.now();
       const promptBody = appendAndroidServerRules(body);
       let routed;
-      try { routed = await routeLlm(env, promptBody, undefined, ctx); } catch { routed = null; }
+      try { routed = await routePremiumLlm(env, promptBody, ctx, premiumSettings); } catch { routed = null; }
       if (!routed || routed.error || !routed.content) {
+        await recordPremiumUsageResult(env, {
+          installId, day: usageDay, ok: false, tokensIn: 0, tokensOut: 0,
+          durationMs: Date.now() - solveStarted, provider: '', model: '', now: Date.now()
+        });
         return json({ error: { message: (routed && routed.error) || 'Сервіс тимчасово недоступний. Спробуйте ще раз.', code: 'premium_unavailable' } }, 502);
       }
       let finalRouted = routed;
@@ -8304,7 +9321,9 @@ export default {
       let usage = routed.usage || {};
       let searched = false;
       try {
-        const refined = await autoSearchRefine(env, promptBody, routed.content, ctx, {});
+        const refined = await autoSearchRefine(env, promptBody, routed.content, ctx, {
+          route: (e, b) => routePremiumLlm(e, b, ctx, premiumSettings)
+        });
         if (refined && refined.routed) {
           finalRouted = refined.routed;
           rawContent = refined.content;
@@ -8327,6 +9346,14 @@ export default {
       const promptTokens = u.prompt_tokens || 0;
       const completionTokens = u.completion_tokens || 0;
       const totalTokens = u.total_tokens || (promptTokens + completionTokens);
+      await recordPremiumUsageResult(env, {
+        installId, day: usageDay, ok: true,
+        tokensIn: promptTokens, tokensOut: completionTokens,
+        durationMs: Date.now() - solveStarted,
+        provider: finalRouted.providerLabel || finalRouted.provider || '',
+        model: finalRouted.model || '',
+        now: Date.now()
+      });
       // Never expose provider/model/key details: premium answers look like a
       // plain OpenAI-compatible completion.
       return json({
@@ -8573,18 +9600,57 @@ export default {
       }
 
       if (path === '/api/admin/promos' && request.method === 'GET') {
-        const codes = await listPromoCodes(env);
         const now = Date.now();
-        const entitlements = (await listPremiumEntitlements(env)).map(e => ({ ...e, active: e.premiumUntil > now }));
+        const day = kyivDayKey(now);
+        const rawCodes = await listPromoCodes(env);
+        const rawEntitlements = await listPremiumEntitlements(env);
+        const providers = await listPremiumProviders(env);
+        const settings = await getPremiumSettings(env);
+        const usage = await loadPremiumUsageSummary(env, day);
+        const codeTodayMap = new Map(usage.codeToday.map(c => [c.codeNorm, c]));
+        const codes = rawCodes.map(c => {
+          const cu = codeTodayMap.get(c.codeNorm);
+          return { ...c, usedToday: cu ? cu.requests : 0, usersToday: cu ? cu.users : 0 };
+        });
+        const codeByNorm = new Map(codes.map(c => [c.codeNorm, c]));
+        const installUsage = new Map(usage.installs.map(i => [i.installId, i]));
+        const entitlements = [];
+        for (const e of rawEntitlements) {
+          let limit = e.dailyLimit || 0;
+          if (e.codeNorm) {
+            let promo = codeByNorm.get(e.codeNorm);
+            if (!promo) {
+              try { promo = await getPromoByNorm(env, e.codeNorm); } catch { promo = null; }
+            }
+            if (promo) limit = promo.dailyLimit || 0;
+          }
+          const u = installUsage.get(e.installId);
+          entitlements.push({
+            ...e,
+            active: e.premiumUntil > now,
+            dailyLimit: limit,
+            usedToday: u ? u.requestsToday : 0,
+            requestsTotal: u ? u.requests : 0
+          });
+        }
         return json({
           codes,
           entitlements,
+          providers,
+          settings,
+          usage,
           stats: {
             total: codes.length,
             unused: codes.filter(c => !c.usedBy && !c.revoked).length,
             used: codes.filter(c => !!c.usedBy && !c.revoked).length,
             revoked: codes.filter(c => c.revoked).length,
-            activePremium: entitlements.filter(e => e.active).length
+            activePremium: entitlements.filter(e => e.active).length,
+            requestsToday: usage.totals.requestsToday,
+            activeUsersToday: usage.totals.usersToday,
+            requestsTotal: usage.totals.requests,
+            tokensTotal: usage.totals.tokens,
+            globalToday: usage.totals.globalToday,
+            globalDailyLimit: settings.globalDailyLimit
           }
         });
       }
@@ -8594,6 +9660,7 @@ export default {
         try { body = await request.json(); } catch { return json({ error: 'invalid json' }, 400); }
         const action = str(body && body.action, 30);
         const days = promoDays(body && body.durationDays);
+        const dailyLimit = promoDailyLimit(body && body.dailyLimit);
         const label = str(body && body.label, 80).trim();
         const source = str(body && body.source, 40).trim() || (action === 'import' ? 'import' : 'admin');
         if (action === 'generate') {
@@ -8603,12 +9670,12 @@ export default {
           while (created.length < count && attempts < count * 5 + 20) {
             attempts++;
             const norm = randomPromoCodeNorm();
-            const res = await insertPromoCode(env, { norm, label, source, durationDays: days });
+            const res = await insertPromoCode(env, { norm, label, source, durationDays: days, dailyLimit });
             if (res && res.row) created.push(res.row);
           }
           if (!created.length) return json({ error: 'Не вдалося створити промокоди' }, 500);
-          await logAction(env, 'generate_promo_codes', created.length + ' шт.', (label ? label + ' · ' : '') + days + ' дн.');
-          return json({ ok: true, created, days });
+          await logAction(env, 'generate_promo_codes', created.length + ' шт.', (label ? label + ' · ' : '') + days + ' дн.' + (dailyLimit > 0 ? ' · ' + dailyLimit + '/день' : ''));
+          return json({ ok: true, created, days, dailyLimit });
         }
         if (action === 'import') {
           const raw = Array.isArray(body && body.codes)
@@ -8626,13 +9693,61 @@ export default {
             if (!norm) { invalid.push(str(t, 40)); continue; }
             if (seen.has(norm)) { duplicates.push(formatPromoCode(norm)); continue; }
             seen.add(norm);
-            const res = await insertPromoCode(env, { norm, label, source: source || 'import', durationDays: days });
+            const res = await insertPromoCode(env, { norm, label, source: source || 'import', durationDays: days, dailyLimit });
             if (res && res.row) created.push(res.row);
             else if (res && res.duplicate) duplicates.push(formatPromoCode(norm));
             else invalid.push(formatPromoCode(norm));
           }
-          await logAction(env, 'import_promo_codes', created.length + ' шт.', (label ? label + ' · ' : '') + days + ' дн. · дублікатів ' + duplicates.length);
-          return json({ ok: true, created, duplicates, invalid, days });
+          await logAction(env, 'import_promo_codes', created.length + ' шт.', (label ? label + ' · ' : '') + days + ' дн.' + (dailyLimit > 0 ? ' · ' + dailyLimit + '/день' : '') + ' · дублікатів ' + duplicates.length);
+          return json({ ok: true, created, duplicates, invalid, days, dailyLimit });
+        }
+        if (action === 'set_limit') {
+          const promo = await getPromoById(env, body && body.id);
+          if (!promo) return json({ error: 'Промокод не знайдено' }, 404);
+          const limit = promoDailyLimit(body && body.dailyLimit);
+          const ok = await setPromoDailyLimit(env, promo.id, limit);
+          if (!ok) return json({ error: 'Промокод не знайдено' }, 404);
+          await logAction(env, 'set_promo_limit', '#' + promo.id, formatPromoCode(promo.codeNorm) + ' · ' + (limit > 0 ? limit + '/день' : 'без ліміту'));
+          return json({ ok: true, id: promo.id, dailyLimit: limit });
+        }
+        if (action === 'save_provider') {
+          const res = await savePremiumProvider(env, body);
+          if (!res || res.error) return json({ error: (res && res.error) || 'Не вдалося зберегти провайдера' }, 400);
+          const p = res.provider;
+          await logAction(env, 'save_premium_provider', '#' + p.id, (p.name || p.model || '') + ' · ' + p.baseUrl + ' · ' + (p.enabled ? 'увімкнено' : 'вимкнено'));
+          return json({ ok: true, provider: p });
+        }
+        if (action === 'delete_provider') {
+          const id = parseInt(body && body.id, 10) || 0;
+          const p = await getPremiumProviderRow(env, id);
+          if (!p) return json({ error: 'Провайдера не знайдено' }, 404);
+          const ok = await deletePremiumProvider(env, id);
+          if (!ok) return json({ error: 'Провайдера не знайдено' }, 404);
+          await logAction(env, 'delete_premium_provider', '#' + id, str(p.name || p.model, 80));
+          return json({ ok: true });
+        }
+        if (action === 'test_provider') {
+          const p = await getPremiumProviderRow(env, body && body.id);
+          if (!p) return json({ error: 'Провайдера не знайдено' }, 404);
+          const result = await testPremiumProvider(env, p);
+          return json(result);
+        }
+        if (action === 'set_settings') {
+          const saved = await savePremiumSettings(env, {
+            globalDailyLimit: body && body.globalDailyLimit !== undefined ? body.globalDailyLimit : undefined,
+            legacyFallback: body && body.legacyFallback !== undefined ? body.legacyFallback : undefined
+          });
+          await logAction(env, 'set_premium_settings', 'global', 'ліміт/день: ' + (saved.globalDailyLimit || 0) + ' · старий пул: ' + (saved.legacyFallback ? 'так' : 'ні'));
+          return json({ ok: true, settings: saved });
+        }
+        if (action === 'grant_premium') {
+          const installId = str(body && (body.installId || body.install_id), 80).trim();
+          if (installId.length < 6) return json({ error: 'Вкажіть install_id' }, 400);
+          const grantDays = promoDays(body && (body.durationDays !== undefined ? body.durationDays : body.days));
+          const limit = promoDailyLimit(body && body.dailyLimit);
+          const granted = await grantPremiumDays(env, installId, grantDays, '', Date.now(), limit, 'admin');
+          await logAction(env, 'grant_premium', installId.slice(0, 12), grantDays + ' дн. · ' + (limit > 0 ? limit + '/день' : 'без ліміту'));
+          return json({ ok: true, premiumUntil: granted.premiumUntil, days: grantDays, dailyLimit: limit });
         }
         if (action === 'revoke' || action === 'restore') {
           const revoked = action === 'revoke';
