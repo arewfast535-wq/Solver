@@ -300,6 +300,7 @@ private fun HelperScreen() {
     var vibration by remember { mutableStateOf(SettingsStore.vibration) }
     var bubbleAlpha by remember { mutableStateOf(SettingsStore.bubbleAlpha) }
     var answerOutput by remember { mutableStateOf(SettingsStore.answerOutput) }
+    var answerCardSize by remember { mutableStateOf(SettingsStore.answerCardSize) }
 
     var hasOverlay by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var ignoringBattery by remember { mutableStateOf(isIgnoringBattery(context)) }
@@ -917,6 +918,11 @@ private fun HelperScreen() {
                         onAnswerOutput = {
                             answerOutput = it
                             SettingsStore.answerOutput = it
+                        },
+                        answerCardSize = answerCardSize,
+                        onAnswerCardSize = {
+                            answerCardSize = it
+                            SettingsStore.answerCardSize = it
                         },
                         showExplanation = showExplanation,
                         onShowExplanation = {
@@ -2141,6 +2147,8 @@ private fun SettingsScreen(
     onBubbleAlphaChange: (Float) -> Unit,
     answerOutput: String,
     onAnswerOutput: (String) -> Unit,
+    answerCardSize: String,
+    onAnswerCardSize: (String) -> Unit,
     showExplanation: Boolean,
     onShowExplanation: (Boolean) -> Unit,
     vibration: Boolean,
@@ -2292,6 +2300,26 @@ private fun SettingsScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PositionChip("Картка", answerOutput == "card") { onAnswerOutput("card") }
                 PositionChip("У кнопці", answerOutput == "button") { onAnswerOutput("button") }
+            }
+            if (answerOutput == "card") {
+                Text("Розмір вікна", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.body)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PositionChip("Мала", answerCardSize == AnswerCardMetrics.COMPACT) {
+                        onAnswerCardSize(AnswerCardMetrics.COMPACT)
+                    }
+                    PositionChip("Середня", answerCardSize == AnswerCardMetrics.NORMAL) {
+                        onAnswerCardSize(AnswerCardMetrics.NORMAL)
+                    }
+                    PositionChip("Велика", answerCardSize == AnswerCardMetrics.LARGE) {
+                        onAnswerCardSize(AnswerCardMetrics.LARGE)
+                    }
+                }
+                Text(
+                    "Мала картка майже не закриває питання й варіанти.",
+                    fontSize = 11.5.sp,
+                    lineHeight = 15.sp,
+                    color = p.muted
+                )
             }
             Text("Що показувати", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.body)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

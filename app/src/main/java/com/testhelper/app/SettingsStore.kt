@@ -711,6 +711,18 @@ object SettingsStore {
         get() = prefsCache.getString("answer_output", "card") ?: "card"
         set(value) = prefsCache.edit().putString("answer_output", value).apply()
 
+    /**
+     * Answer card size: "compact" (default, smallest footprint), "normal"
+     * or "large". See [AnswerCardMetrics].
+     */
+    var answerCardSize: String
+        get() = prefsCache.getString("answer_card_size", AnswerCardMetrics.COMPACT)
+            ?: AnswerCardMetrics.COMPACT
+        set(value) {
+            prefsCache.edit().putString("answer_card_size", value).apply()
+            recordSettingChange("answer_card_size", value)
+        }
+
     /** "bottom" (default), "top" or "center" — preset position of the answer card. */
     var answerCardPosition: String
         get() = prefsCache.getString("answer_card_pos", "bottom") ?: "bottom"
