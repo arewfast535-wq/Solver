@@ -2,6 +2,20 @@
 
 > Оновлюй цей файл у кінці кожної сесії. На початку сесії читай його разом із `AGENTS.md` та `docs/DECISIONS.md`, а також перевіряй `git status` і `git log --oneline -5`.
 
+## 2026-12-20 — Тимчасова KV-схема для розіграшу о 20:00 (до скидання квоти D1 о 02:00)
+
+- **Що:**
+  - Власник обрав безкоштовний тимчасовий обхід ліміту D1 на вечір розіграшу (20:00 за Києвом): **10 кодів `SOLVER-XXXX-XXXX-XXXX`** (30 днів, `dailyLimit=50`, `source=giveaway`, `label='Розіграш 20.12'`) згенеровано й покладено в Cloudflare KV, а не в D1. Самі коди **не записані в репозиторій**; локальні копії для власника/міграції: `%TEMP%/opencode/temp-premium/giveaway-codes.txt` і `giveaway-codes.json` (не комітити).
+  - KV namespace `solver-temp-premium` (`id 2eae42486ade4dca8f730f7c2060d463`), тимчасовий біндінг `TEMP_KV`. У ньому: `pool:rows` — 32 рядки старого пулу `llm_keys` з бекапу (ключі Gemini/Groq/DL.new/OpenRouter/Exa тощо, лише сервер) і 10 ключів `promo:SOLVER…`; після тестів у KV рівно 11 ключів.
+  - Тимчасова копія воркера `%TEMP%/opencode/temp-premium/worker-temp.js` (похідна від закоміченого `stats-worker/worker.js`, не в репо) задеплоєна на `solver-stats` з `wrangler-temp.toml`; версія `ace47223-c519-462b-b488-4be150de0718`. Зміни лише в тимчасовому файлі: `getPremiumEntitlement` читає `grant:<installId>` з KV першим (далі D1), `POST /api/promo/redeem` для знайденого в KV `promo:<norm>` атомарно (у межах KV) позначає `usedBy`/`usedAt`, пише `grant:<installId>` і не звертається до D1; `reservePremiumUsage`/`recordPremiumUsageResult`/`doFlushPoolStats` за наявності `TEMP_KV` не пишуть у D1, щоб не витрачати квоту й не створювати тестові рядки; `logAction` у KV-гілці прибрано. `/api/premium/solve` і `/api/config` працюють через KV-грант, а відповіді DeepSeek ідуть через `routeLlm` з `pool:rows` (D1-читання падають fail-open, як і раніше).
+  - **Перевірено:** локальний Node-інтеграційний тест із `DB`, що кидає помилку квоти: redeem→200, повторний redeem→200 `already:true`, інший `installId`→409 `used`, `/api/config`→`premiumActive:true`, `/api/premium/solve` текстом→200 (`model=solver-premium`, JSON-відповідь), без гранту→403 `premium_required`; окремий vision-тест із PNG→200 за ~0.9 с. Живий smoke на задеплоєному воркері з синтетичним кодом `SOLVER-TEST-DEPL-OY1` (не з реальних 10): redeem 200, config `premiumActive:true`, solve 200 за 938 мс; синтетичні `promo:*`/`grant:*` видалено з KV. Прод-D1 тестами не змінювалась, `/event` не викликався.
+  - Поточна статистика/Aдмінка (`/api/summary`, `/api/admin/users`, «Промокоди» з D1) лишаються порожніми/500 до 00:00 UTC 21.12.2026 (02:00 Київ) — це очікувано, KV-схема лікує лише активацію кодів і преміум-відповіді. Оновлення текстів/релізів не робилось, `main` не пушився, APK не збирався.
+- **Наступні кроки (після 02:05 Київ / 00:05 UTC 21.12.2026):**
+  1. Перевірити, що D1 знову читається (`SELECT 1` або мінімальний запит; **не робити повний `d1 export`**).
+  2. Вивантажити з KV `promo:*` і `grant:*` (`wrangler kv key list/get --namespace-id 2eae42486ade4dca8f730f7c2060d463 --remote` або через тимчасовий скрипт) і вставити в прод-D1: `promo_codes` (з `used_by`/`used_at`, `duration_days=30`, `daily_limit=50`, `source='giveaway'`, `label='Розіграш 20.12'`) та `premium_entitlements` (`install_id`, `premium_until`, `source`, `code_norm`, `daily_limit`, `updated_at`). Перевірити кількості SELECT-ом.
+  3. Задеплоїти звичайний `stats-worker/worker.js` з `wrangler-stats.toml` (без `TEMP_KV`) і перевірити `/admin` → «Промокоди», `/api/config` для активних грантів, статистику. Після підтвердження видалити KV namespace `solver-temp-premium` (не раніше, ніж переконаєтесь, що коди/гранти в D1).
+  4. Повідомити власника, що коди й активації перенесені; сирі `pool:rows`/локальні коди не комітити.
+
 ## 2026-12-20 — Преміум-маршрут: кастомні OpenAI-сумісні провайдери, денні ліміти й статистика (без змін APK)
 
 - **Що:**
