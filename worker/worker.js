@@ -1,14 +1,16 @@
 // Solver worker for the iOS Safari userscript.
 //
-// Solver answers only with the user's own API key: the userscript calls the
-// provider directly from the page. This worker is therefore a tiny backend
-// for anonymous statistics and access checks (kill switch / blocked versions)
-// and deliberately holds NO provider keys and no model pool.
+// Answers normally go straight from the page to the user's own provider API.
+// This worker is a tiny backend for anonymous statistics, access checks
+// (kill switch / blocked versions) and the stats-backend proxy used when an
+// install has a server-verified access entitlement. It holds NO provider
+// keys and no model pool.
 //
 // Deploy free on Cloudflare Workers. Bind the stats D1 database as DB to
 // record anonymous usage events (install / daily open). Optional:
 //   STATS_GATEWAY      service binding to solver-stats (preferred)
 //   STATS_GATEWAY_URL  fallback URL, e.g. https://solver-stats.<sub>.workers.dev
+//   GATEWAY_TOKEN      stats-backend token, forwarded as X-Stats-Token
 //   SOLVER_TOKEN       optional shared token; the script sends X-Solver-Token
 
 const CORS = {
@@ -165,6 +167,24 @@ function statsGatewayRequest(env, path, init) {
   return fetch(base + path, init);
 }
 
+async function statsBackendPost(env, path, payload) {
+  const headers = { 'Content-Type': 'application/json' };
+  const token = env.GATEWAY_TOKEN || env.STATS_TOKEN || '';
+  if (token) headers['X-Stats-Token'] = token;
+  const pending = statsGatewayRequest(env, path, {
+    method: 'POST',
+    headers: headers,
+    body: JSON.stringify(payload)
+  });
+  if (!pending) return { status: 502, text: '' };
+  try {
+    const resp = await pending;
+    return { status: resp.status, text: await resp.text() };
+  } catch (_) {
+    return { status: 502, text: '' };
+  }
+}
+
 async function gateDecision(env, url) {
   const installId = url.searchParams.get('installId') || url.searchParams.get('install_id') || '';
   const version = url.searchParams.get('version') || url.searchParams.get('vn') || '';
@@ -213,9 +233,48 @@ export default {
     const now = Date.now();
     if (!hitLimit(hits, ip, IP_RATE_LIMIT, now)) return json({ error: 'Too many requests, wait a minute' }, 429);
 
+    // Server-verified access (entitlement + daily/global limits) and one-time
+    // access-code redemption are handled by the stats backend. The stats token
+    // stays here on the server and never reaches the page.
+    const accessRoutes = {
+      '/promo/redeem': '/api/promo/redeem',
+      '/api/promo/redeem': '/api/promo/redeem',
+      '/premium/solve': '/api/premium/solve',
+      '/api/premium/solve': '/api/premium/solve'
+    };
+    if (accessRoutes[path]) {
+      let payload;
+      try {
+        payload = await request.json();
+      } catch {
+        return json({ error: 'Invalid JSON' }, 400);
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return json({ error: 'Invalid payload' }, 400);
+      }
+      const isPromo = accessRoutes[path] === '/api/promo/redeem';
+      if (isPromo) {
+        const promoInstall = String(payload.installId || payload.install_id || '').trim();
+        if (promoInstall && !hitLimit(installHits, promoInstall, INSTALL_RATE_LIMIT, now)) {
+          return json({ error: 'Забагато спроб. Спробуйте за хвилину.', code: 'rate_limited' }, 429);
+        }
+      }
+      // This worker only serves the iOS userscript; the stats backend uses the
+      // platform for version blocks in the redeem/solve gate checks.
+      const outbound = { ...payload, platform: 'ios' };
+      const upstream = await statsBackendPost(env, accessRoutes[path], outbound);
+      let data = null;
+      try { data = JSON.parse(upstream.text); } catch { data = null; }
+      if (data && typeof data === 'object') return json(data, upstream.status || 200);
+      const failStatus = upstream.status >= 400 ? upstream.status : 502;
+      return json(isPromo
+        ? { error: 'Сервіс тимчасово недоступний. Спробуйте пізніше.', code: 'unavailable' }
+        : { error: { message: 'Сервіс тимчасово недоступний. Спробуйте ще раз.', code: 'premium_unavailable' } }, failStatus);
+    }
+
     // The old pool gateway is closed: solving happens in the browser with the
     // user's own key. Old installed scripts get a clear update message.
-    if (path.endsWith('/solve')) {
+    if (path === '/solve') {
       return json({
         error: 'Solver тепер працює на вашому власному API-ключі. Оновіть скрипт Solver до версії 0.9.1 у Userscripts.',
         code: 'own_key_required',

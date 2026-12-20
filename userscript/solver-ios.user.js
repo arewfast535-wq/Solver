@@ -18,8 +18,8 @@
 (function () {
   'use strict';
 
-  // Адреса сервера Solver: тільки статистика й перевірка доступу.
-  // Відповіді йдуть напряму до API-провайдера з ключем користувача.
+  // Адреса сервера Solver: статистика, перевірка доступу й серверний доступ
+  // для активованих пристроїв. Звичайні відповіді йдуть напряму до API-провайдера.
   var WORKER_URL = 'https://solver-ios.arewfast535.workers.dev/solve';
   var WORKER_BASE = WORKER_URL.replace(/\/solve$/, '');
   // Токен доступу до сервера (якщо задано на сервері). Порожньо — без токена.
@@ -33,6 +33,24 @@
   // are stored and provider keys never leave the device.
   var STATS_EVENT_URL = WORKER_BASE + '/event';
   var GATE_URL = WORKER_BASE + '/config';
+  var PREMIUM_URL = WORKER_BASE + '/premium/solve';
+  var PROMO_URL = WORKER_BASE + '/promo/redeem';
+  var PREMIUM_KEY = 'solver_premium_until';
+
+  function premiumUntil() {
+    try { return parseInt(localStorage.getItem(PREMIUM_KEY) || '0', 10) || 0; } catch (e) { return 0; }
+  }
+  function setPremiumUntil(ms) {
+    var v = parseInt(ms, 10) || 0;
+    if (v < 0) v = 0;
+    try {
+      if (v > 0) localStorage.setItem(PREMIUM_KEY, String(v));
+      else localStorage.removeItem(PREMIUM_KEY);
+    } catch (e) {}
+  }
+  function premiumActive() {
+    return premiumUntil() > Date.now();
+  }
 
   function installId() {
     try {
@@ -599,12 +617,13 @@
     });
   }
 
-  // ---- Own API key (BYOK): all answers use the user's provider ----
+  // ---- Own API key (BYOK): answers normally use the user's provider ----
   // Ready presets: Gemini, Groq, OpenRouter. Each lists free models that work
   // for school screenshots and text questions, with short notes, detailed
   // descriptions, approximate daily limits and reset times. "custom" covers
-  // any other OpenAI-compatible API (base URL + model id + key). There is no
-  // server provider pool anymore.
+  // any other OpenAI-compatible API (base URL + model id + key). Own keys are
+  // always tried first; a server-verified access entitlement adds a silent
+  // server fallback through the worker when no own key answered.
   var DEFAULT_PROVIDER = 'gemini';
   var PRESETS = {
     gemini: {
@@ -730,9 +749,72 @@
     }
     return clean;
   }
+  function normalizeAccessCode(raw) {
+    return String(raw == null ? '' : raw).trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  }
+  // Access codes (SOLVER-XXXX-XXXX-XXXX) are pasted into the same field as a
+  // provider key. They are redeemed on the server and never stored as a key.
+  function looksLikeAccessCode(raw) {
+    var norm = normalizeAccessCode(raw);
+    return norm.length >= 6 && norm.indexOf('SOLVER') === 0;
+  }
+  function redeemAccessCode(raw) {
+    var norm = normalizeAccessCode(raw);
+    if (norm.length < 10) {
+      return Promise.resolve({ ok: false, message: 'Перевірте введені дані й спробуйте ще раз.' });
+    }
+    var headers = { 'Content-Type': 'application/json' };
+    if (SOLVER_TOKEN) headers['X-Solver-Token'] = SOLVER_TOKEN;
+    var opts = {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify({ installId: installId(), code: norm, vn: SCRIPT_VERSION })
+    };
+    var ctrl = null, tid = null;
+    try {
+      if (typeof AbortController !== 'undefined') {
+        ctrl = new AbortController();
+        opts.signal = ctrl.signal;
+        tid = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 30000);
+      }
+    } catch (e) {}
+    function done() { if (tid) { clearTimeout(tid); tid = null; } }
+    return fetch(PROMO_URL, opts).then(function (r) {
+      return r.text().then(function (t) { return { status: r.status, ok: r.ok, text: t }; });
+    }).then(function (res) {
+      done();
+      var j = null;
+      try { if (res.text && res.text.replace(/^\s+/, '').charAt(0) === '{') j = JSON.parse(res.text); } catch (e) {}
+      if (res.ok && j && j.ok) {
+        var until = parseInt(j.premiumUntil, 10) || 0;
+        if (until > 0) setPremiumUntil(until);
+        return {
+          ok: true,
+          premiumUntil: until,
+          already: !!j.already,
+          message: j.already ? 'Вітаємо! Доступ до Solver уже активовано.' : 'Вітаємо! Ви отримали доступ до Solver.'
+        };
+      }
+      var code = j && typeof j.code === 'string' ? j.code : '';
+      var serverMsg = j && typeof j.error === 'string' ? j.error : '';
+      var msg;
+      if (code === 'not_found' || code === 'invalid_code') msg = 'Перевірте введені дані й спробуйте ще раз.';
+      else if (code === 'used') msg = 'Це вже використано.';
+      else if (code === 'revoked') msg = 'Це скасовано.';
+      else if (code === 'install_required') msg = serverMsg || 'Не вдалося визначити встановлення. Перезапустіть сторінку.';
+      else if (code === 'rate_limited' || res.status === 429) msg = 'Забагато спроб. Спробуйте за хвилину.';
+      else if (res.status === 403 && serverMsg) msg = serverMsg;
+      else if (res.status === 401) msg = 'Сервіс тимчасово недоступний. Спробуйте пізніше.';
+      else msg = 'Не вдалося зберегти. Перевірте інтернет і спробуйте ще раз.';
+      return { ok: false, message: msg };
+    }, function () {
+      done();
+      return { ok: false, message: 'Немає з\'єднання із сервером. Перевірте інтернет і спробуйте ще раз.' };
+    });
+  }
   function addProviderKeys(prov, raw) {
     var parts = String(raw || '').split(/[\n,;]+/).map(function (s) { return s.trim(); })
-      .filter(function (s) { return s.length >= 8; });
+      .filter(function (s) { return s.length >= 8 && !looksLikeAccessCode(s); });
     if (!parts.length) return 0;
     var cur = providerKeys(prov);
     var added = 0;
@@ -1656,6 +1738,7 @@
 
   function resolveLetterToLabelJS(rawLetter, options, info, cyrillicContext) {
     var raw = String(rawLetter == null ? '' : rawLetter).trim()
+      .replace(/\s*\(\d+-й\)\s*$/i, '')
       .replace(/^[\s"'`(\[]+/, '').replace(/[\s"'`)\].:]+$/, '');
     if (!raw) return '';
     for (var i = 0; i < info.labels.length; i++) {
@@ -2030,6 +2113,46 @@
     return out;
   }
 
+  function answerFromContentVariants(rawVariants, optionTexts, question) {
+    var normalized = null;
+    for (var rv = 0; rv < rawVariants.length; rv++) {
+      var variant = rawVariants[rv];
+      if (!variant || !variant.trim()) continue;
+      var parsedVariant = parseModelJson(variant);
+      var normalizedVariant = parsedVariant ? normalizeAnswer(parsedVariant, optionTexts, question) : null;
+      if (normalizedVariant && (normalizedVariant.letter || normalizedVariant.text)) {
+        normalized = normalizedVariant;
+        break;
+      }
+    }
+    if (!normalized) {
+      // Custom OpenAI-compatible models sometimes answer with plain text
+      // (just "B", "2", or the typed answer) instead of JSON. Try this
+      // only after every field failed JSON parsing, so a short preamble
+      // in content cannot hide the real JSON answer in reasoning.
+      for (var pv = 0; pv < rawVariants.length; pv++) {
+        var plainVariant = rawVariants[pv];
+        if (!plainVariant || !plainVariant.trim()) continue;
+        var plain = plainVariant.trim().replace(/^```[a-z]*\s*/i, '').replace(/```$/i, '').trim()
+          .replace(/^["'`«»]+|["'`«»]+$/g, '').trim();
+        if (!plain || plain.length > 300 || /^[{[]/.test(plain) || /^null$/i.test(plain)) continue;
+        var plainNormalized = null;
+        if (/^[A-Za-zА-Яа-яІЇЄҐіїєґ0-9]$/.test(plain)) {
+          plainNormalized = normalizeAnswer({ letter: plain }, optionTexts, question);
+        }
+        if (!plainNormalized || (!plainNormalized.letter && !plainNormalized.text)) {
+          plainNormalized = normalizeAnswer({ text: plain }, optionTexts, question);
+        }
+        if (plainNormalized && (plainNormalized.letter || plainNormalized.text)) {
+          normalized = plainNormalized;
+          break;
+        }
+      }
+    }
+    if (!normalized || (!normalized.letter && !normalized.text)) throw new Error('empty provider answer');
+    return normalized;
+  }
+
   function requestProviderCandidate(cand, question, optionTexts, text, timeoutMs, searchContext) {
     var prov = cand.prov;
     var cfg = cand.cfg;
@@ -2122,43 +2245,7 @@
           rawVariants.push(contentText(msg.reasoning));
           rawVariants.push(contentText(choice.text));
         }
-        var normalized = null;
-        for (var rv = 0; rv < rawVariants.length; rv++) {
-          var variant = rawVariants[rv];
-          if (!variant || !variant.trim()) continue;
-          var parsedVariant = parseModelJson(variant);
-          var normalizedVariant = parsedVariant ? normalizeAnswer(parsedVariant, optionTexts, question) : null;
-          if (normalizedVariant && (normalizedVariant.letter || normalizedVariant.text)) {
-            normalized = normalizedVariant;
-            break;
-          }
-        }
-        if (!normalized) {
-          // Custom OpenAI-compatible models sometimes answer with plain text
-          // (just "B", "2", or the typed answer) instead of JSON. Try this
-          // only after every field failed JSON parsing, so a short preamble
-          // in content cannot hide the real JSON answer in reasoning.
-          for (var pv = 0; pv < rawVariants.length; pv++) {
-            var plainVariant = rawVariants[pv];
-            if (!plainVariant || !plainVariant.trim()) continue;
-            var plain = plainVariant.trim().replace(/^```[a-z]*\s*/i, '').replace(/```$/i, '').trim()
-              .replace(/^["'`«»]+|["'`«»]+$/g, '').trim();
-            if (!plain || plain.length > 300 || /^[{[]/.test(plain) || /^null$/i.test(plain)) continue;
-            var plainNormalized = null;
-            if (/^[A-Za-zА-Яа-яІЇЄҐіїєґ0-9]$/.test(plain)) {
-              plainNormalized = normalizeAnswer({ letter: plain }, optionTexts, question);
-            }
-            if (!plainNormalized || (!plainNormalized.letter && !plainNormalized.text)) {
-              plainNormalized = normalizeAnswer({ text: plain }, optionTexts, question);
-            }
-            if (plainNormalized && (plainNormalized.letter || plainNormalized.text)) {
-              normalized = plainNormalized;
-              break;
-            }
-          }
-        }
-        if (!normalized || (!normalized.letter && !normalized.text)) throw new Error('empty provider answer');
-        return normalized;
+        return answerFromContentVariants(rawVariants, optionTexts, question);
       });
     });
     return requestPromise.then(function (result) {
@@ -2170,22 +2257,107 @@
     });
   }
 
+  function premiumError(message, code) {
+    var e = new Error('premium ' + (code || 'error'));
+    e.premiumMessage = message;
+    e.premiumCode = code || '';
+    return e;
+  }
+
+  function requestPremiumCandidate(question, optionTexts, text, searchContext) {
+    var headers = { 'Content-Type': 'application/json' };
+    if (SOLVER_TOKEN) headers['X-Solver-Token'] = SOLVER_TOKEN;
+    var opts = {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify({
+        installId: installId(),
+        vn: SCRIPT_VERSION,
+        messages: buildMessages(question, optionTexts, text, searchContext)
+      })
+    };
+    var controller = null, timeoutId = null;
+    try {
+      if (typeof AbortController !== 'undefined') {
+        controller = new AbortController();
+        opts.signal = controller.signal;
+        timeoutId = setTimeout(function () { try { controller.abort(); } catch (e) {} }, 75000);
+      }
+    } catch (e) {}
+    function done() { if (timeoutId) { clearTimeout(timeoutId); timeoutId = null; } }
+    return fetch(PREMIUM_URL, opts).then(function (r) {
+      return r.text().then(function (t) { return { status: r.status, ok: r.ok, text: t }; });
+    }).then(function (res) {
+      done();
+      var j = null;
+      try { if (res.text && res.text.replace(/^\s+/, '').charAt(0) === '{') j = JSON.parse(res.text); } catch (e) {}
+      if (res.ok && j) {
+        var choice = (j.choices && j.choices[0]) || {};
+        var msg = choice.message || {};
+        var content = msg.content;
+        var contentText = '';
+        if (typeof content === 'string') contentText = content;
+        else if (Array.isArray(content)) {
+          contentText = content.map(function (p) {
+            return typeof p === 'string' ? p : (p && typeof p.text === 'string' ? p.text : '');
+          }).filter(Boolean).join('\n');
+        }
+        if (!contentText.trim()) throw premiumError('Модель не дала відповідь. Спробуйте ще раз.', 'empty');
+        try {
+          return answerFromContentVariants([contentText], optionTexts, question);
+        } catch (e) {
+          throw premiumError('Модель не дала відповідь. Спробуйте ще раз.', 'empty');
+        }
+      }
+      var errObj = j && j.error && typeof j.error === 'object' ? j.error : null;
+      var code = errObj && typeof errObj.code === 'string' ? errObj.code : '';
+      var serverMsg = errObj && typeof errObj.message === 'string' ? errObj.message : '';
+      if (res.status === 403 && code === 'premium_required') {
+        setPremiumUntil(0);
+        throw premiumError('Доступ неактивний. Додайте свій API-ключ у Налаштуваннях.', code);
+      }
+      if (res.status === 403 && serverMsg && serverMsg.length <= 240) throw premiumError(serverMsg, code);
+      if (res.status === 429) throw premiumError('Забагато запитів. Спробуйте трохи пізніше.', code);
+      throw premiumError('Сервіс тимчасово недоступний. Спробуйте ще раз.', code);
+    }, function (err) {
+      done();
+      var m = String((err && err.message) || '');
+      if (m === 'Failed to fetch' || m === 'Load failed' || m === 'NetworkError when attempting to fetch resource.' || (err && err.name === 'AbortError')) {
+        throw premiumError('Немає з\'єднання із сервером. Перевірте інтернет і спробуйте ще раз.', 'network');
+      }
+      throw premiumError('Сервіс тимчасово недоступний. Спробуйте ще раз.', 'error');
+    });
+  }
+
+  var lastAnswerViaPremium = false;
+
   function solveViaProvider(question, optionTexts, text, searchContext) {
     var candidates = buildProviderCandidates();
-    if (!candidates.length) return Promise.reject(new Error('provider incomplete'));
+    var canUsePremium = premiumActive();
+    if (!candidates.length && !canUsePremium) return Promise.reject(new Error('provider incomplete'));
     var idx = 0;
     var attempted = 0;
     var deadline = Date.now() + 90000;
+    function premiumFallback(ownError) {
+      if (!premiumActive()) return Promise.reject(ownError || new Error('provider incomplete'));
+      return requestPremiumCandidate(question, optionTexts, text, searchContext).then(function (ans) {
+        lastAnswerViaPremium = true;
+        return ans;
+      }, function (err) {
+        if (!candidates.length || !ownError) return Promise.reject(err);
+        return Promise.reject(ownError);
+      });
+    }
     function next() {
       while (idx < candidates.length) {
         if (attempted >= 36 || Date.now() > deadline) {
-          return Promise.reject(new Error('all models failed'));
+          return premiumFallback(new Error('all models failed'));
         }
         var cand = candidates[idx++];
         if (isPaused(cand.prov, cand.key, cand.cfg.model)) continue;
         var remainingMs = deadline - Date.now();
         if (remainingMs <= 500) {
-          return Promise.reject(new Error('all models failed'));
+          return premiumFallback(new Error('all models failed'));
         }
         attempted++;
         return requestProviderCandidate(cand, question, optionTexts, text, Math.min(75000, remainingMs), searchContext).then(function (ans) {
@@ -2204,12 +2376,16 @@
           return next();
         });
       }
-      return Promise.reject(new Error(attempted === 0 ? 'all paused' : 'all models failed'));
+      var ownError = candidates.length
+        ? new Error(attempted === 0 ? 'all paused' : 'all models failed')
+        : null;
+      return premiumFallback(ownError);
     }
     return next();
   }
 
   function providerErrorMessage(e, prov) {
+    if (e && e.premiumMessage) return e.premiumMessage;
     var m = String((e && e.message) || '');
     if (m === 'all models failed') {
       return 'Не вдалося отримати відповідь: усі доступні моделі зараз недоступні. Перевірте ключі в Налаштуваннях або спробуйте пізніше.';
@@ -2238,8 +2414,9 @@
     return 'Не вдалося отримати відповідь. Спробуйте ще раз';
   }
 
-  // iOS has no server-side solve anymore, so the kill switch / version block
-  // is checked through the small stats endpoint (fail-open on network errors).
+  // The kill switch / version block is checked through the stats endpoint;
+  // the same config response refreshes the local access expiry (fail-open on
+  // network errors, cached access is kept).
   var gatePromise = null;
   function ensureGate() {
     if (gatePromise) return gatePromise;
@@ -2257,6 +2434,7 @@
     gatePromise = fetch(url, opts).then(function (r) {
       return r.json().catch(function () { return {}; });
     }).then(function (j) {
+      if (j && typeof j.premiumUntil === 'number') setPremiumUntil(j.premiumUntil);
       return {
         blocked: !!(j && j.blocked),
         code: (j && j.code) || '',
@@ -2292,13 +2470,14 @@
 
   function solveNow() {
     if (busy) return;
-    if (!useDirectProvider()) {
+    if (!useDirectProvider() && !premiumActive()) {
       var panel = document.getElementById('solver-settings-panel');
       if (panel) setPanelOpen(panel, true);
       if (!ghostHideToast()) showToast('Спочатку додайте свій API-ключ у налаштуваннях', 4500, true);
       return;
     }
     var solveStartedMs = Date.now();
+    lastAnswerViaPremium = false;
     hideBlockedNotice();
     var options = extractOptions();
     var question = extractQuestion(options);
@@ -2383,7 +2562,7 @@
             durationMs: Date.now() - solveStartedMs,
             confidence: typeof ans.confidence === 'number' ? ans.confidence : 0,
             searchUsed: exaUsed,
-            keyIndex: providerCode(selectedProvider()),
+            keyIndex: lastAnswerViaPremium ? 75 : providerCode(selectedProvider()),
             question: String(question || '').slice(0, 400),
             answerText: String(ans.text || '').slice(0, 300),
             answerLetter: String(letter || '').slice(0, 40),
@@ -2401,7 +2580,7 @@
         statsAnswer('answer_error', {
           mode: 'IOS',
           durationMs: Date.now() - solveStartedMs,
-          keyIndex: providerCode(selectedProvider()),
+          keyIndex: lastAnswerViaPremium ? 75 : providerCode(selectedProvider()),
           error: errText.slice(0, 120)
         });
         revertPill();
@@ -2437,12 +2616,17 @@
     var storedKeys = providerKeys(prov);
     if (typed) {
       state.className = 'solver-key-state is-dirty';
-      text.textContent = 'Новий ключ — натисніть «Зберегти», щоб додати';
+      text.textContent = looksLikeAccessCode(typed)
+        ? 'Натисніть «Зберегти», щоб продовжити'
+        : 'Новий ключ — натисніть «Зберегти», щоб додати';
     } else if (storedKeys.length) {
       state.className = 'solver-key-state is-saved';
       text.textContent = storedKeys.length > 1
         ? ('Збережено ключів: ' + storedKeys.length + ' на цьому пристрої')
         : 'Ключ збережено на цьому пристрої';
+    } else if (premiumActive()) {
+      state.className = 'solver-key-state is-saved';
+      text.textContent = 'Доступ активовано на цьому пристрої';
     } else {
       state.className = 'solver-key-state is-empty';
       text.textContent = 'Ключ не вказано — без нього Solver не відповідатиме';
@@ -2455,6 +2639,8 @@
     var keyCount = providerKeys(prov).length;
     var hasKey = keyCount > 0;
     var directReady = hasKey && !!cfg.url && !!cfg.model;
+    var accessReady = premiumActive();
+    var ready = directReady || accessReady;
     var title = panel.querySelector('#solver-summary-title');
     var sub = panel.querySelector('#solver-summary-sub');
     var badge = panel.querySelector('#solver-summary-badge');
@@ -2466,18 +2652,20 @@
     if (sub) {
       if (directReady) {
         sub.textContent = (keyCount > 1 ? 'Ключів: ' + keyCount : 'Ключ додано') + ' · ' + parts.join(' · ');
+      } else if (accessReady) {
+        sub.textContent = 'Доступ активовано · ' + parts.join(' · ');
       } else {
         var why = !hasKey ? 'Додайте ключ' : 'Вкажіть модель';
         sub.textContent = why + ' · ' + parts.join(' · ');
       }
     }
     if (badge) {
-      badge.textContent = directReady ? 'Готово' : 'Ключ';
-      badge.className = 'solver-summary-badge ' + (directReady ? 'is-ready' : 'is-fallback');
+      badge.textContent = ready ? 'Готово' : 'Ключ';
+      badge.className = 'solver-summary-badge ' + (ready ? 'is-ready' : 'is-fallback');
     }
     if (box) {
-      box.classList.toggle('is-ready', directReady);
-      box.classList.toggle('is-fallback', !directReady);
+      box.classList.toggle('is-ready', ready);
+      box.classList.toggle('is-fallback', !ready);
     }
   }
 
@@ -3498,6 +3686,19 @@
         var modelInput = panel.querySelector('#solver-custom-model');
         var keyInput = panel.querySelector('#solver-or-key-input');
         keyVal = keyInput ? keyInput.value.trim() : '';
+        if (keyVal && looksLikeAccessCode(keyVal)) {
+          setPanelOpen(panel, false);
+          redeemAccessCode(keyVal).then(function (res) {
+            showToast(res.message, res.ok ? 4500 : 3800, !res.ok);
+            if (res.ok) {
+              var keyInpAfter = panel.querySelector('#solver-or-key-input');
+              if (keyInpAfter) keyInpAfter.value = '';
+              gatePromise = null;
+              refreshSettingsPanel(panel, prov);
+            }
+          });
+          return;
+        }
         if (keyVal) addedKeys = addProviderKeys(prov, keyVal);
         var exaInputEl = panel.querySelector('#solver-exa-key-input');
         exaVal = exaInputEl ? exaInputEl.value.trim() : '';

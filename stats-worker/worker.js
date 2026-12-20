@@ -9327,12 +9327,13 @@ export default {
       if (installId.length < 6) return json({ error: 'Не вдалося визначити встановлення. Перезапустіть застосунок.', code: 'install_required' }, 400);
       const norm = canonicalPromoNorm(body && body.code);
       if (!norm) return json({ error: 'Перевірте код і спробуйте ще раз.', code: 'invalid_code' }, 400);
+      const platform = normalizeBlockPlatform(body && body.platform) || 'android';
       const access = await loadAccessControl(env);
       const gateBlock = serverAccessBlock(
         access, installId,
         (body && (body.vc || body.versionCode)) || '',
         (body && (body.vn || body.versionName)) || '',
-        'android'
+        platform
       );
       if (gateBlock) return json({ error: gateBlock.message, code: gateBlock.code, blocked: true }, 403);
       const now = Date.now();
@@ -9371,12 +9372,13 @@ export default {
       if (installId.length < 6) {
         return json({ error: { message: 'Не вдалося визначити встановлення.', code: 'install_required' } }, 400);
       }
+      const platform = normalizeBlockPlatform(body && body.platform) || 'android';
       const access = await loadAccessControl(env);
       const gateBlock = serverAccessBlock(
         access, installId,
         (body && (body.versionCode || body.vc)) || request.headers.get('X-Solver-Version-Code') || '',
         (body && (body.versionName || body.vn)) || request.headers.get('X-Solver-App-Version') || '',
-        'android'
+        platform
       );
       if (gateBlock) return json({ error: { message: gateBlock.message, code: gateBlock.code } }, 403);
       const nowSolve = Date.now();
@@ -9425,7 +9427,9 @@ export default {
         return json({ error: { message: quotaMessage, code: reservation.reason || 'daily_limit' } }, 403);
       }
       const solveStarted = Date.now();
-      const promptBody = appendAndroidServerRules(body);
+      // The iOS userscript sends its own prompt and parses the raw model JSON;
+      // the Android-only prompt/normalizer stay on the Android path.
+      const promptBody = platform === 'ios' ? body : appendAndroidServerRules(body);
       let routed;
       try { routed = await routePremiumLlm(env, promptBody, ctx, premiumSettings); } catch { routed = null; }
       if (!routed || routed.error || !routed.content) {
@@ -9450,8 +9454,8 @@ export default {
           searched = true;
         }
       } catch { /* search refinement must never break solving */ }
-      let contentOut = normalizeAndroidLlmContent(rawContent);
-      if (searched) {
+      let contentOut = platform === 'ios' ? rawContent : normalizeAndroidLlmContent(rawContent);
+      if (searched && platform !== 'ios') {
         try {
           const o = JSON.parse(contentOut);
           if (o && typeof o === 'object') {
