@@ -684,6 +684,60 @@ function promoDailyLimit(v) {
   if (!isFinite(n) || n <= 0) return 0;
   return Math.min(100000, n);
 }
+function promoTotalLimit(v) {
+  const n = parseInt(v, 10);
+  if (!isFinite(n) || n <= 0) return 0;
+  return Math.min(1000000, n);
+}
+function parsePromoDailySchedule(raw) {
+  let items = [];
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else {
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s) return [];
+    if (s.charAt(0) === '[') {
+      try { items = JSON.parse(s); } catch { return []; }
+    } else {
+      for (const part of s.split(/[,\s;]+/)) {
+        if (!part) continue;
+        const m = /^(\d+)\s*[xх*:]\s*(\d+)$/i.exec(part);
+        if (!m) return [];
+        items.push({ limit: parseInt(m[1], 10), days: parseInt(m[2], 10) });
+      }
+    }
+  }
+  if (!Array.isArray(items)) return [];
+  const out = [];
+  for (const it of items) {
+    if (!it || typeof it !== 'object') continue;
+    const limit = promoDailyLimit(it.limit !== undefined ? it.limit : it.dailyLimit);
+    const days = Math.min(3650, Math.max(0, parseInt(it.days, 10) || 0));
+    if (limit > 0 && days > 0) out.push({ days, limit });
+  }
+  return out;
+}
+function formatPromoDailySchedule(raw) {
+  return parsePromoDailySchedule(raw).map(t => t.limit + 'x' + t.days).join(',');
+}
+function kyivDayIndex(fromMs, toMs) {
+  const a = Date.parse(kyivDayKey(fromMs) + 'T00:00:00Z');
+  const b = Date.parse(kyivDayKey(toMs) + 'T00:00:00Z');
+  if (!isFinite(a) || !isFinite(b)) return 0;
+  return Math.max(0, Math.floor((b - a) / 86400000));
+}
+function promoDailyLimitForDay(promo, now, activatedAt) {
+  const schedule = parsePromoDailySchedule(promo && promo.dailyLimitSchedule);
+  if (!schedule.length) return promoDailyLimit(promo && promo.dailyLimit);
+  const start = Number(activatedAt || (promo && promo.usedAt) || 0) || now;
+  const dayIdx = kyivDayIndex(start, now);
+  let acc = 0;
+  for (const tier of schedule) {
+    acc += tier.days;
+    if (dayIdx < acc) return tier.limit;
+  }
+  return schedule[schedule.length - 1].limit;
+}
 function mapPromoRow(r) {
   return {
     id: r.id,
@@ -693,6 +747,8 @@ function mapPromoRow(r) {
     source: r.source || '',
     durationDays: r.duration_days || PROMO_DEFAULT_DAYS,
     dailyLimit: r.daily_limit || 0,
+    dailyLimitSchedule: formatPromoDailySchedule(r.daily_limit_schedule),
+    totalLimit: promoTotalLimit(r.total_limit),
     createdAt: r.created_at || 0,
     usedBy: r.used_by || '',
     usedAt: r.used_at || 0,
@@ -706,6 +762,7 @@ function mapEntitlementRow(r) {
     source: r.source || '',
     codeNorm: r.code_norm || '',
     dailyLimit: r.daily_limit || 0,
+    usedTotal: r.used_total || 0,
     updatedAt: r.updated_at || 0
   };
 }
@@ -739,6 +796,8 @@ async function insertPromoCode(env, item) {
     source: str(item.source, 40) || 'admin',
     durationDays: promoDays(item.durationDays),
     dailyLimit: promoDailyLimit(item.dailyLimit),
+    dailyLimitSchedule: formatPromoDailySchedule(item.dailyLimitSchedule),
+    totalLimit: promoTotalLimit(item.totalLimit),
     createdAt: now,
     usedBy: '',
     usedAt: 0,
@@ -747,9 +806,9 @@ async function insertPromoCode(env, item) {
   if (env.DB) {
     try {
       const res = await env.DB.prepare(
-        'INSERT INTO promo_codes (code, code_norm, label, source, duration_days, daily_limit, created_at, used_by, used_at, revoked) ' +
-        'VALUES (?, ?, ?, ?, ?, ?, ?, \'\', 0, 0)'
-      ).bind(row.code, row.codeNorm, row.label, row.source, row.durationDays, row.dailyLimit, row.createdAt).run();
+        'INSERT INTO promo_codes (code, code_norm, label, source, duration_days, daily_limit, daily_limit_schedule, total_limit, created_at, used_by, used_at, revoked) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, \'\', 0, 0)'
+      ).bind(row.code, row.codeNorm, row.label, row.source, row.durationDays, row.dailyLimit, row.dailyLimitSchedule, row.totalLimit, row.createdAt).run();
       const newId = (res && res.meta && res.meta.last_row_id) || 0;
       if (newId) row.id = newId;
       return { row };
@@ -815,22 +874,28 @@ async function setPromoRevoked(env, id, revoked) {
   mem.revoked = !!revoked;
   return true;
 }
-async function setPromoDailyLimit(env, id, dailyLimit) {
+async function setPromoDailyLimit(env, id, dailyLimit, dailyLimitSchedule, totalLimit) {
   const pid = parseInt(id, 10) || 0;
   if (!pid) return false;
   const limit = promoDailyLimit(dailyLimit);
+  const schedule = formatPromoDailySchedule(dailyLimitSchedule);
+  const total = promoTotalLimit(totalLimit);
   if (env.DB) {
     try {
-      const res = await env.DB.prepare('UPDATE promo_codes SET daily_limit = ? WHERE id = ?').bind(limit, pid).run();
+      const res = await env.DB.prepare(
+        'UPDATE promo_codes SET daily_limit = ?, daily_limit_schedule = ?, total_limit = ? WHERE id = ?'
+      ).bind(limit, schedule, total, pid).run();
       const changes = (res && res.meta && typeof res.meta.changes === 'number') ? res.meta.changes : 0;
       const mem = memoryStore.promoCodes.find(c => c.id === pid);
-      if (mem) mem.dailyLimit = limit;
+      if (mem) { mem.dailyLimit = limit; mem.dailyLimitSchedule = schedule; mem.totalLimit = total; }
       return changes > 0;
     } catch { /* fall through */ }
   }
   const mem = memoryStore.promoCodes.find(c => c.id === pid);
   if (!mem) return false;
   mem.dailyLimit = limit;
+  mem.dailyLimitSchedule = schedule;
+  mem.totalLimit = total;
   return true;
 }
 async function getPremiumEntitlement(env, installId) {
@@ -839,7 +904,7 @@ async function getPremiumEntitlement(env, installId) {
   if (env.DB) {
     try {
       const row = await env.DB.prepare(
-        'SELECT install_id, premium_until, source, code_norm, daily_limit, updated_at FROM premium_entitlements WHERE install_id = ?'
+        'SELECT install_id, premium_until, source, code_norm, daily_limit, used_total, updated_at FROM premium_entitlements WHERE install_id = ?'
       ).bind(id).first();
       if (row) return mapEntitlementRow(row);
       const mem = memoryStore.premiumEntitlements.get(id);
@@ -862,13 +927,14 @@ async function grantPremiumDays(env, installId, days, codeNorm, now, dailyLimit,
     source: source || 'promo',
     codeNorm: codeNorm || '',
     dailyLimit: promoDailyLimit(dailyLimit),
+    usedTotal: 0,
     updatedAt: now
   };
   if (env.DB) {
     try {
       await env.DB.prepare(
-        'INSERT INTO premium_entitlements (install_id, premium_until, source, code_norm, daily_limit, updated_at) VALUES (?, ?, ?, ?, ?, ?) ' +
-        'ON CONFLICT(install_id) DO UPDATE SET premium_until = excluded.premium_until, source = excluded.source, code_norm = excluded.code_norm, daily_limit = excluded.daily_limit, updated_at = excluded.updated_at'
+        'INSERT INTO premium_entitlements (install_id, premium_until, source, code_norm, daily_limit, used_total, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?) ' +
+        'ON CONFLICT(install_id) DO UPDATE SET premium_until = excluded.premium_until, source = excluded.source, code_norm = excluded.code_norm, daily_limit = excluded.daily_limit, used_total = 0, updated_at = excluded.updated_at'
       ).bind(row.installId, row.premiumUntil, row.source, row.codeNorm, row.dailyLimit, row.updatedAt).run();
       memoryStore.premiumEntitlements.set(id, { ...row });
       return { premiumUntil, extended: prevUntil > now, previousUntil: prevUntil };
@@ -895,7 +961,7 @@ async function listPremiumEntitlements(env) {
   if (env.DB) {
     try {
       const { results } = await env.DB.prepare(
-        'SELECT install_id, premium_until, source, code_norm, daily_limit, updated_at FROM premium_entitlements ORDER BY premium_until DESC LIMIT 1000'
+        'SELECT install_id, premium_until, source, code_norm, daily_limit, used_total, updated_at FROM premium_entitlements ORDER BY premium_until DESC LIMIT 1000'
       ).all();
       return (results || []).map(mapEntitlementRow);
     } catch { /* fall through */ }
@@ -1181,6 +1247,7 @@ async function reservePremiumUsage(env, opts) {
   const now = (opts && opts.now) || Date.now();
   const limit = promoDailyLimit(opts && opts.limit);
   const globalLimit = promoDailyLimit(opts && opts.globalLimit);
+  const totalLimit = promoTotalLimit(opts && opts.totalLimit);
   if (env.DB) {
     try {
       await env.DB.prepare(
@@ -1218,10 +1285,29 @@ async function reservePremiumUsage(env, opts) {
         } catch { /* ignore rollback error */ }
         return { ok: false, reason: 'daily_limit', limit };
       }
-      return { ok: true, limit };
+      if (totalLimit > 0) {
+        const tres = await env.DB.prepare(
+          'UPDATE premium_entitlements SET used_total = used_total + 1 WHERE install_id = ? AND used_total < ?'
+        ).bind(installId, totalLimit).run();
+        const tchanges = (tres && tres.meta && typeof tres.meta.changes === 'number') ? tres.meta.changes : 0;
+        if (tchanges <= 0) {
+          try {
+            await env.DB.prepare(
+              'UPDATE premium_usage SET requests = CASE WHEN requests > 0 THEN requests - 1 ELSE 0 END WHERE install_id = ? AND day = ?'
+            ).bind(installId, day).run();
+          } catch { /* ignore rollback error */ }
+          try {
+            await env.DB.prepare(
+              'UPDATE premium_global_daily SET requests = CASE WHEN requests > 0 THEN requests - 1 ELSE 0 END, updated_at = ? WHERE day = ?'
+            ).bind(now, day).run();
+          } catch { /* ignore rollback error */ }
+          return { ok: false, reason: 'total_limit', limit: totalLimit };
+        }
+      }
+      return { ok: true, limit, totalLimit };
     } catch {
       // Never break premium answers because usage bookkeeping failed.
-      return { ok: true, skipped: true, limit };
+      return { ok: true, skipped: true, limit, totalLimit };
     }
   }
   const g = memoryStore.premiumGlobalDaily.get(day) || 0;
@@ -1230,6 +1316,9 @@ async function reservePremiumUsage(env, opts) {
   let u = memoryStore.premiumUsage.get(key);
   const used = u ? (u.requests || 0) : 0;
   if (limit > 0 && used >= limit) return { ok: false, reason: 'daily_limit', limit };
+  const ent = memoryStore.premiumEntitlements.get(installId);
+  const usedTotal = ent ? (ent.usedTotal || 0) : 0;
+  if (totalLimit > 0 && usedTotal >= totalLimit) return { ok: false, reason: 'total_limit', limit: totalLimit };
   if (!u) {
     u = {
       installId, day, codeNorm,
@@ -1243,7 +1332,8 @@ async function reservePremiumUsage(env, opts) {
   u.codeNorm = codeNorm;
   u.lastTs = now;
   memoryStore.premiumGlobalDaily.set(day, g + 1);
-  return { ok: true, limit };
+  if (totalLimit > 0 && ent) ent.usedTotal = usedTotal + 1;
+  return { ok: true, limit, totalLimit };
 }
 async function recordPremiumUsageResult(env, opts) {
   const installId = str(opts && opts.installId, 80);
@@ -8331,6 +8421,22 @@ function promoDaysLeft(until){
   if(ms <= 0) return 0;
   return Math.max(1, Math.ceil(ms / 86400000));
 }
+function promoLimitText(limit, schedule, totalLimit){
+  var bits = [];
+  var sched = String(schedule || '').trim();
+  if(sched){
+    bits.push(sched.split(',').map(function(part){
+      var m = /^(\d+)x(\d+)$/.exec(part.trim());
+      return m ? (m[1] + '/день×' + m[2] + 'д') : part.trim();
+    }).join(' → '));
+  } else if(Number(limit) > 0){
+    bits.push(Number(limit) + '/день');
+  } else {
+    bits.push('без денного ліміту');
+  }
+  if(Number(totalLimit) > 0) bits.push('всього до ' + Number(totalLimit));
+  return bits.join(' · ');
+}
 function loadPromos(){
   var seq = beginLoad('promos');
   return api('/api/admin/promos').then(function(d){
@@ -8436,7 +8542,7 @@ function paintPromos(){
   if(!ents.length) html += '<div class="empty">Ще ніхто не активував преміум</div>';
   else ents.forEach(function(e){
     var left = promoDaysLeft(e.premiumUntil);
-    var lim = e.dailyLimit > 0 ? (numFmt(e.usedToday || 0) + ' / ' + numFmt(e.dailyLimit) + ' за сьогодні') : (numFmt(e.usedToday || 0) + ' за сьогодні · без ліміту');
+    var lim = (e.dailyLimit > 0 ? (numFmt(e.usedToday || 0) + ' / ' + numFmt(e.dailyLimit) + ' за сьогодні') : (numFmt(e.usedToday || 0) + ' за сьогодні · без ліміту')) + (e.totalLimit > 0 ? (' · загальний ліміт ' + numFmt(e.totalLimit)) : '');
     html += '<div class="list-item"><div class="row between"><div><b class="mono">' + esc(String(e.installId || '').slice(0, 18)) + '…</b> ' + (left > 0 ? badge('активний · ще ' + left + ' дн.', 'ok') : badge('завершився', '')) + '<div class="small muted" style="margin-top:3px">до ' + esc(fmtDate(e.premiumUntil)) + ' · джерело: ' + esc(e.source || 'promo') + (e.codeNorm ? ' · код ' + esc(promoDisplay(e.codeNorm)) : '') + ' · ' + esc(lim) + ' · усього ' + numFmt(e.requestsTotal || 0) + '</div><div class="small muted mono">' + esc(e.installId || '') + '</div></div><div class="row" style="flex-wrap:nowrap"><button class="btn sm ghost" data-pm-copy="' + esc(e.installId || '') + '">Копіювати ID</button>' + (left > 0 ? '<button class="btn sm danger" data-pm-end="' + esc(e.installId || '') + '">Завершити</button>' : '') + '</div></div></div>';
   });
   html += '</div>';
@@ -8475,7 +8581,7 @@ function paintPromos(){
     html += '<div class="stack" style="gap:8px">';
     codes.forEach(function(c){
       var status = c.revoked ? badge('скасовано', 'danger') : (c.usedBy ? badge('використано', 'info') : badge('вільний', 'ok'));
-      var limitText = c.dailyLimit > 0 ? (c.dailyLimit + '/день') : 'без ліміту';
+      var limitText = promoLimitText(c.dailyLimit, c.dailyLimitSchedule, c.totalLimit);
       var todayText = (c.usedToday || 0) > 0 ? ' · сьогодні ' + numFmt(c.usedToday) : '';
       html += '<div class="list-item"' + (c.revoked || c.usedBy ? ' style="opacity:.82"' : '') + '><div class="row between"><div><b class="mono">' + esc(c.code) + '</b> ' + status + (c.label ? ' ' + badge(c.label, 'purple') : '') + ((c.usedToday || 0) > 0 ? ' ' + badge('сьогодні ' + numFmt(c.usedToday), 'warn') : '') + '<div class="small muted" style="margin-top:3px">' + c.durationDays + ' дн. · ліміт ' + esc(limitText) + todayText + ' · створено ' + esc(fmtDate(c.createdAt)) + (c.usedAt ? ' · використано ' + esc(fmtDate(c.usedAt)) : '') + (c.usedBy ? ' · ID ' + esc(String(c.usedBy).slice(0, 14)) + '…' : '') + '</div></div><div class="row" style="flex-wrap:wrap;justify-content:flex-end"><button class="btn sm ghost" data-pm-copy="' + esc(c.code) + '">Копіювати</button><button class="btn sm" data-pm-limit="' + c.id + '" data-pm-limit-cur="' + (Number(c.dailyLimit) || 0) + '">Ліміт</button>' + (c.revoked ? '<button class="btn sm" data-pm-restore="' + c.id + '">Відновити</button>' : '<button class="btn sm danger" data-pm-revoke="' + c.id + '">Скасувати</button>') + '</div></div></div>';
     });
@@ -9285,10 +9391,20 @@ export default {
         return json({ error: { message: 'too many messages', code: 'bad_request' } }, 400);
       }
       let dailyLimit = entitlement.dailyLimit || 0;
+      let totalLimit = promoTotalLimit(entitlement.totalLimit);
+      let promo = null;
       if (entitlement.codeNorm) {
-        const promo = await getPromoByNorm(env, entitlement.codeNorm);
-        dailyLimit = promo ? (promo.dailyLimit || 0) : (entitlement.dailyLimit || 0);
+        promo = await getPromoByNorm(env, entitlement.codeNorm);
       }
+      const limitSource = promo || {
+        dailyLimit: entitlement.dailyLimit || 0,
+        dailyLimitSchedule: entitlement.dailyLimitSchedule || '',
+        totalLimit: entitlement.totalLimit || 0,
+        usedAt: entitlement.updatedAt || 0
+      };
+      const activatedAt = (promo && promo.usedAt) || entitlement.updatedAt || nowSolve;
+      dailyLimit = promoDailyLimitForDay(limitSource, nowSolve, activatedAt);
+      totalLimit = promoTotalLimit(limitSource.totalLimit);
       const premiumSettings = await getPremiumSettings(env);
       const usageDay = kyivDayKey(nowSolve);
       const reservation = await reservePremiumUsage(env, {
@@ -9296,13 +9412,16 @@ export default {
         codeNorm: entitlement.codeNorm || '',
         day: usageDay,
         limit: dailyLimit,
+        totalLimit,
         globalLimit: premiumSettings.globalDailyLimit,
         now: nowSolve
       });
       if (!reservation.ok) {
         const quotaMessage = reservation.reason === 'global_limit'
           ? 'Сервіс тимчасово перевищив денний ліміт. Спробуйте завтра.'
-          : 'Ліміт запитів на сьогодні вичерпано. Спробуйте завтра.';
+          : (reservation.reason === 'total_limit'
+            ? 'Ліміт питань за цим ключем вичерпано.'
+            : 'Ліміт запитів на сьогодні вичерпано. Спробуйте завтра.');
         return json({ error: { message: quotaMessage, code: reservation.reason || 'daily_limit' } }, 403);
       }
       const solveStarted = Date.now();
@@ -9617,18 +9736,27 @@ export default {
         const entitlements = [];
         for (const e of rawEntitlements) {
           let limit = e.dailyLimit || 0;
+          let schedule = '';
+          let totalLimit = 0;
           if (e.codeNorm) {
             let promo = codeByNorm.get(e.codeNorm);
             if (!promo) {
               try { promo = await getPromoByNorm(env, e.codeNorm); } catch { promo = null; }
             }
-            if (promo) limit = promo.dailyLimit || 0;
+            if (promo) {
+              limit = promoDailyLimitForDay(promo, now, e.updatedAt || now);
+              schedule = promo.dailyLimitSchedule || '';
+              totalLimit = promoTotalLimit(promo.totalLimit);
+            }
           }
           const u = installUsage.get(e.installId);
           entitlements.push({
             ...e,
             active: e.premiumUntil > now,
             dailyLimit: limit,
+            dailyLimitSchedule: schedule,
+            totalLimit,
+            usedTotal: e.usedTotal || 0,
             usedToday: u ? u.requestsToday : 0,
             requestsTotal: u ? u.requests : 0
           });
@@ -9661,6 +9789,8 @@ export default {
         const action = str(body && body.action, 30);
         const days = promoDays(body && body.durationDays);
         const dailyLimit = promoDailyLimit(body && body.dailyLimit);
+        const dailyLimitSchedule = formatPromoDailySchedule(body && body.dailyLimitSchedule);
+        const totalLimit = promoTotalLimit(body && body.totalLimit);
         const label = str(body && body.label, 80).trim();
         const source = str(body && body.source, 40).trim() || (action === 'import' ? 'import' : 'admin');
         if (action === 'generate') {
@@ -9670,12 +9800,12 @@ export default {
           while (created.length < count && attempts < count * 5 + 20) {
             attempts++;
             const norm = randomPromoCodeNorm();
-            const res = await insertPromoCode(env, { norm, label, source, durationDays: days, dailyLimit });
+            const res = await insertPromoCode(env, { norm, label, source, durationDays: days, dailyLimit, dailyLimitSchedule, totalLimit });
             if (res && res.row) created.push(res.row);
           }
           if (!created.length) return json({ error: 'Не вдалося створити промокоди' }, 500);
-          await logAction(env, 'generate_promo_codes', created.length + ' шт.', (label ? label + ' · ' : '') + days + ' дн.' + (dailyLimit > 0 ? ' · ' + dailyLimit + '/день' : ''));
-          return json({ ok: true, created, days, dailyLimit });
+          await logAction(env, 'generate_promo_codes', created.length + ' шт.', (label ? label + ' · ' : '') + days + ' дн.' + (dailyLimitSchedule ? ' · графік ' + dailyLimitSchedule : (dailyLimit > 0 ? ' · ' + dailyLimit + '/день' : '')) + (totalLimit > 0 ? ' · всього ' + totalLimit : ''));
+          return json({ ok: true, created, days, dailyLimit, dailyLimitSchedule, totalLimit });
         }
         if (action === 'import') {
           const raw = Array.isArray(body && body.codes)
@@ -9693,22 +9823,29 @@ export default {
             if (!norm) { invalid.push(str(t, 40)); continue; }
             if (seen.has(norm)) { duplicates.push(formatPromoCode(norm)); continue; }
             seen.add(norm);
-            const res = await insertPromoCode(env, { norm, label, source: source || 'import', durationDays: days, dailyLimit });
+            const res = await insertPromoCode(env, { norm, label, source: source || 'import', durationDays: days, dailyLimit, dailyLimitSchedule, totalLimit });
             if (res && res.row) created.push(res.row);
             else if (res && res.duplicate) duplicates.push(formatPromoCode(norm));
             else invalid.push(formatPromoCode(norm));
           }
-          await logAction(env, 'import_promo_codes', created.length + ' шт.', (label ? label + ' · ' : '') + days + ' дн.' + (dailyLimit > 0 ? ' · ' + dailyLimit + '/день' : '') + ' · дублікатів ' + duplicates.length);
-          return json({ ok: true, created, duplicates, invalid, days, dailyLimit });
+          await logAction(env, 'import_promo_codes', created.length + ' шт.', (label ? label + ' · ' : '') + days + ' дн.' + (dailyLimitSchedule ? ' · графік ' + dailyLimitSchedule : (dailyLimit > 0 ? ' · ' + dailyLimit + '/день' : '')) + (totalLimit > 0 ? ' · всього ' + totalLimit : '') + ' · дублікатів ' + duplicates.length);
+          return json({ ok: true, created, duplicates, invalid, days, dailyLimit, dailyLimitSchedule, totalLimit });
         }
         if (action === 'set_limit') {
           const promo = await getPromoById(env, body && body.id);
           if (!promo) return json({ error: 'Промокод не знайдено' }, 404);
           const limit = promoDailyLimit(body && body.dailyLimit);
-          const ok = await setPromoDailyLimit(env, promo.id, limit);
+          const schedule = Object.prototype.hasOwnProperty.call(body || {}, 'dailyLimitSchedule')
+            ? formatPromoDailySchedule(body.dailyLimitSchedule)
+            : formatPromoDailySchedule(promo.dailyLimitSchedule);
+          const total = Object.prototype.hasOwnProperty.call(body || {}, 'totalLimit')
+            ? promoTotalLimit(body.totalLimit)
+            : promoTotalLimit(promo.totalLimit);
+          const ok = await setPromoDailyLimit(env, promo.id, limit, schedule, total);
           if (!ok) return json({ error: 'Промокод не знайдено' }, 404);
-          await logAction(env, 'set_promo_limit', '#' + promo.id, formatPromoCode(promo.codeNorm) + ' · ' + (limit > 0 ? limit + '/день' : 'без ліміту'));
-          return json({ ok: true, id: promo.id, dailyLimit: limit });
+          const termsText = schedule ? 'графік ' + schedule : (limit > 0 ? limit + '/день' : 'без ліміту');
+          await logAction(env, 'set_promo_limit', '#' + promo.id, formatPromoCode(promo.codeNorm) + ' · ' + termsText + (total > 0 ? ' · всього ' + total : ''));
+          return json({ ok: true, id: promo.id, dailyLimit: limit, dailyLimitSchedule: schedule, totalLimit: total });
         }
         if (action === 'save_provider') {
           const res = await savePremiumProvider(env, body);

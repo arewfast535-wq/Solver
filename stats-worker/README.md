@@ -44,8 +44,8 @@
    - для нової бази виконай `schema.sql`;
    - для існуючої бази виконай `migration.sql`, `migration2.sql`,
      `migration3.sql`, `migration4.sql`, **`migration5.sql`**,
-     **`migration6.sql`**, **`migration7.sql`**, **`migration8.sql`**, потім
-     **`migration9.sql`**.
+     **`migration6.sql`**, **`migration7.sql`**, **`migration8.sql`**,
+     **`migration9.sql`**, потім **`migration10.sql`**.
    **Міграції виконуй ДО деплою нового воркера.** `migration5.sql` нічого не
    видаляє: він створює таблиці релізів/пресетів/архіву й копіює старі дані
    в `archived_*`. `migration6.sql` (ідемпотентний, нічого не видаляє) додає
@@ -56,6 +56,9 @@
    і `premium_entitlements` та створює `premium_providers`,
    `premium_settings`, `premium_usage`, `premium_global_daily` — його
    `ALTER TABLE ... ADD COLUMN` одноразові, виконай файл один раз.
+   `migration10.sql` додає `daily_limit_schedule`/`total_limit` у
+   `promo_codes` і `used_total` у `premium_entitlements` (теж одноразові
+   `ALTER TABLE ... ADD COLUMN`).
 5. Повернись у Worker → **Settings → Bindings → Add → D1 database**: Variable
    name має бути рівно **`DB`**, обери базу, збережи.
 6. **Settings → Variables and Secrets → Add** (усі — як Secrets):
@@ -165,10 +168,16 @@ APK зберігається в D1 частинами base64 (`release_apk_chunk
   денний ліміт запитів на весь маршрут задається там само (0 = без ліміту).
 - **Денні ліміти:** ліміт коду зберігається в `promo_codes.daily_limit` і
   діє одразу (без перевипуску коду); для ручного гранту — в
-  `premium_entitlements.daily_limit`. Лічильник — на `install_id` за
+  `premium_entitlements.daily_limit`. Необов'язковий спадний графік
+  `promo_codes.daily_limit_schedule` (компактно, напр.
+  `"40x5,20x10,10x15"`) задає ліміт за київським днем від активації коду й має
+  пріоритет над `daily_limit`. Загальний ліміт за весь термін —
+  `promo_codes.total_limit` (0 = без нього), витрачені запити —
+  `premium_entitlements.used_total`. Лічильник — на `install_id` за
   київським календарним днем (`Europe/Kyiv`) у `premium_usage`; глобальний
-  лічильник — у `premium_global_daily`. Перевищення ліміту коду повертає
-  `403 {error:{code:"daily_limit", message}}`, глобального —
+  лічильник — у `premium_global_daily`. Перевищення денного ліміту коду
+  повертає `403 {error:{code:"daily_limit", message}}`, загального —
+  `403 {error:{code:"total_limit", message}}`, глобального —
   `403 {error:{code:"global_limit", message}}`; це не `premium_required`, тому
   застосунок не скидає локальний преміум, а показує спокійне повідомлення про
   ліміт. Перевірка ліміту атомарна в D1 (`WHERE requests < ?`), а резервування
@@ -246,7 +255,7 @@ JSON-версія огляду: `/api/summary?token=...` (alias `/api/admin/over
 використовуйте локальний воркер без прив'язки `DB` (пам'ять) або окрему
 локальну D1 (`wrangler dev --local --persist-to ...`). Справжні промокоди
 для розіграшу генеруйте в `/admin` → «Промокоди» лише після деплою й міграцій
-`migration6.sql`…`migration9.sql`. Кастомних провайдерів і ручні гранти
+`migration6.sql`…`migration10.sql`. Кастомних провайдерів і ручні гранти
 створюйте в прод-панелі лише за потреби реальних користувачів; для перевірок
 використовуйте локальний воркер із підміненим `fetch` (мок-провайдер). Див.
 `AGENTS.md`.
@@ -261,7 +270,8 @@ JSON-версія огляду: `/api/summary?token=...` (alias `/api/admin/over
 провайдерів, тому в офлайн-тестах підміняйте `fetch`). Для перевірки нової
 панелі «Промокоди» без мережі: створіть провайдера з `https://…`-URL,
 підмініть `fetch` і перевірте `test_provider`, генерацію кодів із
-`dailyLimit`, активацію коду, ліміт `daily_limit`/`global_limit`, статистику
+`dailyLimit`/`dailyLimitSchedule`/`totalLimit`, активацію коду, ліміти
+`daily_limit`/`total_limit`/`global_limit`, статистику
 у `GET /api/admin/promos` і відсутність сирого ключа у відповідях.
 Для перевірки SQL-шляхів і міграцій використовуйте окрему локальну D1:
 

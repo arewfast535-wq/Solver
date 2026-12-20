@@ -239,6 +239,8 @@ CREATE TABLE IF NOT EXISTS promo_codes (
   source TEXT DEFAULT '',
   duration_days INTEGER DEFAULT 30,
   daily_limit INTEGER DEFAULT 0,
+  daily_limit_schedule TEXT DEFAULT '',
+  total_limit INTEGER DEFAULT 0,
   created_at INTEGER NOT NULL,
   used_by TEXT DEFAULT '',
   used_at INTEGER DEFAULT 0,
@@ -255,6 +257,7 @@ CREATE TABLE IF NOT EXISTS premium_entitlements (
   source TEXT DEFAULT '',
   code_norm TEXT DEFAULT '',
   daily_limit INTEGER DEFAULT 0,
+  used_total INTEGER DEFAULT 0,
   updated_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_premium_entitlements_until ON premium_entitlements(premium_until);
