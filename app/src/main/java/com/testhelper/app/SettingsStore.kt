@@ -551,6 +551,18 @@ object SettingsStore {
         get() = prefsCache.getBoolean("theme_dark", false)
         set(value) = prefsCache.edit().putBoolean("theme_dark", value).apply()
 
+    /**
+     * Lightweight "liquid glass" visual style (translucent card fills, soft
+     * specular sheen and gradient rims). Purely visual; turning it off restores
+     * the standard solid surfaces everywhere without touching other settings.
+     */
+    var glassEffect: Boolean
+        get() = prefsCache.getBoolean("glass_effect", true)
+        set(value) {
+            prefsCache.edit().putBoolean("glass_effect", value).apply()
+            recordSettingChange("glass_effect", value.toString())
+        }
+
     /** True once first-run onboarding was finished/skipped (or migrated for old installs in init). */
     var onboardingCompleted: Boolean
         get() = prefsCache.getBoolean(OnboardingState.PREF_KEY, false)

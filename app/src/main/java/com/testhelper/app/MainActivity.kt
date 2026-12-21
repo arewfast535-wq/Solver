@@ -70,7 +70,6 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -154,6 +153,7 @@ private fun HelperScreen() {
     var guideMode by remember { mutableStateOf(GuideMode.ALL) }
     var onboardingDone by remember { mutableStateOf(SettingsStore.onboardingCompleted) }
     var themeMode by remember { mutableStateOf(SettingsStore.themeMode) }
+    var glassEnabled by remember { mutableStateOf(SettingsStore.glassEffect) }
     val systemDark = isSystemInDarkTheme()
     val (palette, dark) = resolveTheme(themeMode, systemDark)
     var answerDisplay by remember { mutableStateOf(SettingsStore.answerDisplay) }
@@ -435,7 +435,10 @@ private fun HelperScreen() {
         colorScheme = appColorScheme(palette, dark),
         typography = interTypography()
     ) {
-        CompositionLocalProvider(LocalPalette provides palette) {
+        CompositionLocalProvider(
+            LocalPalette provides palette,
+            LocalGlassEnabled provides glassEnabled
+        ) {
             updateInfo?.let { info ->
                 UpdateDialog(
                     info = info,
@@ -657,6 +660,11 @@ private fun HelperScreen() {
                                 AppScreen.SETTINGS -> SettingsScreen(
                                     themeMode = themeMode,
                                     onThemeMode = { setThemeMode(it) },
+                                    glassEnabled = glassEnabled,
+                                    onGlassEnabled = {
+                                        glassEnabled = it
+                                        SettingsStore.glassEffect = it
+                                    },
                                     bubbleDp = bubbleDp,
                                     onBubbleChange = {
                                         bubbleDp = it
@@ -1635,357 +1643,6 @@ private fun VideoScreen(
             color = p.muted
         )
         Spacer(Modifier.height(4.dp))
-    }
-}
-
-@Composable
-private fun SettingsScreen(
-    themeMode: String,
-    onThemeMode: (String) -> Unit,
-    bubbleDp: Float,
-    onBubbleChange: (Float) -> Unit,
-    bubbleAlpha: Float,
-    onBubbleAlphaChange: (Float) -> Unit,
-    answerOutput: String,
-    onAnswerOutput: (String) -> Unit,
-    answerCardSize: String,
-    onAnswerCardSize: (String) -> Unit,
-    showExplanation: Boolean,
-    onShowExplanation: (Boolean) -> Unit,
-    vibration: Boolean,
-    onVibration: (Boolean) -> Unit,
-    answerDisplay: String,
-    onAnswerDisplay: (String) -> Unit,
-    answerHoldSec: Int,
-    onAnswerHoldSec: (Int) -> Unit,
-    stealth: Boolean,
-    onStealth: (Boolean) -> Unit,
-    bubbleColor: Int,
-    onBubbleColor: (Int) -> Unit,
-    onOpenOwnKey: () -> Unit,
-    onOpenGuide: () -> Unit,
-    onOpenTelegram: () -> Unit,
-    onUpdateFound: (UpdateChecker.Info) -> Unit,
-    statsLaunches: Int,
-    statsAnswers: Int
-) {
-    val p = LocalPalette.current
-    val context = LocalContext.current
-    var updateChecking by remember { mutableStateOf(false) }
-    var updateCheckMessage by remember { mutableStateOf("") }
-    var bubbleExpanded by remember { mutableStateOf(false) }
-    var aboutExpanded by remember { mutableStateOf(false) }
-    val ownPreset = OwnProviders.byId(SettingsStore.ownProvider)
-    val ownCfg = SettingsStore.ownProviderConfig()
-    val ownKeyCount = SettingsStore.ownKeys(ownPreset.id).size
-    val ownSummary = if (ownCfg != null) {
-        ownPreset.label + " · " + ownCfg.model + (if (ownKeyCount > 1) " · ключів: $ownKeyCount" else "")
-    } else {
-        ownPreset.label + " · ключ не додано"
-    }
-    ScreenColumn {
-        ScreenHeader(title = "Налаштування")
-
-        SectionLabel("Підключення")
-        AppCard(padding = 0.dp, spacing = 0.dp) {
-            SettingsLinkRow(
-                badge = "API",
-                badgeFilled = true,
-                title = "API-ключ і модель",
-                subtitle = ownSummary,
-                subtitleWarning = ownCfg == null,
-                trailingPill = if (ownCfg != null) "Змінити" else "Додати",
-                onClick = onOpenOwnKey
-            )
-            HorizontalDivider(color = p.stroke, modifier = Modifier.padding(start = 72.dp))
-            SettingsLinkRow(
-                badge = "?",
-                badgeFilled = false,
-                title = "Як отримати ключ",
-                subtitle = "Покрокова інструкція для Gemini, Groq, OpenRouter",
-                subtitleWarning = false,
-                trailingPill = null,
-                onClick = onOpenGuide
-            )
-        }
-
-        SectionLabel("Відповідь на екрані")
-        AppCard(padding = 16.dp, spacing = 12.dp) {
-            SettingOptionGroup("Вивід відповіді") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ChoiceChip("Картка", answerOutput == "card") { onAnswerOutput("card") }
-                    ChoiceChip("У кнопці", answerOutput == "button") { onAnswerOutput("button") }
-                }
-            }
-            if (answerOutput == "card") {
-                SettingOptionGroup("Розмір вікна") {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ChoiceChip("Мала", answerCardSize == AnswerCardMetrics.COMPACT) {
-                            onAnswerCardSize(AnswerCardMetrics.COMPACT)
-                        }
-                        ChoiceChip("Середня", answerCardSize == AnswerCardMetrics.NORMAL) {
-                            onAnswerCardSize(AnswerCardMetrics.NORMAL)
-                        }
-                        ChoiceChip("Велика", answerCardSize == AnswerCardMetrics.LARGE) {
-                            onAnswerCardSize(AnswerCardMetrics.LARGE)
-                        }
-                    }
-                    Text(
-                        "Мала картка майже не закриває питання й варіанти.",
-                        fontSize = 11.5.sp,
-                        lineHeight = 15.sp,
-                        color = p.muted
-                    )
-                }
-            }
-            SettingOptionGroup("Що показувати") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ChoiceChip("Літера", answerDisplay == "letter") { onAnswerDisplay("letter") }
-                    ChoiceChip("Текст", answerDisplay == "text") { onAnswerDisplay("text") }
-                    ChoiceChip("Разом", answerDisplay == "both") { onAnswerDisplay("both") }
-                }
-            }
-            SettingOptionGroup("Тримати відповідь") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ChoiceChip("5 с", answerHoldSec == 5) { onAnswerHoldSec(5) }
-                    ChoiceChip("10 с", answerHoldSec == 10) { onAnswerHoldSec(10) }
-                    ChoiceChip("20 с", answerHoldSec == 20) { onAnswerHoldSec(20) }
-                    ChoiceChip("Завжди", answerHoldSec == 0) { onAnswerHoldSec(0) }
-                }
-            }
-        }
-
-        SectionLabel("Застосунок")
-        AppCard(padding = 16.dp) {
-            Text("Тема", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.body)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ChoiceChip("Світла", themeMode == "light") { onThemeMode("light") }
-                ChoiceChip("Темна", themeMode == "dark") { onThemeMode("dark") }
-                ChoiceChip("Системна", themeMode == "system") { onThemeMode("system") }
-            }
-            HorizontalDivider(color = p.stroke)
-            SettingToggle("Коротке пояснення", showExplanation, onShowExplanation)
-            HorizontalDivider(color = p.stroke)
-            SettingToggle("Вібрація", vibration, onVibration)
-            HorizontalDivider(color = p.stroke)
-            SettingToggle(
-                title = "Стелс-режим",
-                checked = stealth,
-                onChange = onStealth,
-                subtitle = "Приглушена кнопка й картка, без вібрації."
-            )
-        }
-
-        ExpandableCard(
-            title = "Кнопка на екрані",
-            subtitle = "Розмір, прозорість і колір",
-            expanded = bubbleExpanded,
-            onToggle = { bubbleExpanded = !bubbleExpanded }
-        ) {
-            SliderRow(title = "Розмір зірки", value = "${bubbleDp.toInt()} dp")
-            Slider(
-                value = bubbleDp,
-                onValueChange = onBubbleChange,
-                valueRange = 40f..76f,
-                steps = 8,
-                colors = sliderColors()
-            )
-            HorizontalDivider(color = p.stroke)
-            SliderRow(title = "Прозорість зірки", value = "${(bubbleAlpha * 100).toInt()}%")
-            Slider(
-                value = bubbleAlpha,
-                onValueChange = onBubbleAlphaChange,
-                valueRange = 0.25f..1f,
-                steps = 14,
-                colors = sliderColors()
-            )
-            HorizontalDivider(color = p.stroke)
-            Text("Колір зірки", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.muted)
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                val schemeColors = listOf(
-                    p.accentFill to "Тема",
-                    Color(0xFF6D5DF6) to "Фіолет",
-                    Color(0xFF4C6FE8) to "Синя",
-                    Color(0xFF1C7A66) to "Смарагд",
-                    Color(0xFFFFFFFF) to "Світла"
-                )
-                schemeColors.forEachIndexed { idx, entry ->
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Box(
-                            Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(entry.first)
-                                .border(
-                                    if (bubbleColor == idx) 2.dp else 1.dp,
-                                    if (bubbleColor == idx) p.accent else p.strokeStrong,
-                                    CircleShape
-                                )
-                                .clickable { onBubbleColor(idx) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (bubbleColor == idx) {
-                                Text(
-                                    "✓",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = when (idx) {
-                                        0 -> p.onAccent
-                                        4 -> Color(0xFF141821)
-                                        else -> Color.White
-                                    }
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(3.dp))
-                        Text(entry.second, fontSize = 10.sp, color = p.muted)
-                    }
-                }
-            }
-        }
-
-        ExpandableCard(
-            title = "Про застосунок",
-            subtitle = "Версія ${BuildConfig.VERSION_NAME}",
-            expanded = aboutExpanded,
-            onToggle = { aboutExpanded = !aboutExpanded }
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Запусків", fontSize = 13.5.sp, color = p.body, modifier = Modifier.weight(1f))
-                Text("$statsLaunches", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Відповідей отримано", fontSize = 13.5.sp, color = p.body, modifier = Modifier.weight(1f))
-                Text("$statsAnswers", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Версія застосунку", fontSize = 13.5.sp, color = p.body, modifier = Modifier.weight(1f))
-                Text(BuildConfig.VERSION_NAME, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
-            }
-            SecondaryButton(
-                text = if (updateChecking) "Перевіряю…" else "Перевірити оновлення",
-                onClick = {
-                    if (!updateChecking) {
-                        updateChecking = true
-                        updateCheckMessage = ""
-                        // Manual check bypasses the foreground schedule (with a
-                        // short tap cooldown + GitHub fallback limit inside).
-                        UpdateChecker.check(context, force = true) { result ->
-                            Handler(Looper.getMainLooper()).post {
-                                updateChecking = false
-                                when (result.status) {
-                                    UpdateChecker.Status.UPDATE_AVAILABLE -> {
-                                        val info = result.info
-                                        if (info != null) {
-                                            updateCheckMessage = "Доступна версія ${info.version}"
-                                            onUpdateFound(info)
-                                        }
-                                    }
-                                    UpdateChecker.Status.UP_TO_DATE ->
-                                        updateCheckMessage = "У вас остання версія"
-                                    UpdateChecker.Status.FAILED ->
-                                        updateCheckMessage = "Не вдалося перевірити. Перевірте інтернет."
-                                    UpdateChecker.Status.THROTTLED ->
-                                        updateCheckMessage = "Зачекайте кілька секунд і спробуйте ще раз."
-                                }
-                            }
-                        }
-                    }
-                },
-                enabled = !updateChecking
-            )
-            if (updateCheckMessage.isNotBlank()) {
-                Text(updateCheckMessage, fontSize = 12.sp, color = p.muted)
-            }
-            if (BuildConfig.TG_CHANNEL_URL.isNotBlank()) {
-                LinkButton("Наш Telegram-канал", onClick = onOpenTelegram, modifier = Modifier.align(Alignment.CenterHorizontally))
-            }
-        }
-
-        Spacer(Modifier.height(4.dp))
-    }
-}
-
-@Composable
-private fun SettingsLinkRow(
-    badge: String,
-    badgeFilled: Boolean,
-    title: String,
-    subtitle: String,
-    subtitleWarning: Boolean,
-    trailingPill: String?,
-    onClick: () -> Unit
-) {
-    val p = LocalPalette.current
-    val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-    val scale = rememberPressScale(interaction, true)
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .clickable(
-                interactionSource = interaction,
-                indication = androidx.compose.foundation.LocalIndication.current,
-                role = androidx.compose.ui.semantics.Role.Button,
-                onClick = onClick
-            )
-            .padding(horizontal = 16.dp, vertical = 13.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            Modifier
-                .size(42.dp)
-                .clip(RoundedCornerShape(13.dp))
-                .background(if (badgeFilled) Brush.linearGradient(listOf(p.accentFill, p.accent2)) else SolidColor(p.accentSoft))
-                .border(
-                    1.dp,
-                    if (badgeFilled) p.accentFill else p.accent.copy(alpha = 0.14f),
-                    RoundedCornerShape(13.dp)
-                ),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                badge,
-                fontSize = if (badge.length > 1) 11.sp else 17.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = if (badgeFilled) p.onAccent else p.accentDeep
-            )
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
-            Text(
-                subtitle,
-                fontSize = 12.sp,
-                lineHeight = 16.sp,
-                color = if (subtitleWarning) p.warning else p.muted
-            )
-        }
-        if (trailingPill != null) {
-            Spacer(Modifier.width(8.dp))
-            Box(
-                Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(p.accentSoft2)
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
-            ) {
-                Text(trailingPill, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.accentDeep)
-            }
-        }
-        Spacer(Modifier.width(6.dp))
-        Text("›", fontSize = 20.sp, color = p.faint)
-    }
-}
-
-@Composable
-private fun SettingOptionGroup(label: String, content: @Composable () -> Unit) {
-    val p = LocalPalette.current
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(label, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.muted)
-        content()
     }
 }
 

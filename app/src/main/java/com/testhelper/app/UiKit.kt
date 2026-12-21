@@ -261,6 +261,7 @@ internal val LogoBoxColor = Color(0xFF17171B)
 @Composable
 internal fun AppBackground() {
     val p = LocalPalette.current
+    val glass = LocalGlassEnabled.current
     Box(
         Modifier
             .fillMaxSize()
@@ -296,6 +297,40 @@ internal fun AppBackground() {
                     CircleShape
                 )
         )
+        if (glass) {
+            // Static aurora blobs behind translucent cards. No animation and
+            // no blur pass: just a couple of radial gradients for depth.
+            Box(
+                Modifier
+                    .size(320.dp)
+                    .align(Alignment.TopStart)
+                    .offset(x = (-150).dp, y = (-140).dp)
+                    .background(
+                        Brush.radialGradient(
+                            listOf(
+                                Color(0xFF7F8BFF).copy(alpha = if (p.isDark) 0.22f else 0.16f),
+                                Color.Transparent
+                            )
+                        ),
+                        CircleShape
+                    )
+            )
+            Box(
+                Modifier
+                    .size(300.dp)
+                    .align(Alignment.BottomEnd)
+                    .offset(x = 110.dp, y = 70.dp)
+                    .background(
+                        Brush.radialGradient(
+                            listOf(
+                                Color(0xFFA47CFF).copy(alpha = if (p.isDark) 0.20f else 0.14f),
+                                Color.Transparent
+                            )
+                        ),
+                        CircleShape
+                    )
+            )
+        }
     }
 }
 
@@ -372,6 +407,7 @@ internal fun AppCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val p = LocalPalette.current
+    val glass = LocalGlassEnabled.current
     val shape = RoundedCornerShape(24.dp)
     val interaction = remember { MutableInteractionSource() }
     val scale = rememberPressScale(interaction, onClick != null)
@@ -384,12 +420,19 @@ internal fun AppCard(
         .shadow(
             elevation = if (p.isDark) 0.dp else 12.dp,
             shape = shape,
-            ambientColor = Color(0xFF1C2050).copy(alpha = 0.06f),
-            spotColor = Color(0xFF1C2050).copy(alpha = 0.12f)
+            ambientColor = if (glass) p.accent.copy(alpha = 0.10f) else Color(0xFF1C2050).copy(alpha = 0.06f),
+            spotColor = if (glass) p.accent.copy(alpha = 0.18f) else Color(0xFF1C2050).copy(alpha = 0.12f)
         )
         .clip(shape)
-        .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
-        .border(1.dp, p.stroke, shape)
+        .then(
+            if (glass) {
+                Modifier.liquidGlass(24.dp, p)
+            } else {
+                Modifier
+                    .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
+                    .border(1.dp, p.stroke, shape)
+            }
+        )
     val clickable = if (onClick != null) {
         base.clickable(
             interactionSource = interaction,
@@ -479,6 +522,7 @@ internal fun SecondaryButton(
     icon: ImageVector? = null
 ) {
     val p = LocalPalette.current
+    val glass = LocalGlassEnabled.current
     val shape = RoundedCornerShape(16.dp)
     val interaction = remember { MutableInteractionSource() }
     val scale = rememberPressScale(interaction, enabled)
@@ -497,8 +541,15 @@ internal fun SecondaryButton(
                 spotColor = Color(0xFF1C2050).copy(alpha = 0.08f)
             )
             .clip(shape)
-            .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
-            .border(1.dp, if (enabled) p.strokeStrong else p.stroke, shape)
+            .then(
+                if (glass && enabled) {
+                    Modifier.liquidGlass(16.dp, p)
+                } else {
+                    Modifier
+                        .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
+                        .border(1.dp, if (enabled) p.strokeStrong else p.stroke, shape)
+                }
+            )
             .clickable(
                 interactionSource = interaction,
                 indication = LocalIndication.current,
@@ -604,6 +655,7 @@ internal fun HeroGhostButton(
     icon: ImageVector? = null
 ) {
     val p = LocalPalette.current
+    val glass = LocalGlassEnabled.current
     val shape = RoundedCornerShape(16.dp)
     val interaction = remember { MutableInteractionSource() }
     val scale = rememberPressScale(interaction, true)
@@ -616,8 +668,15 @@ internal fun HeroGhostButton(
                 scaleY = scale
             }
             .clip(shape)
-            .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
-            .border(1.dp, p.strokeStrong, shape)
+            .then(
+                if (glass) {
+                    Modifier.liquidGlass(16.dp, p)
+                } else {
+                    Modifier
+                        .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
+                        .border(1.dp, p.strokeStrong, shape)
+                }
+            )
             .clickable(
                 interactionSource = interaction,
                 indication = LocalIndication.current,
@@ -701,11 +760,17 @@ internal fun ChoiceChip(
     onClick: () -> Unit
 ) {
     val p = LocalPalette.current
+    val glass = LocalGlassEnabled.current
     val shape = RoundedCornerShape(50)
     val interaction = remember { MutableInteractionSource() }
     val scale = rememberPressScale(interaction, true)
     val bg by animateColorAsState(
-        targetValue = if (selected) p.accentSoft2 else p.soft,
+        targetValue = when {
+            selected && glass -> p.accentSoft2.copy(alpha = 0.88f)
+            selected -> p.accentSoft2
+            glass -> if (p.isDark) p.card.copy(alpha = 0.58f) else Color.White.copy(alpha = 0.58f)
+            else -> p.soft
+        },
         animationSpec = tween(180),
         label = "chipBg"
     )
@@ -727,7 +792,13 @@ internal fun ChoiceChip(
             }
             .clip(shape)
             .background(bg)
-            .border(1.dp, border, shape)
+            .then(
+                if (glass) {
+                    Modifier.liquidGlass(100.dp, p, selected = selected, drawBase = false)
+                } else {
+                    Modifier.border(1.dp, border, shape)
+                }
+            )
             .clickable(
                 interactionSource = interaction,
                 indication = LocalIndication.current,
@@ -757,11 +828,17 @@ internal fun SelectableCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val p = LocalPalette.current
+    val glass = LocalGlassEnabled.current
     val shape = RoundedCornerShape(20.dp)
     val interaction = remember { MutableInteractionSource() }
     val scale = rememberPressScale(interaction, true)
     val bg by animateColorAsState(
-        targetValue = if (selected) p.accentSoft2 else p.soft,
+        targetValue = when {
+            selected && glass -> p.accentSoft2.copy(alpha = 0.90f)
+            selected -> p.accentSoft2
+            glass -> if (p.isDark) p.card.copy(alpha = 0.58f) else Color.White.copy(alpha = 0.58f)
+            else -> p.soft
+        },
         animationSpec = tween(200),
         label = "tileBg"
     )
@@ -784,7 +861,13 @@ internal fun SelectableCard(
             )
             .clip(shape)
             .background(bg)
-            .border(if (selected) 1.5.dp else 1.dp, border, shape)
+            .then(
+                if (glass) {
+                    Modifier.liquidGlass(20.dp, p, selected = selected, drawBase = false)
+                } else {
+                    Modifier.border(if (selected) 1.5.dp else 1.dp, border, shape)
+                }
+            )
             .clickable(
                 interactionSource = interaction,
                 indication = LocalIndication.current,
@@ -828,6 +911,7 @@ internal fun SectionHeader(
 @Composable
 internal fun BackButton(onClick: () -> Unit) {
     val p = LocalPalette.current
+    val glass = LocalGlassEnabled.current
     val interaction = remember { MutableInteractionSource() }
     val scale = rememberPressScale(interaction, true)
     Box(
@@ -844,8 +928,15 @@ internal fun BackButton(onClick: () -> Unit) {
                 spotColor = Color(0xFF1C2050).copy(alpha = 0.10f)
             )
             .clip(CircleShape)
-            .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
-            .border(1.dp, p.stroke, CircleShape)
+            .then(
+                if (glass) {
+                    Modifier.liquidGlass(100.dp, p)
+                } else {
+                    Modifier
+                        .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
+                        .border(1.dp, p.stroke, CircleShape)
+                }
+            )
             .clickable(
                 interactionSource = interaction,
                 indication = LocalIndication.current,
@@ -956,6 +1047,7 @@ internal fun ExpandableCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val p = LocalPalette.current
+    val glass = LocalGlassEnabled.current
     val shape = RoundedCornerShape(24.dp)
     val rotation by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
@@ -968,12 +1060,19 @@ internal fun ExpandableCard(
             .shadow(
                 elevation = if (p.isDark) 0.dp else 12.dp,
                 shape = shape,
-                ambientColor = Color(0xFF1C2050).copy(alpha = 0.06f),
-                spotColor = Color(0xFF1C2050).copy(alpha = 0.12f)
+                ambientColor = if (glass) p.accent.copy(alpha = 0.10f) else Color(0xFF1C2050).copy(alpha = 0.06f),
+                spotColor = if (glass) p.accent.copy(alpha = 0.18f) else Color(0xFF1C2050).copy(alpha = 0.12f)
             )
             .clip(shape)
-            .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
-            .border(1.dp, p.stroke, shape)
+            .then(
+                if (glass) {
+                    Modifier.liquidGlass(24.dp, p)
+                } else {
+                    Modifier
+                        .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
+                        .border(1.dp, p.stroke, shape)
+                }
+            )
     ) {
         Row(
             Modifier

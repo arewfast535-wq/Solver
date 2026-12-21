@@ -97,6 +97,7 @@ object Telemetry {
                 .put("answer_display", SettingsStore.answerDisplay)
                 .put("answer_hold_sec", SettingsStore.answerHoldSec)
                 .put("theme_mode", SettingsStore.themeMode)
+                .put("glass_effect", SettingsStore.glassEffect)
                 .put("answer_lang", SettingsStore.answerLanguage)
                 .put("stealth_mode", SettingsStore.stealthMode)
                 .put("app_icon", SettingsStore.appIcon)
