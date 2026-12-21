@@ -74,6 +74,19 @@ private val exaGuideSteps = listOf(
     "Вставте ключ, натисніть «Зберегти ключ» і увімкніть «Використовувати Exa»."
 )
 
+private val onboardingExaGuideSteps = listOf(
+    "Відкрийте dashboard.exa.ai/api-keys і створіть ключ.",
+    "Скопіюйте ключ.",
+    "Поверніться в Solver, вставте ключ у поле «Ключ Exa» і натисніть «Підключити Exa»."
+)
+
+/**
+ * Which parts of the guide to show. Onboarding step 2/6 only needs the main
+ * provider key steps (Exa is not introduced yet), while step 3/6 shows only
+ * the Exa instructions. Settings/OwnKey keep the complete guide.
+ */
+internal enum class GuideMode { ALL, MAIN_KEY, EXA }
+
 @Composable
 private fun GuideStep(number: Int, text: String) {
     val p = LocalPalette.current
@@ -99,12 +112,15 @@ private fun GuideStep(number: Int, text: String) {
 }
 
 @Composable
-internal fun GuideScreen(onBack: () -> Unit) {
+internal fun GuideScreen(mode: GuideMode = GuideMode.ALL, onBack: () -> Unit) {
     val p = LocalPalette.current
     val context = LocalContext.current
     var provider by remember { mutableStateOf("gemini") }
     val preset = OwnProviders.byId(provider)
     val steps = providerSteps(provider) + commonGuideSteps
+    val showProviderGuide = mode != GuideMode.EXA
+    val showExaGuide = mode != GuideMode.MAIN_KEY
+    val exaSteps = if (mode == GuideMode.EXA) onboardingExaGuideSteps else exaGuideSteps
 
     fun openUrl(url: String) {
         runCatching {
@@ -116,10 +132,15 @@ internal fun GuideScreen(onBack: () -> Unit) {
     ScreenColumn {
         ScreenHeader(
             title = "Довідка",
-            subtitle = "Як отримати API-ключ і підключити його в Solver",
+            subtitle = if (mode == GuideMode.EXA) {
+                "Як отримати ключ Exa і підключити його в Solver"
+            } else {
+                "Як отримати API-ключ і підключити його в Solver"
+            },
             onBack = onBack
         )
 
+        if (showProviderGuide) {
         AppCard(padding = 16.dp, spacing = 12.dp) {
             Text("Провайдер", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.muted)
             OwnProviders.presets.chunked(2).forEach { rowItems ->
@@ -193,7 +214,9 @@ internal fun GuideScreen(onBack: () -> Unit) {
                 color = p.muted
             )
         }
+        }
 
+        if (showExaGuide) {
         AppCard(padding = 16.dp, spacing = 14.dp) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -218,13 +241,14 @@ internal fun GuideScreen(onBack: () -> Unit) {
                 lineHeight = 17.sp,
                 color = p.muted
             )
-            exaGuideSteps.forEachIndexed { index, text ->
+            exaSteps.forEachIndexed { index, text ->
                 GuideStep(number = index + 1, text = text)
             }
             SecondaryButton(
                 text = "Відкрити Exa",
                 onClick = { openUrl("https://dashboard.exa.ai/api-keys") }
             )
+        }
         }
 
         Spacer(Modifier.height(4.dp))

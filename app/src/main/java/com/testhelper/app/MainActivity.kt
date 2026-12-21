@@ -151,6 +151,7 @@ private fun HelperScreen() {
 
     var screen by remember { mutableStateOf(AppScreen.HOME) }
     var showGuide by remember { mutableStateOf(false) }
+    var guideMode by remember { mutableStateOf(GuideMode.ALL) }
     var onboardingDone by remember { mutableStateOf(SettingsStore.onboardingCompleted) }
     var themeMode by remember { mutableStateOf(SettingsStore.themeMode) }
     val systemDark = isSystemInDarkTheme()
@@ -422,6 +423,11 @@ private fun HelperScreen() {
         }
     }
 
+    fun openGuide(mode: GuideMode = GuideMode.ALL) {
+        guideMode = mode
+        showGuide = true
+    }
+
     val batteryOk = ignoringBattery || autostartAllowed
     val batteryTitle = if (isXiaomi) "Автозапуск і фон" else "Робота у фоні"
 
@@ -522,7 +528,8 @@ private fun HelperScreen() {
                     isSamsung = isSamsung,
                     onOpenOverlay = { openOverlaySettings(context) },
                     onBatteryClick = { showOemHint = true },
-                    onOpenGuide = { showGuide = true },
+                    onOpenGuide = { openGuide(GuideMode.MAIN_KEY) },
+                    onOpenExaGuide = { openGuide(GuideMode.EXA) },
                     onFinish = {
                         SettingsStore.onboardingCompleted = true
                         onboardingDone = true
@@ -645,7 +652,7 @@ private fun HelperScreen() {
                                 )
                                 AppScreen.OWN_KEY -> OwnKeyScreen(
                                     onBack = { screen = AppScreen.SETTINGS },
-                                    onOpenGuide = { showGuide = true }
+                                    onOpenGuide = { openGuide(GuideMode.ALL) }
                                 )
                                 AppScreen.SETTINGS -> SettingsScreen(
                                     themeMode = themeMode,
@@ -713,7 +720,7 @@ private fun HelperScreen() {
                                         )
                                     },
                                     onOpenOwnKey = { screen = AppScreen.OWN_KEY },
-                                    onOpenGuide = { showGuide = true },
+                                    onOpenGuide = { openGuide(GuideMode.ALL) },
                                     onOpenTelegram = { openTelegramChannel() },
                                     onUpdateFound = { updateInfo = it },
                                     statsLaunches = statsLaunches,
@@ -744,7 +751,7 @@ private fun HelperScreen() {
                             onClick = {}
                         )
                 ) {
-                    GuideScreen(onBack = { showGuide = false })
+                    GuideScreen(mode = guideMode, onBack = { showGuide = false })
                 }
             }
             }
@@ -1137,9 +1144,9 @@ private fun LaunchCard(
         else -> "ГОТОВО ДО ЗАПУСКУ"
     }
     val statusColor = when {
-        serviceOn -> Color(0xFF7DE2B8)
-        !hasAccess || !hasOverlay -> Color(0xFFFFC66B)
-        else -> Color(0xFFC4B5FD)
+        serviceOn -> p.success
+        !hasAccess || !hasOverlay -> p.warning
+        else -> p.accent
     }
     val title = when {
         serviceOn -> "Помічник працює"
@@ -1158,14 +1165,14 @@ private fun LaunchCard(
         Modifier
             .fillMaxWidth()
             .shadow(
-                elevation = if (p.isDark) 0.dp else 20.dp,
+                elevation = if (p.isDark) 0.dp else 12.dp,
                 shape = heroShape,
-                ambientColor = p.accent.copy(alpha = 0.20f),
-                spotColor = p.accent.copy(alpha = 0.32f)
+                ambientColor = p.accent.copy(alpha = 0.10f),
+                spotColor = p.accent.copy(alpha = 0.18f)
             )
             .clip(heroShape)
             .background(Brush.linearGradient(listOf(p.heroStart, p.heroEnd)))
-            .border(1.dp, Color.White.copy(alpha = 0.08f), heroShape)
+            .border(1.dp, p.strokeStrong.copy(alpha = if (p.isDark) 0.70f else 0.80f), heroShape)
     ) {
         Box(
             Modifier
@@ -1174,7 +1181,7 @@ private fun LaunchCard(
                 .offset(x = 90.dp, y = (-100).dp)
                 .background(
                     Brush.radialGradient(
-                        listOf(p.accent2.copy(alpha = 0.55f), Color.Transparent)
+                        listOf(p.accent2.copy(alpha = if (p.isDark) 0.20f else 0.14f), Color.Transparent)
                     ),
                     CircleShape
                 )
@@ -1186,7 +1193,7 @@ private fun LaunchCard(
                 .offset(x = (-80).dp, y = 80.dp)
                 .background(
                     Brush.radialGradient(
-                        listOf(p.accent.copy(alpha = 0.42f), Color.Transparent)
+                        listOf(p.accent.copy(alpha = if (p.isDark) 0.14f else 0.09f), Color.Transparent)
                     ),
                     CircleShape
                 )
@@ -1199,8 +1206,8 @@ private fun LaunchCard(
                 Row(
                     Modifier
                         .clip(RoundedCornerShape(50))
-                        .background(Color.White.copy(alpha = 0.10f))
-                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(50))
+                        .background(p.soft)
+                        .border(1.dp, p.stroke, RoundedCornerShape(50))
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -1216,7 +1223,7 @@ private fun LaunchCard(
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 0.8.sp,
-                        color = Color.White.copy(alpha = 0.88f)
+                        color = statusColor
                     )
                 }
                 Spacer(Modifier.weight(1f))
@@ -1224,11 +1231,11 @@ private fun LaunchCard(
                     Modifier
                         .size(34.dp)
                         .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.09f))
-                        .border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape),
+                        .background(p.accentSoft2)
+                        .border(1.dp, p.stroke, CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("✦", fontSize = 15.sp, color = Color.White.copy(alpha = 0.90f))
+                    Text("✦", fontSize = 15.sp, color = p.accent)
                 }
             }
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {

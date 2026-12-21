@@ -112,7 +112,9 @@ internal data class AppPalette(
     val heroStart: Color,
     val heroEnd: Color,
     val heroText: Color,
-    val heroSub: Color
+    val heroSub: Color,
+    val heroActionStart: Color,
+    val heroActionEnd: Color
 )
 
 internal val LightPalette = AppPalette(
@@ -142,10 +144,12 @@ internal val LightPalette = AppPalette(
     warningSoft = Color(0xFFFCF3E2),
     danger = Color(0xFFBE3944),
     dangerSoft = Color(0xFFFDECEF),
-    heroStart = Color(0xFF171A35),
-    heroEnd = Color(0xFF2C2F6E),
-    heroText = Color(0xFFFFFFFF),
-    heroSub = Color(0xFFC6CAF3)
+    heroStart = Color(0xFFFFFFFF),
+    heroEnd = Color(0xFFEEF0FF),
+    heroText = Color(0xFF121526),
+    heroSub = Color(0xFF575F80),
+    heroActionStart = Color(0xFF5558E8),
+    heroActionEnd = Color(0xFF7357E6)
 )
 
 internal val DarkPalette = AppPalette(
@@ -175,10 +179,12 @@ internal val DarkPalette = AppPalette(
     warningSoft = Color(0xFF2E2515),
     danger = Color(0xFFF28D95),
     dangerSoft = Color(0xFF341B22),
-    heroStart = Color(0xFF1A1E3D),
-    heroEnd = Color(0xFF2B2564),
-    heroText = Color(0xFFFFFFFF),
-    heroSub = Color(0xFFC2C7F0)
+    heroStart = Color(0xFF15192B),
+    heroEnd = Color(0xFF1D2244),
+    heroText = Color(0xFFF4F6FD),
+    heroSub = Color(0xFF9CA4C8),
+    heroActionStart = Color(0xFF5A5FEA),
+    heroActionEnd = Color(0xFF4E53D6)
 )
 
 internal val LocalPalette = compositionLocalOf { LightPalette }
@@ -525,7 +531,7 @@ internal fun SecondaryButton(
     }
 }
 
-/** Bright inverse button for the dark purple hero card. */
+/** Accent action button for the launch card (same shape and structure in both themes). */
 @Composable
 internal fun HeroPrimaryButton(
     text: String,
@@ -538,7 +544,6 @@ internal fun HeroPrimaryButton(
     val shape = RoundedCornerShape(16.dp)
     val interaction = remember { MutableInteractionSource() }
     val scale = rememberPressScale(interaction, enabled)
-    val ink = Color(0xFF171A35)
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -548,15 +553,15 @@ internal fun HeroPrimaryButton(
                 scaleY = scale
             }
             .shadow(
-                elevation = if (enabled) 12.dp else 0.dp,
+                elevation = if (enabled && !p.isDark) 10.dp else 0.dp,
                 shape = shape,
-                ambientColor = Color.Black.copy(alpha = 0.16f),
-                spotColor = Color.Black.copy(alpha = 0.30f)
+                ambientColor = p.accent.copy(alpha = 0.18f),
+                spotColor = p.accent.copy(alpha = 0.34f)
             )
             .clip(shape)
             .background(
-                if (enabled) Brush.linearGradient(listOf(Color(0xFFFFFFFF), Color(0xFFE8EBFF)))
-                else SolidColor(Color.White.copy(alpha = 0.10f))
+                if (enabled) Brush.linearGradient(listOf(p.heroActionStart, p.heroActionEnd))
+                else SolidColor(p.softStrong)
             )
             .clickable(
                 interactionSource = interaction,
@@ -573,7 +578,7 @@ internal fun HeroPrimaryButton(
                 Icon(
                     icon,
                     contentDescription = null,
-                    tint = if (enabled) p.accentFill else p.heroSub.copy(alpha = 0.6f),
+                    tint = if (enabled) p.onAccent else p.faint,
                     modifier = Modifier.size(19.dp)
                 )
                 Spacer(Modifier.width(8.dp))
@@ -582,7 +587,7 @@ internal fun HeroPrimaryButton(
                 text,
                 fontSize = 14.5.sp,
                 fontWeight = FontWeight.Bold,
-                color = if (enabled) ink else p.heroSub.copy(alpha = 0.6f),
+                color = if (enabled) p.onAccent else p.faint,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -590,7 +595,7 @@ internal fun HeroPrimaryButton(
     }
 }
 
-/** Quiet translucent button for the dark purple hero card (stop action). */
+/** Quiet outlined button for the launch card (stop action). */
 @Composable
 internal fun HeroGhostButton(
     text: String,
@@ -611,8 +616,8 @@ internal fun HeroGhostButton(
                 scaleY = scale
             }
             .clip(shape)
-            .background(Color.White.copy(alpha = 0.10f))
-            .border(1.dp, Color.White.copy(alpha = 0.24f), shape)
+            .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
+            .border(1.dp, p.strokeStrong, shape)
             .clickable(
                 interactionSource = interaction,
                 indication = LocalIndication.current,
@@ -624,14 +629,14 @@ internal fun HeroGhostButton(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (icon != null) {
-                Icon(icon, contentDescription = null, tint = p.heroText, modifier = Modifier.size(18.dp))
+                Icon(icon, contentDescription = null, tint = p.ink, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
             }
             Text(
                 text,
                 fontSize = 14.5.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = p.heroText,
+                color = p.ink,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )

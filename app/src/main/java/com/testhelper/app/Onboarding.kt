@@ -4,7 +4,6 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -14,7 +13,6 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -177,8 +175,7 @@ private fun OnboardingPermissionStep(
     subtitle: String,
     granted: Boolean,
     helper: String,
-    onAllow: () -> Unit,
-    extraLink: String? = null
+    onAllow: () -> Unit
 ) {
     val p = LocalPalette.current
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -203,9 +200,6 @@ private fun OnboardingPermissionStep(
             if (!granted) {
                 PrimaryButton("Дозволити", onAllow)
             }
-            if (extraLink != null && !granted) {
-                LinkButton(extraLink, onAllow, modifier = Modifier.align(Alignment.CenterHorizontally))
-            }
         }
     }
 }
@@ -219,6 +213,7 @@ internal fun OnboardingScreen(
     onOpenOverlay: () -> Unit,
     onBatteryClick: () -> Unit,
     onOpenGuide: () -> Unit = {},
+    onOpenExaGuide: () -> Unit = {},
     onFinish: () -> Unit,
     onOpenKeySettings: () -> Unit,
     onStartAssistant: () -> Unit
@@ -347,7 +342,7 @@ internal fun OnboardingScreen(
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 12.dp)
         ) {
-            // Header: back / logo, step counter, skip, segmented progress.
+            // Header: back / logo, step counter, segmented progress.
             Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (step > 0) {
                     BackButton(onClick = { step -= 1 })
@@ -361,18 +356,6 @@ internal fun OnboardingScreen(
                     fontWeight = FontWeight.SemiBold,
                     color = p.muted
                 )
-                if (step == 1 || step == 3 || step == 4) {
-                    Spacer(Modifier.width(8.dp))
-                    Box(
-                        Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(p.soft)
-                            .clickable(onClick = onFinish)
-                            .padding(horizontal = 11.dp, vertical = 6.dp)
-                    ) {
-                        Text("Пропустити", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p.muted)
-                    }
-                }
             }
             Spacer(Modifier.height(12.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -457,30 +440,6 @@ internal fun OnboardingScreen(
 
                         1 -> {
                             StepTitle("Підключіть ключ", "Gemini, Groq або OpenRouter — безкоштовно.")
-                            if (connected) {
-                                AppCard(padding = 14.dp, spacing = 0.dp) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        StatusMark(done = true, size = 30.dp)
-                                        Spacer(Modifier.width(10.dp))
-                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                            Text(
-                                                if (cfgNow != null) "Ключ додано" else "Доступ активовано",
-                                                fontSize = 13.5.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = p.ink
-                                            )
-                                            Text(
-                                                if (cfgNow != null) cfgNow.label + " · " + cfgNow.model
-                                                else "Можна користуватися Solver",
-                                                fontSize = 11.5.sp,
-                                                color = p.muted,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                }
-                            }
                             AppCard(padding = 16.dp, spacing = 12.dp) {
                                 Text("Провайдер", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.muted)
                                 OwnProviders.presets.chunked(2).forEach { rowItems ->
@@ -649,10 +608,11 @@ internal fun OnboardingScreen(
                                         visualTransformation = if (showExaKey) VisualTransformation.None else PasswordVisualTransformation(),
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
                                     )
+                                    TextButton(onClick = { showExaKey = !showExaKey }) {
+                                        Text(if (showExaKey) "Сховати" else "Показати", fontSize = 13.sp, color = p.accent)
+                                    }
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        TextButton(onClick = { showExaKey = !showExaKey }) {
-                                            Text(if (showExaKey) "Сховати" else "Показати", fontSize = 13.sp, color = p.accent)
-                                        }
+                                        LinkButton("Як отримати ключ Exa?", onClick = onOpenExaGuide)
                                         Spacer(Modifier.weight(1f))
                                         LinkButton("Отримати ключ Exa", onClick = {
                                             runCatching {
@@ -683,8 +643,7 @@ internal fun OnboardingScreen(
                             subtitle = "Щоб система не вимикала помічника.",
                             granted = batteryOk,
                             helper = batteryExplanation(isXiaomi, isSamsung),
-                            onAllow = onBatteryClick,
-                            extraLink = if (isXiaomi) "Як дозволити на Xiaomi" else null
+                            onAllow = onBatteryClick
                         )
 
                         else -> {
@@ -755,23 +714,22 @@ internal fun OnboardingScreen(
                 }
             }
 
+            val stepHasInput = when (step) {
+                1 -> connected
+                2 -> exaSaved || exaInput.isNotBlank()
+                3 -> hasOverlay
+                4 -> batteryOk
+                else -> true
+            }
             when (step) {
                 0 -> PrimaryButton("Продовжити", { step = 1 })
-                1 -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        PrimaryButton("Далі", { step = 2 }, enabled = connected)
-                        AnimatedVisibility(visible = !connected) {
-                            TextButton(
-                                onClick = { step = 2 },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Налаштувати пізніше", fontSize = 13.sp, color = p.muted)
-                            }
-                        }
+                1, 2, 3, 4 -> PrimaryButton(
+                    text = if (stepHasInput) "Далі" else "Пропустити",
+                    onClick = {
+                        if (step == 2 && !exaSaved && exaInput.isNotBlank()) saveExa()
+                        step += 1
                     }
-                }
-                2 -> PrimaryButton("Далі", { step = 3 })
-                3, 4 -> PrimaryButton("Далі", { step += 1 })
+                )
                 else -> {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (connected) {
