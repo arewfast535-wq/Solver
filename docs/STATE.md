@@ -39,6 +39,17 @@
 
 > Оновлюй цей файл у кінці кожної сесії. На початку сесії читай його разом із `AGENTS.md` та `docs/DECISIONS.md`, а також перевіряй `git status` і `git log --oneline -5`.
 
+## 2026-12-21 — Деплой 2.2.0: зроблено все, що не залежить від D1; D1-частина заблокована квотою
+
+- **Зроблено (живий прод):**
+  - `git push origin main` — `1ce15f1` (коміти `7eb2ebf`, `1ce15f1`) і тег `v2.2.0`; `raw.githubusercontent.com/.../main/userscript/solver-ios.user.js` віддає `@version 0.9.3` / `SCRIPT_VERSION = '0.9.3'`.
+  - `solver-ios` задеплоєно з поточного `worker/worker.js`: версія `5bdcd6b0-5903-462b-9b62-2a14ce6d0e12`; `/config?platform=ios` → 200, `/solve` → 410.
+  - **GitHub release `v2.2.0`** створено (`id 491808724`) із затвердженими власником заголовком/нотами без змін (Telegram-пост **не** публікувався), завантажено `Solver.apk` (`2 384 679` байт, SHA-256 `c7ffaee1a626066040c67471f3cc62b62ca0ef958e5e0af9320ee0593c9f3f77`), перевірено `tag_name/name/body/asset.size`.
+  - Локально закомічено та запушено фікс валідації ключів (`1ce15f1`): формат більше не перевіряється клієнтом, запит іде до провайдера для всіх провайдерів і Exa.
+- **Заблоковано (чекає 00:00 UTC / 02:00 Київ 22.12):** Cloudflare D1 error `7500` (денний ліміт читання рядків). Прод-D1 досі без `migration10` (немає `daily_limit_schedule`, `total_limit`, `used_total`), `promo_codes`/`premium_entitlements`/`releases` порожні; KV namespace `solver-temp-premium` містить 12 промокодів, 8 grant, 4 temp_usage. Живий `solver-stats` — тимчасова KV-версія `1d3f8e4f…` (код збігається з поточним `stats-worker/worker.js` + KV-гілки). Через це **не задеплоєно**: звичайний `stats-worker` (без TEMP_KV) і публікація APK у `/admin` → «Оновлення»; `/api/update?platform=android&vc=14&vn=2.1.4` поки що повертає `hasUpdate:false`. Автоматизація о 02:05 21.12 не запускалась (`runCount: 0`, expired).
+- **Наступні кроки (після 02:00 Київ):** виконати `%TEMP%/opencode/temp-premium/finish-restore.cjs` (D1 readability → migration10 → KV export/SQL → River sync → verify → deploy normal `stats-worker` з `wrangler-stats.toml` → live checks → delete KV); потім завантажити/опублікувати `Solver.apk` (2.2.0/15, SHA-256 `c7ffaee1…`) у `/admin` → «Оновлення» із затвердженими title/notes (`Solver 2.2.0 — новий дизайн і надійні ключі`), перевірити `/api/update?vc=14&vn=2.1.4` → `hasUpdate:true` (`versionCode 15`, `version 2.2.0`, `apkUrl` https) і `/api/config`; Telegram-пост не публікувати.
+- **Не робилось:** Telegram-пост; деплой normal `stats-worker`; публікація APK у D1 `/admin`; синтетичні події/промокоди в прод не надсилались; `.perch/` не чіпався.
+
 ## 2026-12-21 — Фікс валідації ключів: сервер замість перевірки формату
 
 - **Що:**
@@ -46,7 +57,7 @@
   - `Solver.apk` (2.2.0/15) перезібрано: SHA-256 `C7FFAEE1A626066040C67471F3CC62B62CA0EF958E5E0AF9320EE0593C9F3F77`, підпис legacy `CN=Android Debug` (`bd2bc377…`), 7 дозволів, без `FOREGROUND_SERVICE_SPECIAL_USE`; `testPublicUnitTest` — **BUILD SUCCESSFUL**.
 - **Чому:** робочі ключі Gemini (й інших провайдерів) могли мати інший формат, ніж жорстко очікував клієнт, і відхилялися до запиту на сервер; тепер валідність визначає виключно провайдер.
 - **Де:** `app/src/main/java/com/testhelper/app/{OwnProvider,AiClient,ExaClient,Onboarding,MainActivity}.kt`, `app/src/test/java/com/testhelper/app/KeyValidationTest.kt`, `README.md`, `docs/DECISIONS.md`.
-- **Деплой/блокер:** повний деплой 2.2.0 заблоковано квотою Cloudflare D1 (error 7500, скидання о 00:00 UTC / 02:00 Київ 22.12): `migration10` не застосовано, KV має 12 промокодів/8 грантів, `releases` у D1 порожня. Живий `solver-stats` — тимчасова KV-версія `1d3f8e4f…`, яка збігається з поточним `stats-worker/worker.js` + KV-гілки. За командою власника задеплоєно все, що не залежить від D1 (див. нижче/наприкінці сесії).
+- **Деплой/блокер:** повний деплой 2.2.0 заблоковано квотою Cloudflare D1 (error 7500, скидання о 00:00 UTC / 02:00 Київ 22.12): `migration10` не застосовано, KV має 12 промокодів/8 грантів, `releases` у D1 порожня. Живий `solver-stats` — тимчасова KV-версія `1d3f8e4f…`, яка збігається з поточним `stats-worker/worker.js` + KV-гілки. За командою власника задеплоєно все, що не залежить від D1 (див. розділ «Деплой 2.2.0» вище).
 - **Наступні кроки:** після 02:00 Київ виконати `finish-restore.cjs` (KV→D1, migration10, River, normal stats-worker, видалення KV), опублікувати `Solver.apk` у `/admin` → «Оновлення» зі схваленими title/notes і перевірити `/api/update?vc=14&vn=2.1.4` → `hasUpdate:true`.
 
 ## 2026-12-21 — Аудит Play Protect-тригерів, чистий manifest і legacy-підпис
