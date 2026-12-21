@@ -1,11 +1,22 @@
 package com.testhelper.app
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +28,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -29,11 +41,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SliderDefaults
@@ -45,93 +53,133 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Shared visual language for the redesigned app: warm-neutral surfaces, one
- * calm indigo accent instead of the old bright coral fills, flat bordered
- * cards and compact typography. Both light and dark palettes are explicit so
- * Material controls (text fields, switches, dialogs) match the app surface.
+ * Shared visual language: cool neutral surfaces, a deep indigo/violet accent,
+ * layered gradients, soft shadows, generous radii and tactile press feedback.
+ * Both schemes are explicit so every Material control follows the theme.
  */
 internal data class AppPalette(
+    val isDark: Boolean,
     val bg: Color,
+    val bgTop: Color,
     val card: Color,
+    val cardAlt: Color,
     val soft: Color,
+    val softStrong: Color,
     val stroke: Color,
+    val strokeStrong: Color,
     val ink: Color,
     val body: Color,
     val muted: Color,
     val faint: Color,
     val accent: Color,
+    val accent2: Color,
     val accentFill: Color,
+    val accentDeep: Color,
     val onAccent: Color,
     val accentSoft: Color,
-    val accentDeep: Color,
+    val accentSoft2: Color,
     val success: Color,
     val successSoft: Color,
     val warning: Color,
     val warningSoft: Color,
     val danger: Color,
-    val dangerSoft: Color
+    val dangerSoft: Color,
+    val heroStart: Color,
+    val heroEnd: Color,
+    val heroText: Color,
+    val heroSub: Color
 )
 
 internal val LightPalette = AppPalette(
-    bg = Color(0xFFF4F5F7),
+    isDark = false,
+    bg = Color(0xFFF4F5FB),
+    bgTop = Color(0xFFEBEDFF),
     card = Color(0xFFFFFFFF),
-    soft = Color(0xFFEEF0F4),
-    stroke = Color(0xFFE2E5EC),
-    ink = Color(0xFF141821),
-    body = Color(0xFF3F4654),
-    muted = Color(0xFF6B7382),
-    faint = Color(0xFF858D9C),
-    accent = Color(0xFF3B5BDB),
-    accentFill = Color(0xFF3B5BDB),
+    cardAlt = Color(0xFFF9FAFF),
+    soft = Color(0xFFF1F3FB),
+    softStrong = Color(0xFFE7EAF6),
+    stroke = Color(0xFFE6E8F3),
+    strokeStrong = Color(0xFFD7DBEC),
+    ink = Color(0xFF121526),
+    body = Color(0xFF3E4562),
+    muted = Color(0xFF6C7392),
+    faint = Color(0xFF959CB7),
+    accent = Color(0xFF5558E8),
+    accent2 = Color(0xFF8B5CF6),
+    accentFill = Color(0xFF5558E8),
+    accentDeep = Color(0xFF393CC4),
     onAccent = Color(0xFFFFFFFF),
-    accentSoft = Color(0xFFEDF1FF),
-    accentDeep = Color(0xFF2942AE),
-    success = Color(0xFF15875A),
-    successSoft = Color(0xFFE7F5EE),
-    warning = Color(0xFFB07418),
-    warningSoft = Color(0xFFFBF2E1),
-    danger = Color(0xFFC0453A),
-    dangerSoft = Color(0xFFFBECE9)
+    accentSoft = Color(0xFFEEF0FF),
+    accentSoft2 = Color(0xFFE2E5FF),
+    success = Color(0xFF0F9468),
+    successSoft = Color(0xFFE2F7EE),
+    warning = Color(0xFFB57A1C),
+    warningSoft = Color(0xFFFCF3E2),
+    danger = Color(0xFFD14B55),
+    dangerSoft = Color(0xFFFDECEF),
+    heroStart = Color(0xFF171A35),
+    heroEnd = Color(0xFF2C2F6E),
+    heroText = Color(0xFFFFFFFF),
+    heroSub = Color(0xFFC6CAF3)
 )
 
 internal val DarkPalette = AppPalette(
-    bg = Color(0xFF0E1015),
-    card = Color(0xFF171A22),
-    soft = Color(0xFF20242F),
-    stroke = Color(0xFF2A2F3C),
-    ink = Color(0xFFF3F5F9),
-    body = Color(0xFFC7CEDA),
-    muted = Color(0xFF929BAC),
-    faint = Color(0xFF77808F),
-    accent = Color(0xFF9AB0FF),
-    accentFill = Color(0xFF4663E0),
+    isDark = true,
+    bg = Color(0xFF090B12),
+    bgTop = Color(0xFF12152B),
+    card = Color(0xFF15192B),
+    cardAlt = Color(0xFF111421),
+    soft = Color(0xFF1C2137),
+    softStrong = Color(0xFF262C48),
+    stroke = Color(0xFF252B45),
+    strokeStrong = Color(0xFF343B5D),
+    ink = Color(0xFFF4F6FD),
+    body = Color(0xFFC8CDE4),
+    muted = Color(0xFF9097B9),
+    faint = Color(0xFF6B7295),
+    accent = Color(0xFFA4ABFF),
+    accent2 = Color(0xFFC2A7FF),
+    accentFill = Color(0xFF5A5FEA),
+    accentDeep = Color(0xFFC7CCFF),
     onAccent = Color(0xFFFFFFFF),
-    accentSoft = Color(0xFF1C2440),
-    accentDeep = Color(0xFFB7C5FF),
-    success = Color(0xFF4CC38A),
-    successSoft = Color(0xFF13291F),
-    warning = Color(0xFFE0A84C),
-    warningSoft = Color(0xFF2A2114),
-    danger = Color(0xFFF08A7E),
-    dangerSoft = Color(0xFF2D1A18)
+    accentSoft = Color(0xFF1D2244),
+    accentSoft2 = Color(0xFF262C5C),
+    success = Color(0xFF4BD3A2),
+    successSoft = Color(0xFF102C24),
+    warning = Color(0xFFF0B45C),
+    warningSoft = Color(0xFF2E2515),
+    danger = Color(0xFFF28D95),
+    dangerSoft = Color(0xFF341B22),
+    heroStart = Color(0xFF1A1E3D),
+    heroEnd = Color(0xFF2B2564),
+    heroText = Color(0xFFFFFFFF),
+    heroSub = Color(0xFFC2C7F0)
 )
 
 internal val LocalPalette = compositionLocalOf { LightPalette }
@@ -170,7 +218,7 @@ internal fun appColorScheme(p: AppPalette, dark: Boolean) = if (dark) {
         onSurface = p.ink,
         surfaceVariant = p.soft,
         onSurfaceVariant = p.body,
-        outline = p.stroke,
+        outline = p.strokeStrong,
         outlineVariant = p.stroke,
         error = p.danger,
         onError = Color.White
@@ -189,7 +237,7 @@ internal fun appColorScheme(p: AppPalette, dark: Boolean) = if (dark) {
         onSurface = p.ink,
         surfaceVariant = p.soft,
         onSurfaceVariant = p.body,
-        outline = p.stroke,
+        outline = p.strokeStrong,
         outlineVariant = p.stroke,
         error = p.danger,
         onError = Color.White
@@ -199,8 +247,61 @@ internal fun appColorScheme(p: AppPalette, dark: Boolean) = if (dark) {
 internal val LogoBoxColor = Color(0xFF17171B)
 
 @Composable
+internal fun AppBackground() {
+    val p = LocalPalette.current
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(p.bgTop, p.bg, p.bg), startY = 0f, endY = 1150f))
+    ) {
+        Box(
+            Modifier
+                .size(360.dp)
+                .align(Alignment.TopEnd)
+                .offset(x = 140.dp, y = (-170).dp)
+                .background(
+                    Brush.radialGradient(
+                        listOf(
+                            p.accent.copy(alpha = if (p.isDark) 0.22f else 0.16f),
+                            Color.Transparent
+                        )
+                    ),
+                    CircleShape
+                )
+        )
+        Box(
+            Modifier
+                .size(300.dp)
+                .align(Alignment.TopStart)
+                .offset(x = (-170).dp, y = 360.dp)
+                .background(
+                    Brush.radialGradient(
+                        listOf(
+                            p.accent2.copy(alpha = if (p.isDark) 0.13f else 0.10f),
+                            Color.Transparent
+                        )
+                    ),
+                    CircleShape
+                )
+        )
+    }
+}
+
+@Composable
+internal fun rememberPressScale(interaction: MutableInteractionSource, enabled: Boolean): Float {
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.965f else 1f,
+        animationSpec = spring(dampingRatio = 0.62f, stiffness = 700f),
+        label = "pressScale"
+    )
+    return scale
+}
+
+@Composable
 internal fun LogoBox(size: Int) {
-    // In-app logo follows the launcher icon variant chosen in settings.
+    // In-app logo follows the previously chosen launcher variant; new users
+    // always get the default dark logo.
     val logoRes = when (SettingsStore.appIcon) {
         1 -> R.drawable.app_logo_coral
         2 -> R.drawable.app_logo_blue
@@ -210,12 +311,19 @@ internal fun LogoBox(size: Int) {
         else -> R.drawable.app_logo_dark
     }
     val p = LocalPalette.current
+    val shape = RoundedCornerShape((size * 0.28f).dp)
     Box(
         Modifier
             .size(size.dp)
-            .clip(RoundedCornerShape((size * 0.28f).dp))
+            .shadow(
+                10.dp,
+                shape,
+                ambientColor = Color.Black.copy(alpha = 0.16f),
+                spotColor = Color.Black.copy(alpha = 0.24f)
+            )
+            .clip(shape)
             .background(LogoBoxColor)
-            .border(1.dp, p.stroke, RoundedCornerShape((size * 0.28f).dp))
+            .border(1.dp, p.strokeStrong.copy(alpha = 0.8f), shape)
     ) {
         Image(
             painter = painterResource(logoRes),
@@ -228,19 +336,15 @@ internal fun LogoBox(size: Int) {
 
 @Composable
 internal fun ScreenColumn(content: @Composable () -> Unit) {
-    val p = LocalPalette.current
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(p.bg)
-    ) {
+    Box(Modifier.fillMaxSize()) {
+        AppBackground()
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .statusBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             content()
         }
@@ -256,13 +360,32 @@ internal fun AppCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val p = LocalPalette.current
-    val shape = RoundedCornerShape(20.dp)
+    val shape = RoundedCornerShape(24.dp)
+    val interaction = remember { MutableInteractionSource() }
+    val scale = rememberPressScale(interaction, onClick != null)
     val base = modifier
         .fillMaxWidth()
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+        .shadow(
+            elevation = if (p.isDark) 0.dp else 12.dp,
+            shape = shape,
+            ambientColor = Color(0xFF1C2050).copy(alpha = 0.06f),
+            spotColor = Color(0xFF1C2050).copy(alpha = 0.12f)
+        )
         .clip(shape)
-        .background(p.card)
+        .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
         .border(1.dp, p.stroke, shape)
-    val clickable = if (onClick != null) base.clickable(onClick = onClick) else base
+    val clickable = if (onClick != null) {
+        base.clickable(
+            interactionSource = interaction,
+            indication = LocalIndication.current,
+            role = Role.Button,
+            onClick = onClick
+        )
+    } else base
     Column(
         modifier = clickable.padding(padding),
         verticalArrangement = Arrangement.spacedBy(spacing),
@@ -279,24 +402,59 @@ internal fun PrimaryButton(
     icon: ImageVector? = null
 ) {
     val p = LocalPalette.current
-    Button(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = modifier.fillMaxWidth().height(50.dp),
-        shape = RoundedCornerShape(14.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = p.accentFill,
-            contentColor = p.onAccent,
-            disabledContainerColor = p.soft,
-            disabledContentColor = p.faint
-        ),
-        contentPadding = PaddingValues(horizontal = 12.dp)
+    val shape = RoundedCornerShape(16.dp)
+    val interaction = remember { MutableInteractionSource() }
+    val scale = rememberPressScale(interaction, enabled)
+    val bg = if (enabled) {
+        Brush.linearGradient(listOf(p.accentFill, p.accent2))
+    } else {
+        SolidColor(p.softStrong)
+    }
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(52.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .shadow(
+                elevation = if (enabled && !p.isDark) 10.dp else 0.dp,
+                shape = shape,
+                ambientColor = p.accent.copy(alpha = 0.18f),
+                spotColor = p.accent.copy(alpha = 0.34f)
+            )
+            .clip(shape)
+            .background(bg)
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick
+            )
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center
     ) {
-        if (icon != null) {
-            Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) {
+                Icon(
+                    icon,
+                    contentDescription = null,
+                    tint = if (enabled) p.onAccent else p.faint,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                text,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (enabled) p.onAccent else p.faint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
-        Text(text, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
@@ -309,31 +467,176 @@ internal fun SecondaryButton(
     icon: ImageVector? = null
 ) {
     val p = LocalPalette.current
-    OutlinedButton(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = modifier.fillMaxWidth().height(50.dp),
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, p.stroke),
-        colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = p.card,
-            contentColor = p.ink,
-            disabledContentColor = p.faint
-        ),
-        contentPadding = PaddingValues(horizontal = 12.dp)
+    val shape = RoundedCornerShape(16.dp)
+    val interaction = remember { MutableInteractionSource() }
+    val scale = rememberPressScale(interaction, enabled)
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(52.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .shadow(
+                elevation = if (enabled && !p.isDark) 4.dp else 0.dp,
+                shape = shape,
+                ambientColor = Color(0xFF1C2050).copy(alpha = 0.05f),
+                spotColor = Color(0xFF1C2050).copy(alpha = 0.08f)
+            )
+            .clip(shape)
+            .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
+            .border(1.dp, if (enabled) p.strokeStrong else p.stroke, shape)
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick
+            )
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center
     ) {
-        if (icon != null) {
-            Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) {
+                Icon(
+                    icon,
+                    contentDescription = null,
+                    tint = if (enabled) p.ink else p.faint,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                text,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (enabled) p.ink else p.faint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
-        Text(text, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** Bright inverse button for the dark hero card. */
+@Composable
+internal fun HeroPrimaryButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    icon: ImageVector? = null
+) {
+    val p = LocalPalette.current
+    val shape = RoundedCornerShape(16.dp)
+    val interaction = remember { MutableInteractionSource() }
+    val scale = rememberPressScale(interaction, enabled)
+    val ink = Color(0xFF171A35)
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(52.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .shadow(
+                elevation = if (enabled) 12.dp else 0.dp,
+                shape = shape,
+                ambientColor = Color.Black.copy(alpha = 0.16f),
+                spotColor = Color.Black.copy(alpha = 0.30f)
+            )
+            .clip(shape)
+            .background(
+                if (enabled) Brush.linearGradient(listOf(Color(0xFFFFFFFF), Color(0xFFE8EBFF)))
+                else SolidColor(Color.White.copy(alpha = 0.10f))
+            )
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick
+            )
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) {
+                Icon(
+                    icon,
+                    contentDescription = null,
+                    tint = if (enabled) p.accentFill else p.heroSub.copy(alpha = 0.6f),
+                    modifier = Modifier.size(19.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                text,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (enabled) ink else p.heroSub.copy(alpha = 0.6f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/** Quiet translucent button for the dark hero card (stop action). */
+@Composable
+internal fun HeroGhostButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null
+) {
+    val p = LocalPalette.current
+    val shape = RoundedCornerShape(16.dp)
+    val interaction = remember { MutableInteractionSource() }
+    val scale = rememberPressScale(interaction, true)
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(52.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(shape)
+            .background(Color.White.copy(alpha = 0.10f))
+            .border(1.dp, Color.White.copy(alpha = 0.24f), shape)
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                role = Role.Button,
+                onClick = onClick
+            )
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) {
+                Icon(icon, contentDescription = null, tint = p.heroText, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                text,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = p.heroText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
 @Composable
 internal fun appTextFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedBorderColor = LocalPalette.current.accent,
-    unfocusedBorderColor = LocalPalette.current.stroke,
+    unfocusedBorderColor = LocalPalette.current.strokeStrong,
     disabledBorderColor = LocalPalette.current.stroke,
     focusedContainerColor = LocalPalette.current.soft,
     unfocusedContainerColor = LocalPalette.current.soft,
@@ -368,14 +671,14 @@ internal fun AppTextField(
         modifier = modifier.fillMaxWidth(),
         enabled = enabled,
         label = { Text(label, fontSize = 13.sp) },
-        placeholder = placeholder?.let { { Text(it, fontSize = 12.5.sp, color = p.faint) } },
+        placeholder = placeholder?.let { ph -> { Text(ph, fontSize = 12.5.sp, color = p.faint) } },
         singleLine = singleLine,
         minLines = if (singleLine) 1 else minLines,
         maxLines = maxLines,
         visualTransformation = visualTransformation,
         keyboardOptions = keyboardOptions,
         colors = appTextFieldColors(),
-        shape = RoundedCornerShape(14.dp)
+        shape = RoundedCornerShape(16.dp)
     )
 }
 
@@ -388,23 +691,99 @@ internal fun ChoiceChip(
 ) {
     val p = LocalPalette.current
     val shape = RoundedCornerShape(50)
+    val interaction = remember { MutableInteractionSource() }
+    val scale = rememberPressScale(interaction, true)
+    val bg by animateColorAsState(
+        targetValue = if (selected) p.accentSoft2 else p.soft,
+        animationSpec = tween(180),
+        label = "chipBg"
+    )
+    val border by animateColorAsState(
+        targetValue = if (selected) p.accent else p.stroke,
+        animationSpec = tween(180),
+        label = "chipBorder"
+    )
+    val textColor by animateColorAsState(
+        targetValue = if (selected) p.accentDeep else p.body,
+        animationSpec = tween(180),
+        label = "chipText"
+    )
     Box(
         modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(shape)
-            .background(if (selected) p.accentSoft else p.soft)
-            .border(1.dp, if (selected) p.accent else p.stroke, shape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 9.dp),
+            .background(bg)
+            .border(1.dp, border, shape)
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                role = Role.Button,
+                onClick = onClick
+            )
+            .padding(horizontal = 12.dp, vertical = 9.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             label,
-            fontSize = 13.sp,
+            fontSize = 12.5.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (selected) p.accentDeep else p.body,
-            maxLines = 1
+            color = textColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
+}
+
+@Composable
+internal fun SelectableCard(
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    padding: Dp = 14.dp,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val p = LocalPalette.current
+    val shape = RoundedCornerShape(20.dp)
+    val interaction = remember { MutableInteractionSource() }
+    val scale = rememberPressScale(interaction, true)
+    val bg by animateColorAsState(
+        targetValue = if (selected) p.accentSoft2 else p.soft,
+        animationSpec = tween(200),
+        label = "tileBg"
+    )
+    val border by animateColorAsState(
+        targetValue = if (selected) p.accent else p.stroke,
+        animationSpec = tween(200),
+        label = "tileBorder"
+    )
+    Column(
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .shadow(
+                elevation = if (selected && !p.isDark) 8.dp else 0.dp,
+                shape = shape,
+                ambientColor = p.accent.copy(alpha = 0.10f),
+                spotColor = p.accent.copy(alpha = 0.22f)
+            )
+            .clip(shape)
+            .background(bg)
+            .border(if (selected) 1.5.dp else 1.dp, border, shape)
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                role = Role.Button,
+                onClick = onClick
+            )
+            .padding(padding),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        content = content
+    )
 }
 
 @Composable
@@ -412,7 +791,7 @@ internal fun SectionLabel(text: String, modifier: Modifier = Modifier) {
     val p = LocalPalette.current
     Text(
         text,
-        modifier = modifier.padding(start = 4.dp, top = 4.dp),
+        modifier = modifier.padding(start = 4.dp, top = 2.dp),
         fontSize = 12.5.sp,
         fontWeight = FontWeight.SemiBold,
         color = p.muted
@@ -420,15 +799,48 @@ internal fun SectionLabel(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
+internal fun SectionHeader(
+    title: String,
+    modifier: Modifier = Modifier,
+    trailing: @Composable RowScope.() -> Unit = {}
+) {
+    val p = LocalPalette.current
+    Row(
+        modifier = modifier.fillMaxWidth().padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = p.ink, modifier = Modifier.weight(1f))
+        trailing()
+    }
+}
+
+@Composable
 internal fun BackButton(onClick: () -> Unit) {
     val p = LocalPalette.current
+    val interaction = remember { MutableInteractionSource() }
+    val scale = rememberPressScale(interaction, true)
     Box(
         modifier = Modifier
-            .size(38.dp)
+            .size(40.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .shadow(
+                elevation = if (p.isDark) 0.dp else 4.dp,
+                shape = CircleShape,
+                ambientColor = Color(0xFF1C2050).copy(alpha = 0.06f),
+                spotColor = Color(0xFF1C2050).copy(alpha = 0.10f)
+            )
             .clip(CircleShape)
-            .background(p.card)
+            .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
             .border(1.dp, p.stroke, CircleShape)
-            .clickable(onClick = onClick),
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                role = Role.Button,
+                onClick = onClick
+            ),
         contentAlignment = Alignment.Center
     ) {
         Icon(
@@ -453,10 +865,10 @@ internal fun ScreenHeader(
             BackButton(onBack)
             Spacer(Modifier.width(12.dp))
         }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(title, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
             if (!subtitle.isNullOrBlank()) {
-                Text(subtitle, fontSize = 12.5.sp, lineHeight = 17.sp, color = p.muted)
+                Text(subtitle, fontSize = 13.sp, lineHeight = 18.sp, color = p.muted)
             }
         }
         trailing()
@@ -494,8 +906,8 @@ internal fun SettingToggle(
                 checkedTrackColor = p.accentFill,
                 checkedBorderColor = p.accentFill,
                 uncheckedThumbColor = p.faint,
-                uncheckedTrackColor = p.soft,
-                uncheckedBorderColor = p.stroke
+                uncheckedTrackColor = p.softStrong,
+                uncheckedBorderColor = p.strokeStrong
             )
         )
     }
@@ -505,7 +917,7 @@ internal fun SettingToggle(
 internal fun sliderColors() = SliderDefaults.colors(
     thumbColor = LocalPalette.current.accentFill,
     activeTrackColor = LocalPalette.current.accentFill,
-    inactiveTrackColor = LocalPalette.current.soft
+    inactiveTrackColor = LocalPalette.current.softStrong
 )
 
 @Composable
@@ -517,7 +929,7 @@ internal fun SliderRow(title: String, value: String) {
             Modifier
                 .clip(RoundedCornerShape(50))
                 .background(p.accentSoft)
-                .padding(horizontal = 9.dp, vertical = 4.dp)
+                .padding(horizontal = 10.dp, vertical = 4.dp)
         ) {
             Text(value, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.accentDeep)
         }
@@ -533,12 +945,23 @@ internal fun ExpandableCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val p = LocalPalette.current
-    val shape = RoundedCornerShape(20.dp)
+    val shape = RoundedCornerShape(24.dp)
+    val rotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = spring(dampingRatio = 0.75f, stiffness = 500f),
+        label = "expandArrow"
+    )
     Column(
         Modifier
             .fillMaxWidth()
+            .shadow(
+                elevation = if (p.isDark) 0.dp else 12.dp,
+                shape = shape,
+                ambientColor = Color(0xFF1C2050).copy(alpha = 0.06f),
+                spotColor = Color(0xFF1C2050).copy(alpha = 0.12f)
+            )
             .clip(shape)
-            .background(p.card)
+            .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
             .border(1.dp, p.stroke, shape)
     ) {
         Row(
@@ -554,15 +977,27 @@ internal fun ExpandableCard(
                     Text(subtitle, fontSize = 12.sp, lineHeight = 16.sp, color = p.muted)
                 }
             }
-            Spacer(Modifier.width(8.dp))
-            Icon(
-                Icons.Filled.KeyboardArrowDown,
-                contentDescription = if (expanded) "Згорнути" else "Розгорнути",
-                tint = p.muted,
-                modifier = Modifier.size(22.dp).rotate(if (expanded) 180f else 0f)
-            )
+            Spacer(Modifier.width(10.dp))
+            Box(
+                Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(p.soft),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.KeyboardArrowDown,
+                    contentDescription = if (expanded) "Згорнути" else "Розгорнути",
+                    tint = p.muted,
+                    modifier = Modifier.size(20.dp).rotate(rotation)
+                )
+            }
         }
-        AnimatedVisibility(visible = expanded) {
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(tween(240)) + fadeIn(tween(200)),
+            exit = shrinkVertically(tween(200)) + fadeOut(tween(140))
+        ) {
             Column(
                 Modifier.padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -572,22 +1007,66 @@ internal fun ExpandableCard(
     }
 }
 
-/** Small round status/check mark used in onboarding checklists. */
+/** Round check/status mark used in lists and onboarding checklists. */
 @Composable
-internal fun StatusMark(done: Boolean, size: Dp = 28.dp) {
+internal fun StatusMark(done: Boolean, size: Dp = 28.dp, doneColor: Color? = null) {
     val p = LocalPalette.current
+    val fg = doneColor ?: p.success
     Box(
         Modifier
             .size(size)
             .clip(CircleShape)
-            .background(if (done) p.successSoft else p.soft),
+            .background(if (done) p.successSoft else p.softStrong),
         contentAlignment = Alignment.Center
     ) {
         Text(
             if (done) "✓" else "•",
-            fontSize = if (done) 14.sp else 18.sp,
+            fontSize = (size.value * 0.5f).coerceIn(12f, 22f).sp,
             fontWeight = FontWeight.Bold,
-            color = if (done) p.success else p.faint
+            color = if (done) fg else p.faint
         )
+    }
+}
+
+/** Shared secondary link-button style inside cards. */
+@Composable
+internal fun GhostTextButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    contentColor: Color? = null
+) {
+    val p = LocalPalette.current
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(p.soft)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = contentColor ?: p.accent
+        )
+    }
+}
+
+@Composable
+internal fun LinkButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalPalette.current
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 2.dp, vertical = 4.dp)
+    ) {
+        Text(text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.accent)
     }
 }

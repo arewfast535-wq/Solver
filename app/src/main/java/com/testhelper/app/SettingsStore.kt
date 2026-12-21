@@ -695,10 +695,6 @@ object SettingsStore {
         get() = prefsCache.getLong("last_answer_ms", 0L)
         set(value) = prefsCache.edit().putLong("last_answer_ms", value).apply()
 
-    var prepCount: Int
-        get() = prefsCache.getInt("prep_count", 0)
-        set(value) = prefsCache.edit().putInt("prep_count", value).apply()
-
     /** One-time funnel milestones (overlay allowed, assistant started...). */
     fun funnelDone(step: String): Boolean =
         prefsCache.getBoolean("funnel_$step", false)
@@ -837,12 +833,6 @@ object SettingsStore {
             prefsCache.edit().putInt(k, prefsCache.getInt(k, 0) + 1).apply()
         }
         return total
-    }
-
-    fun recordPrep(): Int {
-        val next = prepCount + 1
-        prepCount = next
-        return next
     }
 
     fun nextKeyIndex(size: Int): Int {

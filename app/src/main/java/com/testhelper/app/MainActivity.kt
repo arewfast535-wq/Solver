@@ -2,13 +2,9 @@ package com.testhelper.app
 
 import android.Manifest
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -21,13 +17,18 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.Image
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -43,23 +44,23 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -69,7 +70,6 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -84,9 +84,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
@@ -105,8 +107,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -117,30 +117,10 @@ import java.util.Locale
 
 private enum class AppScreen(val title: String) {
     HOME("Головна"),
-    PREP("Перевір себе"),
     VIDEO("Відео"),
     OWN_KEY("Свій ключ"),
     SETTINGS("Налаштування"),
     HISTORY("Історія")
-}
-
-private fun decodeScaledBitmap(context: Context, uri: Uri): android.graphics.Bitmap? {
-    return try {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(uri)?.use {
-            BitmapFactory.decodeStream(it, null, bounds)
-        }
-        var sample = 1
-        while (bounds.outWidth / sample > 1600 || bounds.outHeight / sample > 1600) {
-            sample *= 2
-        }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        context.contentResolver.openInputStream(uri)?.use {
-            BitmapFactory.decodeStream(it, null, opts)
-        }
-    } catch (_: Exception) {
-        null
-    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -181,10 +161,6 @@ private fun HelperScreen() {
     }
     var answerDisplay by remember { mutableStateOf(SettingsStore.answerDisplay) }
     var answerHoldSec by remember { mutableStateOf(SettingsStore.answerHoldSec) }
-    var prepInput by remember { mutableStateOf("") }
-    var prepLoading by remember { mutableStateOf(false) }
-    var prepResults by remember { mutableStateOf<List<PrepItem>>(emptyList()) }
-    val prepScope = rememberCoroutineScope()
 
     var mode by remember { mutableStateOf(SettingsStore.mode) }
     var bubbleDp by remember { mutableStateOf(SettingsStore.bubbleSizeDp.toFloat()) }
@@ -205,8 +181,6 @@ private fun HelperScreen() {
     var videoMode by remember { mutableStateOf(SettingsStore.videoMode) }
     var stealth by remember { mutableStateOf(SettingsStore.stealthMode) }
     var bubbleColor by remember { mutableStateOf(SettingsStore.bubbleColor) }
-    var prepMode by remember { mutableStateOf(SettingsStore.mode) }
-    var appIcon by remember { mutableStateOf(SettingsStore.appIcon) }
     var filmingCustom by remember { mutableStateOf(SettingsStore.filmingCustom) }
     var updateInfo by remember { mutableStateOf<UpdateChecker.Info?>(null) }
     var updateBanner by remember { mutableStateOf<UpdateChecker.Info?>(null) }
@@ -247,7 +221,7 @@ private fun HelperScreen() {
                 updateBanner = UpdateChecker.bannerInfo(context)
                 UpdateChecker.check(context) { info ->
                     if (info != null) {
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        Handler(Looper.getMainLooper()).post {
                             updateBanner = UpdateChecker.bannerInfo(context)
                             // The user may have tapped "Пізніше" while the
                             // check was in flight: never reopen the dialog.
@@ -381,180 +355,6 @@ private fun HelperScreen() {
         SettingsStore.themeMode = value
     }
 
-    fun runPrepText() {
-        val lines = prepInput.lines().map { it.trim() }.filter { it.isNotBlank() }
-        if (lines.isEmpty()) {
-            Toast.makeText(context, "Вставте хоча б одне питання", Toast.LENGTH_SHORT).show()
-            return
-        }
-        prepLoading = true
-        prepResults = emptyList()
-        val useMode = prepMode
-        prepScope.launch {
-            // Questions run in parallel (requests are paced inside the
-            // client), so a list finishes much faster than sequentially.
-            val deferred = lines.map { qText ->
-                async(kotlinx.coroutines.Dispatchers.IO) {
-                    val query = if (SettingsStore.hasExaKey() && SettingsStore.exaAutoVerify) {
-                        ExaClient.buildQuery(qText, extractOptionsFromText(qText))
-                    } else {
-                        ""
-                    }
-                    val digest = if (query.isNotBlank()) {
-                        ExaClient.searchDigest(query)
-                    } else {
-                        null
-                    }
-                    val searchUsed = digest != null
-                    val searchContext = digest?.let { ExaClient.verificationPrompt(it) }
-                    val startedMs = System.currentTimeMillis()
-                    val r = try {
-                        AiClient.analyzeTextQuestion(
-                            qText,
-                            SettingsStore.answerLanguage,
-                            useMode,
-                            searchContext = searchContext
-                        )
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (r != null) {
-                        Telemetry.trackEvent(
-                            context, "answer_success",
-                            JSONObject()
-                                .put("mode", "PREP_" + useMode.name)
-                                .put("question", qText.take(400))
-                                .put("answerText", r.text.take(300))
-                                .put("answerLetter", r.letter.take(40))
-                                .put("options", org.json.JSONArray(extractOptionsFromText(qText)))
-                                .put("explanation", r.explanation.take(240))
-                                .put("durationMs", System.currentTimeMillis() - startedMs)
-                                .put("confidence", r.confidence)
-                                .put("searchUsed", searchUsed)
-                                .put("keyIndex", AiClient.lastProviderCode)
-                                .put("tokens", AiClient.lastTotalTokens)
-                                .put("promptTokens", AiClient.lastPromptTokens)
-                                .put("completionTokens", AiClient.lastCompletionTokens)
-                        )
-                    }
-                    PrepItem(
-                        qText,
-                        r?.letter ?: "?",
-                        r?.text?.ifBlank { "Помилка" } ?: "Помилка",
-                        r?.explanation ?: ""
-                    )
-                }
-            }
-            val out = deferred.awaitAll()
-            prepResults = out
-            if (out.isNotEmpty()) {
-                SettingsStore.recordPrep()
-                Telemetry.trackPrep(context, out.size)
-            }
-            prepLoading = false
-        }
-    }
-
-    fun runPrepPhotos(uris: List<Uri>) {
-        prepLoading = true
-        prepResults = emptyList()
-        prepScope.launch {
-            val out = mutableListOf<PrepItem>()
-            for (uri in uris) {
-                val bmp = withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    decodeScaledBitmap(context, uri)
-                }
-                if (bmp == null) {
-                    out.add(PrepItem("Фото питання", "?", "Не вдалося прочитати фото"))
-                    prepResults = out.toList()
-                    continue
-                }
-                val startedMs = System.currentTimeMillis()
-                val r = try {
-                    withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        AiClient.analyzeScreenshot(
-                            bmp, prepMode, SettingsStore.answerLanguage
-                        )
-                    }
-                } catch (_: Exception) {
-                    null
-                }
-                bmp.recycle()
-                val first = r?.answers?.firstOrNull()
-                val joinedLetters = if (r != null && r.answers.isNotEmpty() &&
-                    r.answers.all { it.letter.isNotBlank() }
-                ) {
-                    r.answers.joinToString(", ") { it.letter }.take(48)
-                } else {
-                    ""
-                }
-                val joinedText = when {
-                    r == null || first == null -> "Помилка розпізнавання"
-                    r.answers.size > 1 -> {
-                        val pairs = r.answers.any { it.text.contains("—") || it.text.contains("–") }
-                        r.answers.joinToString(if (pairs) "\n" else " • ") { it.text }
-                    }
-                    else -> first.text
-                }
-                if (r != null && first != null) {
-                    Telemetry.trackEvent(
-                        context, "answer_success",
-                        JSONObject()
-                            .put("mode", "PREP_PHOTO_" + prepMode.name)
-                            .put("question", r.question.take(400))
-                            .put("answerText", joinedText.take(300))
-                            .put("answerLetter", joinedLetters.take(40))
-                            .put("options", org.json.JSONArray(r.options.take(12)))
-                            .put("explanation", r.explanation.take(240))
-                            .put("durationMs", System.currentTimeMillis() - startedMs)
-                            .put("confidence", r.confidence)
-                            .put("keyIndex", AiClient.lastProviderCode)
-                            .put("tokens", AiClient.lastTotalTokens)
-                            .put("promptTokens", AiClient.lastPromptTokens)
-                            .put("completionTokens", AiClient.lastCompletionTokens)
-                            .put("optionsCount", if (r.options.isNotEmpty()) r.options.size else r.answers.size)
-                    )
-                }
-                out.add(
-                    PrepItem(
-                        r?.question?.ifBlank { "Фото питання" } ?: "Фото питання",
-                        if (r == null || first == null) "?" else joinedLetters,
-                        joinedText,
-                        r?.explanation ?: ""
-                    )
-                )
-                prepResults = out.toList()
-            }
-            if (out.isNotEmpty()) {
-                SettingsStore.recordPrep()
-                Telemetry.trackPrep(context, out.size)
-            }
-            prepLoading = false
-        }
-    }
-
-    val galleryLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.GetMultipleContents()
-    ) { uris ->
-        if (uris.isNotEmpty()) runPrepPhotos(uris)
-    }
-
-    fun applyAppIcon(index: Int) {
-        val names = listOf("IconDark", "IconCoral", "IconBlue", "IconGreen", "IconViolet", "IconWhite")
-        val pm = context.packageManager
-        names.forEachIndexed { i, alias ->
-            try {
-                pm.setComponentEnabledSetting(
-                    ComponentName(context.packageName, "com.testhelper.app.$alias"),
-                    if (i == index) PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-                    else PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-                    PackageManager.DONT_KILL_APP
-                )
-            } catch (_: Exception) {
-            }
-        }
-    }
-
     fun openUpdateChannel(overrideUrl: String = "") {
         val url = overrideUrl.ifBlank { BuildConfig.TG_CHANNEL_URL }.ifBlank { "https://t.me/qrewsolver" }
         try {
@@ -564,7 +364,6 @@ private fun HelperScreen() {
     }
 
     LaunchedEffect(Unit) {
-        applyAppIcon(SettingsStore.appIcon)
         updateBanner = UpdateChecker.bannerInfo(context)
         GateChecker.checkAsync(context) { decision ->
             gateDecision = decision
@@ -597,7 +396,6 @@ private fun HelperScreen() {
     val palette = if (dark) DarkPalette else LightPalette
     val batteryOk = ignoringBattery || autostartAllowed
     val batteryTitle = if (isXiaomi) "Автозапуск і фон" else "Робота у фоні"
-    val hasAccess = SettingsStore.hasOwnProvider() || SettingsStore.hasActivePremium()
 
     MaterialTheme(
         colorScheme = appColorScheme(palette, dark),
@@ -723,7 +521,6 @@ private fun HelperScreen() {
                                 modifier = Modifier.navigationBarsPadding()
                             ) {
                                 NavItem(AppScreen.HOME, Icons.Filled.Home, screen) { screen = it }
-                                NavItem(AppScreen.PREP, Icons.Filled.Search, screen) { screen = it }
                                 if (BuildConfig.VIDEO_SECTION) {
                                     NavItem(AppScreen.VIDEO, Icons.Filled.PlayArrow, screen) { screen = it }
                                 }
@@ -739,178 +536,167 @@ private fun HelperScreen() {
                             .padding(padding)
                             .background(palette.bg)
                     ) {
-                        when (screen) {
-                            AppScreen.HOME -> HomeScreen(
-                                serviceOn = serviceOn,
-                                hasOverlay = hasOverlay,
-                                batteryOk = batteryOk,
-                                hasAccess = hasAccess,
-                                dark = dark,
-                                onToggleTheme = { setThemeMode(if (dark) "light" else "dark") },
-                                mode = mode,
-                                onModeChange = {
-                                    mode = it
-                                    SettingsStore.mode = it
-                                },
-                                onStart = { launchAssistant() },
-                                onStop = { stopAssistant() },
-                                batteryTitle = batteryTitle,
-                                onOverlayClick = { openOverlaySettings(context) },
-                                onBatteryClick = { showOemHint = true },
-                                onOpenOwnKey = { screen = AppScreen.OWN_KEY },
-                                updateBanner = updateBanner,
-                                onUpdateOpen = {
-                                    updateBanner?.let {
-                                        updateAutoStart = false
-                                        updateInfo = it
+                        AnimatedContent(
+                            targetState = screen,
+                            transitionSpec = {
+                                fadeIn(tween(220)) togetherWith fadeOut(tween(140))
+                            },
+                            label = "screen"
+                        ) { currentScreen ->
+                            when (currentScreen) {
+                                AppScreen.HOME -> HomeScreen(
+                                    serviceOn = serviceOn,
+                                    hasOverlay = hasOverlay,
+                                    batteryOk = batteryOk,
+                                    dark = dark,
+                                    onToggleTheme = { setThemeMode(if (dark) "light" else "dark") },
+                                    mode = mode,
+                                    onModeChange = {
+                                        mode = it
+                                        SettingsStore.mode = it
+                                    },
+                                    onStart = { launchAssistant() },
+                                    onStop = { stopAssistant() },
+                                    onOverlayClick = { openOverlaySettings(context) },
+                                    onBatteryClick = { showOemHint = true },
+                                    onOpenOwnKey = { screen = AppScreen.OWN_KEY },
+                                    onOpenHistory = { screen = AppScreen.HISTORY },
+                                    history = history,
+                                    statsLaunches = statsLaunches,
+                                    statsAnswers = statsAnswers,
+                                    updateBanner = updateBanner,
+                                    onUpdateOpen = {
+                                        updateBanner?.let {
+                                            updateAutoStart = false
+                                            updateInfo = it
+                                        }
+                                    },
+                                    onUpdateAction = {
+                                        updateBanner?.let {
+                                            updateAutoStart = true
+                                            updateInfo = it
+                                        }
+                                    },
+                                    onUpdateHide = {
+                                        updateBanner?.let { info ->
+                                            UpdateChecker.hideBanner(context, info.version)
+                                            updateBanner = null
+                                        }
                                     }
-                                },
-                                onUpdateAction = {
-                                    updateBanner?.let {
-                                        updateAutoStart = true
-                                        updateInfo = it
+                                )
+                                AppScreen.VIDEO -> VideoScreen(
+                                    videoMode = videoMode,
+                                    onVideoModeChange = {
+                                        videoMode = it
+                                        SettingsStore.videoMode = it
+                                    },
+                                    serviceOn = serviceOn,
+                                    hasOverlay = hasOverlay,
+                                    onStart = { launchAssistant() },
+                                    onStop = { stopAssistant() },
+                                    customAnswers = filmingCustom,
+                                    onCustomCount = { n ->
+                                        val resized = List(n) { i -> filmingCustom.getOrNull(i) ?: "" }
+                                        filmingCustom = resized
+                                        SettingsStore.filmingCustom = resized
+                                    },
+                                    onCustomLetter = { idx, letter ->
+                                        val updated = filmingCustom.toMutableList()
+                                        if (idx in updated.indices) {
+                                            updated[idx] = letter
+                                            filmingCustom = updated
+                                            SettingsStore.filmingCustom = updated
+                                        }
+                                    },
+                                    onResetCustom = {
+                                        val defaults = PresetAnswers.filming8.map { it.letter }
+                                        filmingCustom = defaults
+                                        SettingsStore.filmingCustom = defaults
                                     }
-                                },
-                                onUpdateHide = {
-                                    updateBanner?.let { info ->
-                                        UpdateChecker.hideBanner(context, info.version)
-                                        updateBanner = null
-                                    }
-                                }
-                            )
-                            AppScreen.PREP -> PrepScreen(
-                                input = prepInput,
-                                onInputChange = { prepInput = it },
-                                loading = prepLoading,
-                                results = prepResults,
-                                onAnalyze = { runPrepText() },
-                                onPickPhotos = { galleryLauncher.launch("image/*") },
-                                mode = prepMode,
-                                onModeChange = { prepMode = it }
-                            )
-                            AppScreen.VIDEO -> VideoScreen(
-                                videoMode = videoMode,
-                                onVideoModeChange = {
-                                    videoMode = it
-                                    SettingsStore.videoMode = it
-                                },
-                                serviceOn = serviceOn,
-                                hasOverlay = hasOverlay,
-                                onStart = { launchAssistant() },
-                                onStop = { stopAssistant() },
-                                customAnswers = filmingCustom,
-                                onCustomCount = { n ->
-                                    val resized = List(n) { i -> filmingCustom.getOrNull(i) ?: "" }
-                                    filmingCustom = resized
-                                    SettingsStore.filmingCustom = resized
-                                },
-                                onCustomLetter = { idx, letter ->
-                                    val updated = filmingCustom.toMutableList()
-                                    if (idx in updated.indices) {
-                                        updated[idx] = letter
-                                        filmingCustom = updated
-                                        SettingsStore.filmingCustom = updated
-                                    }
-                                },
-                                onResetCustom = {
-                                    val defaults = PresetAnswers.filming8.map { it.letter }
-                                    filmingCustom = defaults
-                                    SettingsStore.filmingCustom = defaults
-                                }
-                            )
-                            AppScreen.OWN_KEY -> OwnKeyScreen(
-                                onBack = { screen = AppScreen.SETTINGS }
-                            )
-                            AppScreen.SETTINGS -> SettingsScreen(
-                                themeMode = themeMode,
-                                onThemeMode = { setThemeMode(it) },
-                                bubbleDp = bubbleDp,
-                                onBubbleChange = {
-                                    bubbleDp = it
-                                    SettingsStore.bubbleSizeDp = it.toInt()
-                                    sendBubbleUpdate()
-                                },
-                                bubbleAlpha = bubbleAlpha,
-                                onBubbleAlphaChange = {
-                                    bubbleAlpha = it
-                                    SettingsStore.bubbleAlpha = it
-                                    sendBubbleUpdate()
-                                },
-                                answerOutput = answerOutput,
-                                onAnswerOutput = {
-                                    answerOutput = it
-                                    SettingsStore.answerOutput = it
-                                },
-                                answerCardSize = answerCardSize,
-                                onAnswerCardSize = {
-                                    answerCardSize = it
-                                    SettingsStore.answerCardSize = it
-                                },
-                                showExplanation = showExplanation,
-                                onShowExplanation = {
-                                    showExplanation = it
-                                    SettingsStore.showExplanation = it
-                                },
-                                vibration = vibration,
-                                onVibration = {
-                                    vibration = it
-                                    SettingsStore.vibration = it
-                                },
-                                answerDisplay = answerDisplay,
-                                onAnswerDisplay = {
-                                    answerDisplay = it
-                                    SettingsStore.answerDisplay = it
-                                },
-                                answerHoldSec = answerHoldSec,
-                                onAnswerHoldSec = {
-                                    answerHoldSec = it
-                                    SettingsStore.answerHoldSec = it
-                                },
-                                stealth = stealth,
-                                onStealth = {
-                                    stealth = it
-                                    SettingsStore.stealthMode = it
-                                    sendBubbleUpdate()
-                                    Telemetry.trackEvent(
-                                        context, "stealth_changed",
-                                        JSONObject().put("enabled", it)
-                                    )
-                                },
-                                bubbleColor = bubbleColor,
-                                onBubbleColor = {
-                                    bubbleColor = it
-                                    SettingsStore.bubbleColor = it
-                                    sendBubbleUpdate()
-                                    Telemetry.trackEvent(
-                                        context, "bubble_color_changed",
-                                        JSONObject().put("index", it)
-                                    )
-                                },
-                                appIcon = appIcon,
-                                onAppIcon = {
-                                    appIcon = it
-                                    SettingsStore.appIcon = it
-                                    applyAppIcon(it)
-                                    Telemetry.trackEvent(
-                                        context, "icon_changed",
-                                        JSONObject().put("index", it)
-                                    )
-                                    Toast.makeText(context, "Іконку змінено", Toast.LENGTH_SHORT).show()
-                                },
-                                onOpenOwnKey = { screen = AppScreen.OWN_KEY },
-                                onOpenTelegram = { openTelegramChannel() },
-                                onUpdateFound = { updateInfo = it },
-                                statsLaunches = statsLaunches,
-                                statsAnswers = statsAnswers
-                            )
-                            AppScreen.HISTORY -> HistoryScreen(
-                                history = history,
-                                onClear = {
-                                    SettingsStore.clearHistory()
-                                    history = emptyList()
-                                },
-                                onGoHome = { screen = AppScreen.HOME }
-                            )
+                                )
+                                AppScreen.OWN_KEY -> OwnKeyScreen(
+                                    onBack = { screen = AppScreen.SETTINGS }
+                                )
+                                AppScreen.SETTINGS -> SettingsScreen(
+                                    themeMode = themeMode,
+                                    onThemeMode = { setThemeMode(it) },
+                                    bubbleDp = bubbleDp,
+                                    onBubbleChange = {
+                                        bubbleDp = it
+                                        SettingsStore.bubbleSizeDp = it.toInt()
+                                        sendBubbleUpdate()
+                                    },
+                                    bubbleAlpha = bubbleAlpha,
+                                    onBubbleAlphaChange = {
+                                        bubbleAlpha = it
+                                        SettingsStore.bubbleAlpha = it
+                                        sendBubbleUpdate()
+                                    },
+                                    answerOutput = answerOutput,
+                                    onAnswerOutput = {
+                                        answerOutput = it
+                                        SettingsStore.answerOutput = it
+                                    },
+                                    answerCardSize = answerCardSize,
+                                    onAnswerCardSize = {
+                                        answerCardSize = it
+                                        SettingsStore.answerCardSize = it
+                                    },
+                                    showExplanation = showExplanation,
+                                    onShowExplanation = {
+                                        showExplanation = it
+                                        SettingsStore.showExplanation = it
+                                    },
+                                    vibration = vibration,
+                                    onVibration = {
+                                        vibration = it
+                                        SettingsStore.vibration = it
+                                    },
+                                    answerDisplay = answerDisplay,
+                                    onAnswerDisplay = {
+                                        answerDisplay = it
+                                        SettingsStore.answerDisplay = it
+                                    },
+                                    answerHoldSec = answerHoldSec,
+                                    onAnswerHoldSec = {
+                                        answerHoldSec = it
+                                        SettingsStore.answerHoldSec = it
+                                    },
+                                    stealth = stealth,
+                                    onStealth = {
+                                        stealth = it
+                                        SettingsStore.stealthMode = it
+                                        sendBubbleUpdate()
+                                        Telemetry.trackEvent(
+                                            context, "stealth_changed",
+                                            JSONObject().put("enabled", it)
+                                        )
+                                    },
+                                    bubbleColor = bubbleColor,
+                                    onBubbleColor = {
+                                        bubbleColor = it
+                                        SettingsStore.bubbleColor = it
+                                        sendBubbleUpdate()
+                                        Telemetry.trackEvent(
+                                            context, "bubble_color_changed",
+                                            JSONObject().put("index", it)
+                                        )
+                                    },
+                                    onOpenOwnKey = { screen = AppScreen.OWN_KEY },
+                                    onOpenTelegram = { openTelegramChannel() },
+                                    onUpdateFound = { updateInfo = it },
+                                    statsLaunches = statsLaunches,
+                                    statsAnswers = statsAnswers
+                                )
+                                AppScreen.HISTORY -> HistoryScreen(
+                                    history = history,
+                                    onClear = {
+                                        SettingsStore.clearHistory()
+                                        history = emptyList()
+                                    },
+                                    onGoHome = { screen = AppScreen.HOME }
+                                )
+                            }
                         }
                     }
                 }
@@ -996,19 +782,6 @@ private fun HelperScreen() {
     }
 }
 
-/** Options typed after a text question ("А) ...", "1. ...") for stats audit. */
-private fun extractOptionsFromText(text: String): List<String> {
-    val out = mutableListOf<String>()
-    val marker = Regex("""^(?:[А-ЯҐЄІЇа-яґєіїA-Za-z]|\d+)[\.\)]\s+(.+)$""")
-    for (rawLine in text.lines()) {
-        val m = marker.find(rawLine.trim()) ?: continue
-        val opt = m.groupValues[1].trim()
-        if (opt.isNotBlank()) out.add(opt.take(160))
-        if (out.size >= 12) break
-    }
-    return out
-}
-
 private fun isIgnoringBattery(context: Context): Boolean {
     val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
     return pm.isIgnoringBatteryOptimizations(context.packageName)
@@ -1062,7 +835,7 @@ private fun openBatterySettings(context: Context, isXiaomi: Boolean) {
     if (isXiaomi) {
         try {
             val autostart = Intent().setComponent(
-                ComponentName(
+                android.content.ComponentName(
                     "com.miui.securitycenter",
                     "com.miui.permcenter.autostart.AutoStartManagementActivity"
                 )
@@ -1109,11 +882,11 @@ private fun androidx.compose.foundation.layout.RowScope.NavItem(
     NavigationBarItem(
         selected = current == target,
         onClick = { onSelect(target) },
-        icon = { Icon(icon, contentDescription = target.title, modifier = Modifier.size(21.dp)) },
+        icon = { Icon(icon, contentDescription = target.title, modifier = Modifier.size(22.dp)) },
         label = {
             Text(
                 target.title,
-                fontSize = if (BuildConfig.VIDEO_SECTION) 9.5.sp else 10.5.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -1122,25 +895,11 @@ private fun androidx.compose.foundation.layout.RowScope.NavItem(
         colors = NavigationBarItemDefaults.colors(
             selectedIconColor = p.accent,
             selectedTextColor = p.accent,
-            indicatorColor = p.accentSoft,
+            indicatorColor = p.accentSoft2,
             unselectedIconColor = p.muted,
             unselectedTextColor = p.muted
         )
     )
-}
-
-private fun modeShortLabel(mode: AssistMode): String = when (mode) {
-    AssistMode.FAST -> "Швидкий"
-    AssistMode.BALANCED -> "Баланс"
-    AssistMode.AUTO -> "Авто"
-    AssistMode.MAX -> "Макс"
-}
-
-private fun modeHint(mode: AssistMode): String = when (mode) {
-    AssistMode.FAST -> "Найшвидша відповідь, менше міркувань."
-    AssistMode.BALANCED -> "Компроміс між швидкістю й точністю."
-    AssistMode.AUTO -> "Сам обирає режим під кожне питання."
-    AssistMode.MAX -> "Найбільша точність, відповідь повільніша."
 }
 
 @Composable
@@ -1148,48 +907,63 @@ private fun HomeScreen(
     serviceOn: Boolean,
     hasOverlay: Boolean,
     batteryOk: Boolean,
-    hasAccess: Boolean,
     dark: Boolean,
     onToggleTheme: () -> Unit,
     mode: AssistMode,
     onModeChange: (AssistMode) -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
-    batteryTitle: String,
     onOverlayClick: () -> Unit,
     onBatteryClick: () -> Unit,
     onOpenOwnKey: () -> Unit = {},
+    onOpenHistory: () -> Unit = {},
+    history: List<HistoryItem> = emptyList(),
+    statsLaunches: Int = 0,
+    statsAnswers: Int = 0,
     updateBanner: UpdateChecker.Info? = null,
     onUpdateOpen: () -> Unit = {},
     onUpdateAction: () -> Unit = {},
     onUpdateHide: () -> Unit = {}
 ) {
     val p = LocalPalette.current
+    val todayAnswers = SettingsStore.todayAnswerCount()
+    val ownCfg = SettingsStore.ownProviderConfig()
+    val ownPreset = OwnProviders.byId(SettingsStore.ownProvider)
+    val premiumActive = SettingsStore.hasActivePremium()
+    val hasAccess = ownCfg != null || premiumActive
+
     ScreenColumn {
-        // Header: logo + wordmark + quiet theme toggle
+        // Header: brand + quiet theme switch
         Row(verticalAlignment = Alignment.CenterVertically) {
-            LogoBox(34)
-            Spacer(Modifier.width(10.dp))
+            LogoBox(38)
+            Spacer(Modifier.width(11.dp))
             Text(
                 buildAnnotatedString {
                     append("Solver")
                     withStyle(SpanStyle(color = p.accent)) { append(".") }
                 },
-                fontSize = 21.sp,
+                fontSize = 22.sp,
                 fontWeight = FontWeight.ExtraBold,
                 color = p.ink,
                 modifier = Modifier.weight(1f)
             )
             Box(
                 Modifier
-                    .size(38.dp)
+                    .size(40.dp)
+                    .shadow(
+                        elevation = if (p.isDark) 0.dp else 4.dp,
+                        shape = CircleShape,
+                        ambientColor = Color(0xFF1C2050).copy(alpha = 0.06f),
+                        spotColor = Color(0xFF1C2050).copy(alpha = 0.10f)
+                    )
                     .clip(CircleShape)
-                    .background(p.soft)
+                    .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
+                    .border(1.dp, p.stroke, CircleShape)
                     .clickable(onClick = onToggleTheme),
                 contentAlignment = Alignment.Center
             ) {
                 if (dark) {
-                    Text("☀", fontSize = 16.sp, color = p.body, textAlign = TextAlign.Center)
+                    Text("☀", fontSize = 17.sp, color = p.body, textAlign = TextAlign.Center)
                 } else {
                     Icon(
                         painter = painterResource(R.drawable.ic_moon),
@@ -1201,8 +975,7 @@ private fun HomeScreen(
             }
         }
 
-        // Quiet update reminder. The dialog nudges once; after "Пізніше" this
-        // strip keeps the new version reachable without blocking the screen.
+        // Quiet update reminder.
         var shownBanner by remember { mutableStateOf(updateBanner) }
         LaunchedEffect(updateBanner) {
             if (updateBanner != null) shownBanner = updateBanner
@@ -1222,169 +995,358 @@ private fun HomeScreen(
             }
         }
 
-        // Single calm status/action card.
-        AppCard(padding = 20.dp, spacing = 12.dp) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(if (serviceOn) p.success else p.warning)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    if (serviceOn) "Помічник активний" else "Помічник на паузі",
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (serviceOn) p.success else p.muted
-                )
-            }
-            Text(
-                when {
-                    serviceOn -> "Працює"
-                    !hasAccess -> "Підключіть доступ"
-                    !hasOverlay -> "Дозвольте показ поверх вікон"
-                    else -> "Готовий до запуску"
-                },
-                fontSize = 24.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = p.ink
-            )
-            Text(
-                when {
-                    serviceOn -> "Натисніть кнопку на екрані тесту, щоб побачити відповідь."
-                    !hasAccess -> "Додайте свій API-ключ — це займе пару хвилин."
-                    !hasOverlay -> "Без цього дозволу кнопка не зʼявиться на екрані тесту."
-                    else -> "Натисніть «Запустити» перед початком тесту."
-                },
-                fontSize = 13.5.sp,
-                lineHeight = 19.sp,
-                color = p.muted
-            )
-            if (!serviceOn) {
-                PrimaryButton(
-                    text = when {
-                        !hasAccess -> "Додати ключ"
-                        !hasOverlay -> "Дозволити поверх вікон"
-                        else -> "Запустити"
-                    },
-                    onClick = onStart,
-                    icon = if (hasAccess && hasOverlay) Icons.Filled.PlayArrow else null
-                )
-            } else {
-                SecondaryButton(
-                    text = "Вимкнути",
-                    onClick = onStop,
-                    icon = Icons.Filled.Close
-                )
-            }
+        // Rich dark hero card.
+        val heroShape = RoundedCornerShape(28.dp)
+        val infinite = rememberInfiniteTransition(label = "heroPulse")
+        val pulse by infinite.animateFloat(
+            initialValue = 1f,
+            targetValue = 0.35f,
+            animationSpec = infiniteRepeatable(tween(1100), RepeatMode.Reverse),
+            label = "heroPulseAlpha"
+        )
+        val heroPill = when {
+            serviceOn -> "АКТИВНО"
+            !hasAccess -> "ПОТРІБЕН КЛЮЧ"
+            !hasOverlay -> "ПОТРІБЕН ДОЗВІЛ"
+            else -> "ГОТОВО ДО ЗАПУСКУ"
         }
-
-        // Checklist appears only while something is still missing.
-        val missing = buildList {
-            if (!hasAccess) {
-                add(SetupItem("Немає API-ключа", "Додайте ключ, щоб отримувати відповіді.", "Додати", onOpenOwnKey))
-            }
-            if (!hasOverlay) {
-                add(SetupItem("Немає дозволу поверх вікон", "Кнопка має бути видима на екрані тесту.", "Дозволити", onOverlayClick))
-            }
-            if (!batteryOk) {
-                add(SetupItem(batteryTitle, "Щоб система не зупиняла помічника під час тесту.", "Дозволити", onBatteryClick))
-            }
+        val heroDot = when {
+            serviceOn -> p.success
+            !hasAccess || !hasOverlay -> Color(0xFFFFC66B)
+            else -> Color(0xFF9EA6FF)
         }
-        if (missing.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SectionLabel("Щоб усе працювало")
-                AppCard(padding = 6.dp, spacing = 0.dp) {
-                    missing.forEachIndexed { index, item ->
-                        SetupRow(
-                            title = item.title,
-                            subtitle = item.subtitle,
-                            action = item.action,
-                            onClick = item.onClick
+        val heroTitle = when {
+            serviceOn -> "Помічник працює"
+            !hasAccess -> "Підключіть доступ"
+            !hasOverlay -> "Дозвольте показ"
+            else -> "Усе готово"
+        }
+        val heroSubtitle = when {
+            serviceOn -> "Натисніть кнопку на екрані тесту."
+            !hasAccess -> "Додайте API-ключ — це безкоштовно."
+            !hasOverlay -> "Щоб кнопка була видна на тесті."
+            else -> "Запустіть перед початком тесту."
+        }
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .shadow(
+                    elevation = if (p.isDark) 0.dp else 20.dp,
+                    shape = heroShape,
+                    ambientColor = p.accent.copy(alpha = 0.20f),
+                    spotColor = p.accent.copy(alpha = 0.32f)
+                )
+                .clip(heroShape)
+                .background(Brush.linearGradient(listOf(p.heroStart, p.heroEnd)))
+                .border(1.dp, Color.White.copy(alpha = 0.08f), heroShape)
+        ) {
+            Box(
+                Modifier
+                    .size(250.dp)
+                    .align(Alignment.TopEnd)
+                    .offset(x = 90.dp, y = (-100).dp)
+                    .background(
+                        Brush.radialGradient(
+                            listOf(p.accent2.copy(alpha = 0.55f), Color.Transparent)
+                        ),
+                        CircleShape
+                    )
+            )
+            Box(
+                Modifier
+                    .size(190.dp)
+                    .align(Alignment.BottomStart)
+                    .offset(x = (-80).dp, y = 80.dp)
+                    .background(
+                        Brush.radialGradient(
+                            listOf(p.accent.copy(alpha = 0.42f), Color.Transparent)
+                        ),
+                        CircleShape
+                    )
+            )
+            Column(
+                Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color.White.copy(alpha = 0.10f))
+                            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(50))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(heroDot.copy(alpha = if (serviceOn) pulse else 1f))
                         )
-                        if (index < missing.lastIndex) {
-                            HorizontalDivider(
-                                color = p.stroke,
-                                modifier = Modifier.padding(horizontal = 12.dp)
-                            )
-                        }
+                        Spacer(Modifier.width(7.dp))
+                        Text(
+                            heroPill,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp,
+                            color = Color.White.copy(alpha = 0.88f)
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.09f))
+                            .border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("✦", fontSize = 15.sp, color = Color.White.copy(alpha = 0.90f))
                     }
                 }
-            }
-        }
-
-        // Compact mode picker instead of four large cards.
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Режим відповідей", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                AssistMode.values().forEach { item ->
-                    ChoiceChip(
-                        label = modeShortLabel(item),
-                        selected = mode == item,
-                        onClick = { onModeChange(item) },
-                        modifier = Modifier.weight(1f)
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(
+                        heroTitle,
+                        fontSize = 26.sp,
+                        lineHeight = 31.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = p.heroText
+                    )
+                    Text(
+                        heroSubtitle,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        color = p.heroSub
+                    )
+                }
+                Spacer(Modifier.height(2.dp))
+                if (serviceOn) {
+                    HeroGhostButton(
+                        text = "Вимкнути",
+                        onClick = onStop,
+                        icon = Icons.Filled.Close
+                    )
+                } else {
+                    HeroPrimaryButton(
+                        text = when {
+                            !hasAccess -> "Додати ключ"
+                            !hasOverlay -> "Дозволити показ"
+                            else -> "Запустити"
+                        },
+                        onClick = onStart,
+                        icon = if (hasAccess && hasOverlay) Icons.Filled.PlayArrow else null
                     )
                 }
             }
-            Text(modeHint(mode), fontSize = 12.sp, lineHeight = 16.sp, color = p.muted)
+        }
+
+        // Readiness tiles — always show what is ready and what needs attention.
+        SectionHeader("Готовність")
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            StatusTile(
+                title = "Ключ",
+                value = when {
+                    ownCfg != null -> "Готово"
+                    premiumActive -> "Активовано"
+                    else -> "Додати"
+                },
+                done = hasAccess,
+                modifier = Modifier.weight(1f),
+                onClick = onOpenOwnKey
+            )
+            StatusTile(
+                title = "Поверх вікон",
+                value = if (hasOverlay) "Готово" else "Дозволити",
+                done = hasOverlay,
+                modifier = Modifier.weight(1f),
+                onClick = onOverlayClick
+            )
+            StatusTile(
+                title = "Фон",
+                value = if (batteryOk) "Готово" else "Дозволити",
+                done = batteryOk,
+                modifier = Modifier.weight(1f),
+                onClick = onBatteryClick
+            )
+        }
+
+        // Compact mode grid (2x2) with clear selected state.
+        SectionHeader("Режим відповідей")
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            AssistMode.values().toList().chunked(2).forEach { rowItems ->
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    rowItems.forEach { item ->
+                        ModeTile(
+                            item = item,
+                            selected = mode == item,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onModeChange(item) }
+                        )
+                    }
+                    if (rowItems.size == 1) Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+
+        // Device activity snapshot.
+        SectionHeader("Активність")
+        AppCard(padding = 16.dp, spacing = 0.dp) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                MetricCell("Сьогодні", todayAnswers, Modifier.weight(1f))
+                Box(Modifier.width(1.dp).height(38.dp).background(p.stroke))
+                MetricCell("Відповідей", statsAnswers, Modifier.weight(1f))
+                Box(Modifier.width(1.dp).height(38.dp).background(p.stroke))
+                MetricCell("Запусків", statsLaunches, Modifier.weight(1f))
+            }
+        }
+
+        if (history.isNotEmpty()) {
+            val last = history.first()
+            SectionHeader("Остання відповідь")
+            AppCard(onClick = onOpenHistory, padding = 16.dp, spacing = 6.dp) {
+                if (last.question.isNotBlank()) {
+                    Text(
+                        last.question,
+                        fontSize = 12.sp,
+                        color = p.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    last.answer,
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = p.ink,
+                    lineHeight = 20.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (last.timeMs > 0) {
+                        Text(
+                            SimpleDateFormat("dd.MM • HH:mm", Locale("uk")).format(Date(last.timeMs)),
+                            fontSize = 11.sp,
+                            color = p.faint
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text("Історія →", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = p.accent)
+                }
+            }
         }
 
         Spacer(Modifier.height(2.dp))
     }
 }
 
-private data class SetupItem(
-    val title: String,
-    val subtitle: String,
-    val action: String,
-    val onClick: () -> Unit
-)
-
 @Composable
-private fun SetupRow(
+private fun StatusTile(
     title: String,
-    subtitle: String,
-    action: String,
+    value: String,
+    done: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     val p = LocalPalette.current
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 13.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            Modifier
-                .size(8.dp)
-                .clip(CircleShape)
-                .background(p.warning)
-        )
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
-            Text(subtitle, fontSize = 11.5.sp, lineHeight = 15.sp, color = p.muted)
-        }
-        Spacer(Modifier.width(8.dp))
-        Box(
-            Modifier
-                .clip(RoundedCornerShape(50))
-                .background(p.accentSoft)
-                .padding(horizontal = 11.dp, vertical = 6.dp)
-        ) {
-            Text(action, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.accentDeep)
+    AppCard(modifier = modifier, onClick = onClick, padding = 12.dp, spacing = 8.dp) {
+        StatusMark(done = done, size = 26.dp)
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                title,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = p.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                value,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (done) p.success else p.warning,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
 
-/**
- * Small inline card on Home that keeps a new release visible after the update
- * dialog was dismissed. Tapping the card reopens the full notes dialog, the
- * "Оновити" pill goes straight to the download channel and the cross hides
- * the reminder for the same 48h window as the dialog.
- */
+@Composable
+private fun ModeTile(
+    item: AssistMode,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val p = LocalPalette.current
+    SelectableCard(
+        selected = selected,
+        onClick = onClick,
+        modifier = modifier,
+        padding = 13.dp
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(
+                        if (selected) Brush.linearGradient(listOf(p.accentFill, p.accent2))
+                        else SolidColor(p.card)
+                    )
+                    .border(1.dp, if (selected) Color.Transparent else p.stroke, RoundedCornerShape(11.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                val tint = if (selected) p.onAccent else p.accent
+                when (item) {
+                    AssistMode.FAST -> Icon(
+                        painter = painterResource(R.drawable.ic_star),
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    AssistMode.BALANCED -> Icon(Icons.Filled.CheckCircle, null, tint = tint, modifier = Modifier.size(18.dp))
+                    AssistMode.AUTO -> Icon(Icons.Filled.Refresh, null, tint = tint, modifier = Modifier.size(18.dp))
+                    AssistMode.MAX -> Icon(Icons.Filled.Star, null, tint = tint, modifier = Modifier.size(18.dp))
+                }
+            }
+            Spacer(Modifier.width(9.dp))
+            Text(
+                item.title,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (selected) p.accentDeep else p.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text(
+            item.description,
+            fontSize = 11.5.sp,
+            color = p.muted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun MetricCell(label: String, value: Int, modifier: Modifier = Modifier) {
+    val p = LocalPalette.current
+    Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(value.toString(), fontSize = 21.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
+        Spacer(Modifier.height(2.dp))
+        Text(label, fontSize = 11.sp, color = p.muted, maxLines = 1)
+    }
+}
+
 @Composable
 private fun UpdateBannerCard(
     version: String,
@@ -1393,73 +1355,71 @@ private fun UpdateBannerCard(
     onHide: () -> Unit
 ) {
     val p = LocalPalette.current
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(p.card)
-            .border(1.dp, p.stroke, RoundedCornerShape(16.dp))
-            .clickable(onClick = onOpen)
-            .padding(start = 12.dp, end = 4.dp, top = 9.dp, bottom = 9.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
+    AppCard(onClick = onOpen, padding = 0.dp, spacing = 0.dp) {
+        Row(
             Modifier
-                .size(32.dp)
-                .clip(CircleShape)
-                .background(p.accentSoft),
-            contentAlignment = Alignment.Center
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                Icons.Filled.Refresh,
-                contentDescription = null,
-                tint = p.accent,
-                modifier = Modifier.size(17.dp)
-            )
-        }
-        Spacer(Modifier.width(10.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                "Доступне оновлення",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = p.ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                "Версія $version",
-                fontSize = 11.5.sp,
-                color = p.muted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Spacer(Modifier.width(6.dp))
-        Box(
-            Modifier
-                .heightIn(min = 32.dp)
-                .clip(RoundedCornerShape(50))
-                .background(p.accentFill)
-                .clickable(onClick = onUpdate)
-                .padding(horizontal = 13.dp, vertical = 6.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text("Оновити", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.onAccent)
-        }
-        Box(
-            Modifier
-                .size(32.dp)
-                .clip(CircleShape)
-                .clickable(onClick = onHide),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                Icons.Filled.Close,
-                contentDescription = "Сховати нагадування",
-                tint = p.muted,
-                modifier = Modifier.size(14.dp)
-            )
+            Box(
+                Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Brush.linearGradient(listOf(p.accentFill, p.accent2))),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.Refresh,
+                    contentDescription = null,
+                    tint = p.onAccent,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "Доступне оновлення",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = p.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    "Версія $version",
+                    fontSize = 11.5.sp,
+                    color = p.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+            Box(
+                Modifier
+                    .heightIn(min = 34.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Brush.linearGradient(listOf(p.accentFill, p.accent2)))
+                    .clickable(onClick = onUpdate)
+                    .padding(horizontal = 13.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("Оновити", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.onAccent)
+            }
+            Box(
+                Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onHide),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.Close,
+                    contentDescription = "Сховати нагадування",
+                    tint = p.muted,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
         }
     }
 }
@@ -1481,7 +1441,7 @@ private fun VideoScreen(
     ScreenColumn {
         ScreenHeader(title = "Відео", subtitle = "Окремий розділ для зйомки ролика")
 
-        AppCard {
+        AppCard(padding = 16.dp) {
             SettingToggle("Режим зйомки", videoMode, onVideoModeChange)
             Text(
                 "Без захоплення екрана (запис не перебивається): натискайте зірку на кожному питанні по порядку — кнопка покаже готову відповідь літерою.",
@@ -1492,7 +1452,7 @@ private fun VideoScreen(
         }
 
         if (BuildConfig.VIDEO_SECTION) {
-            AppCard {
+            AppCard(padding = 16.dp) {
                 Text("Свої відповіді для зйомки", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
                 Text(
                     "Постав кількість питань і для кожного обери літеру правильного варіанту. При запуску відповіді йтимуть саме в цьому порядку.",
@@ -1560,9 +1520,7 @@ private fun VideoScreen(
                         }
                     }
                 }
-                TextButton(onClick = onResetCustom) {
-                    Text("Повернути стандартні", fontSize = 13.sp, color = p.accent)
-                }
+                LinkButton("Повернути стандартні", onClick = onResetCustom)
             }
         }
 
@@ -1595,148 +1553,6 @@ private fun VideoScreen(
 }
 
 @Composable
-private fun PrepScreen(
-    input: String,
-    onInputChange: (String) -> Unit,
-    loading: Boolean,
-    results: List<PrepItem>,
-    onAnalyze: () -> Unit,
-    onPickPhotos: () -> Unit,
-    mode: AssistMode,
-    onModeChange: (AssistMode) -> Unit
-) {
-    val p = LocalPalette.current
-    val context = LocalContext.current
-    ScreenColumn {
-        ScreenHeader(
-            title = "Перевір себе",
-            subtitle = "Спробуйте питання текстом або фото — без запуску на тесті",
-        )
-
-        AppCard {
-            Text("Режим перевірки", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.body)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                AssistMode.values().forEach { item ->
-                    ChoiceChip(
-                        label = modeShortLabel(item),
-                        selected = mode == item,
-                        onClick = { onModeChange(item) },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-            TextButton(
-                onClick = {
-                    onInputChange(
-                        "Скільки буде 7 × 8?\n" +
-                            "Який хімічний символ кисню?\n" +
-                            "Хто написав «Кобзаря»?"
-                    )
-                },
-                contentPadding = PaddingValues(0.dp)
-            ) {
-                Text("Спробувати приклад", fontSize = 13.sp, color = p.accent)
-            }
-            AppTextField(
-                value = input,
-                onValueChange = onInputChange,
-                label = "Питання",
-                placeholder = "Кожне питання з нового рядка",
-                singleLine = false,
-                minLines = 5,
-                maxLines = 10
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                PrimaryButton(
-                    text = if (loading) "Думаю…" else "Отримати відповіді",
-                    onClick = onAnalyze,
-                    enabled = !loading,
-                    modifier = Modifier.weight(1.3f)
-                )
-                SecondaryButton(
-                    text = "З фото",
-                    onClick = onPickPhotos,
-                    enabled = !loading,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-
-        if (results.isNotEmpty()) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "Відповіді (${results.size})",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = p.ink,
-                    modifier = Modifier.weight(1f)
-                )
-                TextButton(onClick = {
-                    val text = results.mapIndexed { i, it ->
-                        "${i + 1}) ${it.question}\n${it.letter} — ${it.text}"
-                    }.joinToString("\n\n")
-                    val clipboard =
-                        context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("answers", text))
-                    Toast.makeText(context, "Скопійовано ${results.size} відповідей", Toast.LENGTH_SHORT).show()
-                }) {
-                    Text("Копіювати все", fontSize = 13.sp, color = p.accent)
-                }
-            }
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                results.forEach { item ->
-                    AppCard(padding = 16.dp, spacing = 6.dp) {
-                        Text(item.question, fontSize = 12.5.sp, color = p.muted, lineHeight = 17.sp)
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (item.letter.isNotBlank()) {
-                                Box(
-                                    Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(p.accentSoft)
-                                        .padding(horizontal = 10.dp, vertical = 5.dp)
-                                ) {
-                                    Text(
-                                        item.letter,
-                                        fontSize = if (item.letter.length <= 6) 15.sp else 12.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = p.accentDeep
-                                    )
-                                }
-                                Spacer(Modifier.width(10.dp))
-                            }
-                            Text(
-                                item.text,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = p.ink,
-                                lineHeight = 19.sp,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        if (item.explanation.isNotBlank()) {
-                            Text(
-                                item.explanation,
-                                fontSize = 12.5.sp,
-                                color = p.muted,
-                                lineHeight = 17.sp
-                            )
-                        }
-                    }
-                }
-            }
-        } else if (!loading) {
-            Text(
-                "Можна вставити кілька питань — по одному на рядок, або надіслати фото питань із галереї.",
-                fontSize = 12.5.sp,
-                lineHeight = 17.sp,
-                color = p.muted
-            )
-        }
-        Spacer(Modifier.height(4.dp))
-    }
-}
-
-@Composable
 private fun SettingsScreen(
     themeMode: String,
     onThemeMode: (String) -> Unit,
@@ -1760,8 +1576,6 @@ private fun SettingsScreen(
     onStealth: (Boolean) -> Unit,
     bubbleColor: Int,
     onBubbleColor: (Int) -> Unit,
-    appIcon: Int,
-    onAppIcon: (Int) -> Unit,
     onOpenOwnKey: () -> Unit,
     onOpenTelegram: () -> Unit,
     onUpdateFound: (UpdateChecker.Info) -> Unit,
@@ -1773,7 +1587,6 @@ private fun SettingsScreen(
     var updateChecking by remember { mutableStateOf(false) }
     var updateCheckMessage by remember { mutableStateOf("") }
     var bubbleExpanded by remember { mutableStateOf(false) }
-    var iconExpanded by remember { mutableStateOf(false) }
     var aboutExpanded by remember { mutableStateOf(false) }
     val ownPreset = OwnProviders.byId(SettingsStore.ownProvider)
     val ownCfg = SettingsStore.ownProviderConfig()
@@ -1783,16 +1596,24 @@ private fun SettingsScreen(
     } else {
         ownPreset.label + " · ключ не додано"
     }
-    val iconNames = listOf("Темна", "Корал", "Синя", "Зелена", "Фіолет", "Біла")
     ScreenColumn {
-        Text("Налаштування", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
+        ScreenHeader(title = "Налаштування")
 
-        AppCard(onClick = onOpenOwnKey) {
+        // Prominent, always-tappable entry to API key & model settings.
+        AppCard(onClick = onOpenOwnKey, padding = 16.dp, spacing = 0.dp) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusMark(done = ownCfg != null, size = 30.dp)
-                Spacer(Modifier.width(11.dp))
+                Box(
+                    Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Brush.linearGradient(listOf(p.accentFill, p.accent2))),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("API", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, color = p.onAccent)
+                }
+                Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Свій API-ключ", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
+                    Text("API-ключ і модель", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
                     Text(
                         ownSummary,
                         fontSize = 12.sp,
@@ -1802,17 +1623,24 @@ private fun SettingsScreen(
                     )
                 }
                 Spacer(Modifier.width(8.dp))
-                Text(
-                    if (ownCfg != null) "Змінити" else "Додати",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = p.accent
-                )
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(p.accentSoft2)
+                        .padding(horizontal = 11.dp, vertical = 7.dp)
+                ) {
+                    Text(
+                        if (ownCfg != null) "Змінити" else "Додати",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = p.accentDeep
+                    )
+                }
             }
         }
 
         SectionLabel("Відповідь на екрані")
-        AppCard {
+        AppCard(padding = 16.dp) {
             Text("Вивід відповіді", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.body)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ChoiceChip("Картка", answerOutput == "card") { onAnswerOutput("card") }
@@ -1854,7 +1682,7 @@ private fun SettingsScreen(
         }
 
         SectionLabel("Застосунок")
-        AppCard {
+        AppCard(padding = 16.dp) {
             Text("Тема", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.body)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ChoiceChip("Світла", themeMode == "light") { onThemeMode("light") }
@@ -1916,7 +1744,7 @@ private fun SettingsScreen(
                                 .background(entry.first)
                                 .border(
                                     if (bubbleColor == idx) 2.dp else 1.dp,
-                                    if (bubbleColor == idx) p.accent else p.stroke,
+                                    if (bubbleColor == idx) p.accent else p.strokeStrong,
                                     CircleShape
                                 )
                                 .clickable { onBubbleColor(idx) },
@@ -1933,69 +1761,6 @@ private fun SettingsScreen(
                         }
                         Spacer(Modifier.height(3.dp))
                         Text(entry.second, fontSize = 10.sp, color = p.muted)
-                    }
-                }
-            }
-        }
-
-        ExpandableCard(
-            title = "Іконка застосунку",
-            subtitle = iconNames.getOrElse(appIcon) { iconNames[0] },
-            expanded = iconExpanded,
-            onToggle = { iconExpanded = !iconExpanded }
-        ) {
-            val iconVariants = listOf(
-                R.drawable.app_logo_dark to "Темна",
-                R.drawable.app_logo_coral to "Корал",
-                R.drawable.app_logo_blue to "Синя",
-                R.drawable.app_logo_green to "Зелена",
-                R.drawable.app_logo_violet to "Фіолет",
-                R.drawable.app_logo_white to "Біла"
-            )
-            Text(
-                "Вигляд іконки на робочому столі та логотипа в застосунку.",
-                fontSize = 12.sp,
-                lineHeight = 16.sp,
-                color = p.muted
-            )
-            iconVariants.chunked(3).forEachIndexed { rowIdx, rowItems ->
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    rowItems.forEachIndexed { colIdx, entry ->
-                        val idx = rowIdx * 3 + colIdx
-                        val selected = appIcon == idx
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Box(
-                                Modifier
-                                    .size(56.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .border(
-                                        if (selected) 2.dp else 1.dp,
-                                        if (selected) p.accent else p.stroke,
-                                        RoundedCornerShape(16.dp)
-                                    )
-                                    .clickable { onAppIcon(idx) }
-                            ) {
-                                Image(
-                                    painter = painterResource(entry.first),
-                                    contentDescription = entry.second,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                entry.second,
-                                fontSize = 10.5.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (selected) p.accentDeep else p.muted
-                            )
-                        }
                     }
                 }
             }
@@ -2046,9 +1811,7 @@ private fun SettingsScreen(
                 Text(updateCheckMessage, fontSize = 12.sp, color = p.muted)
             }
             if (BuildConfig.TG_CHANNEL_URL.isNotBlank()) {
-                TextButton(onClick = onOpenTelegram, contentPadding = PaddingValues(0.dp)) {
-                    Text("Наш Telegram-канал", fontSize = 13.sp, color = p.accent)
-                }
+                LinkButton("Наш Telegram-канал", onClick = onOpenTelegram, modifier = Modifier.align(Alignment.CenterHorizontally))
             }
         }
 
@@ -2130,24 +1893,24 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
             onBack = onBack
         )
 
-        AppCard(padding = 14.dp) {
+        AppCard(padding = 16.dp, spacing = 0.dp) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusMark(done = cfgNow != null, size = 30.dp)
-                Spacer(Modifier.width(10.dp))
+                StatusMark(done = cfgNow != null, size = 34.dp)
+                Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         when {
-                            cfgNow != null && keys.size > 1 -> "Ключі додані (${keys.size}) · можна користуватися"
-                            cfgNow != null -> "Ключ додано · можна користуватися"
+                            cfgNow != null && keys.size > 1 -> "Ключі додані (${keys.size})"
+                            cfgNow != null -> "Ключ додано"
                             else -> "Ключ ще не додано"
                         },
-                        fontSize = 13.5.sp,
+                        fontSize = 14.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = p.ink
                     )
                     Text(
                         if (cfgNow != null) preset.label + " · " + cfgNow.model + " · ключів: ${keys.size}" else "Виберіть провайдера й вставте ключ нижче",
-                        fontSize = 11.5.sp,
+                        fontSize = 12.sp,
                         color = p.muted,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
@@ -2156,13 +1919,12 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
             }
         }
 
-        AppCard {
+        AppCard(padding = 16.dp, spacing = 12.dp) {
             Text("Провайдер", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.body)
             OwnProviders.presets.chunked(2).forEach { rowItems ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     rowItems.forEach { item ->
-                        ChoiceChip(
-                            label = item.label,
+                        SelectableCard(
                             selected = provider == item.id,
                             onClick = {
                                 provider = item.id
@@ -2175,29 +1937,58 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                                 quotaMessage = ""
                                 liveQuota = SettingsStore.ownLiveQuota(item.id, keys.joinToString("|"))
                             },
-                            modifier = Modifier.weight(1f)
-                        )
+                            modifier = Modifier.weight(1f),
+                            padding = 11.dp
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Box(
+                                    Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .background(if (provider == item.id) p.accentFill else p.card),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        when (item.id) {
+                                            "gemini" -> "G"
+                                            "groq" -> "Q"
+                                            "openrouter" -> "O"
+                                            else -> "+"
+                                        },
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (provider == item.id) p.onAccent else p.accent
+                                    )
+                                }
+                                Text(
+                                    item.label,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (provider == item.id) p.accentDeep else p.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                     if (rowItems.size == 1) Spacer(Modifier.weight(1f))
                 }
             }
             Text(preset.note, fontSize = 12.sp, lineHeight = 16.sp, color = p.muted)
             if (preset.keyUrl.isNotBlank()) {
-                TextButton(
+                LinkButton(
+                    "Отримати ключ у " + preset.label,
                     onClick = {
                         runCatching {
                             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(preset.keyUrl)))
                         }
-                    },
-                    contentPadding = PaddingValues(0.dp)
-                ) {
-                    Text("Отримати ключ у " + preset.label, fontSize = 13.sp, color = p.accent)
-                }
+                    }
+                )
             }
         }
 
         if (OwnProviders.isCustom(provider)) {
-            AppCard {
+            AppCard(padding = 16.dp) {
                 Text("Свій провайдер", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
                 Text(
                     "Будь-який OpenAI-сумісний API. Адреса має починатися з https://, а ID моделі — точно збігатися з провайдером.",
@@ -2228,7 +2019,7 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
             }
         }
 
-        AppCard {
+        AppCard(padding = 16.dp) {
             Text("Ключі", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
             Text(
                 "Можна додати кілька ключів одного провайдера — Solver пробуватиме їх по черзі.",
@@ -2341,7 +2132,7 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
         }
 
         if (!OwnProviders.isCustom(provider)) {
-            AppCard {
+            AppCard(padding = 16.dp) {
                 Text("Модель", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
                 Text(
                     "Безкоштовні моделі вже підібрані під тести й скріншоти. Можна змінити ID вручну.",
@@ -2352,12 +2143,12 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                 preset.models.forEach { item ->
                     val selected = model == item.id
                     val expanded = expandedModel == item.id
-                    val rowShape = RoundedCornerShape(14.dp)
+                    val rowShape = RoundedCornerShape(16.dp)
                     Column(
                         Modifier
                             .fillMaxWidth()
                             .clip(rowShape)
-                            .background(if (selected) p.accentSoft else p.soft)
+                            .background(if (selected) p.accentSoft2 else p.soft)
                             .border(
                                 if (selected) 1.5.dp else 1.dp,
                                 if (selected) p.accent else p.stroke,
@@ -2456,7 +2247,7 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
             }
         }
 
-        AppCard {
+        AppCard(padding = 16.dp) {
             Text("Ліміти й залишок", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
             if (selectedModel != null) {
                 Text(
@@ -2578,7 +2369,7 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
             onToggle = { exaExpanded = !exaExpanded }
         ) {
             Text(
-                "Необов'язково. Exa допомагає перевірити відповідь за результатами пошуку. У пошук іде лише текст питання, без скріншота; ключ зберігається на телефоні.",
+                "Exa перевіряє відповіді через пошук в інтернеті — менше помилок. У пошук іде лише текст питання, без скріншота; ключ зберігається на телефоні.",
                 fontSize = 12.sp,
                 lineHeight = 16.sp,
                 color = p.muted
@@ -2594,28 +2385,22 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                         color = p.ink
                     )
                     Text(
-                        if (exaSaved) {
-                            "Exa вмикається перемикачем нижче"
-                        } else {
-                            "Додайте ключ, щоб перевіряти відповіді з пошуком"
-                        },
+                        if (exaSaved) "Exa вмикається перемикачем нижче" else "Додайте ключ, щоб перевіряти відповіді з пошуком",
                         fontSize = 11.5.sp,
                         color = p.muted
                     )
                 }
             }
-            TextButton(
+            LinkButton(
+                "Отримати ключ Exa",
                 onClick = {
                     runCatching {
                         context.startActivity(
                             Intent(Intent.ACTION_VIEW, Uri.parse("https://dashboard.exa.ai/api-keys"))
                         )
                     }
-                },
-                contentPadding = PaddingValues(0.dp)
-            ) {
-                Text("Отримати ключ Exa", fontSize = 13.sp, color = p.accent)
-            }
+                }
+            )
             AppTextField(
                 value = exaInput,
                 onValueChange = { exaInput = it; exaMessage = "" },
@@ -2672,7 +2457,7 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
                     exaAuto = it
                     SettingsStore.exaAutoVerify = it
                 },
-                subtitle = "Увімкнено: після кожного питання пошук перевіряє відповідь (подвійний ліміт моделі). Вимкнено: ключ зберігається, пошук не використовується.",
+                subtitle = "Увімкнено: пошук перевіряє відповіді (подвійний ліміт моделі). Вимкнено: ключ зберігається.",
                 enabled = exaSaved
             )
             Text(
@@ -2709,20 +2494,14 @@ private fun OwnKeyScreen(onBack: () -> Unit) {
 private fun HistoryScreen(history: List<HistoryItem>, onClear: () -> Unit, onGoHome: () -> Unit) {
     val p = LocalPalette.current
     ScreenColumn {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "Історія",
-                fontSize = 22.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = p.ink,
-                modifier = Modifier.weight(1f)
-            )
-            if (history.isNotEmpty()) {
-                TextButton(onClick = onClear) {
-                    Text("Очистити", fontSize = 13.sp, color = p.accent)
+        ScreenHeader(
+            title = "Історія",
+            trailing = {
+                if (history.isNotEmpty()) {
+                    LinkButton("Очистити", onClick = onClear)
                 }
             }
-        }
+        )
 
         if (history.isEmpty()) {
             AppCard(padding = 24.dp) {
@@ -2731,8 +2510,9 @@ private fun HistoryScreen(history: List<HistoryItem>, onClear: () -> Unit, onGoH
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    LogoBox(48)
-                    Text("Поки порожньо", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
+                    LogoBox(52)
+                    Spacer(Modifier.height(2.dp))
+                    Text("Поки порожньо", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = p.ink)
                     Text(
                         "Відповіді зʼявляться після першого запуску.",
                         fontSize = 12.5.sp,
@@ -2744,7 +2524,7 @@ private fun HistoryScreen(history: List<HistoryItem>, onClear: () -> Unit, onGoH
                 }
             }
         } else {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 history.take(20).forEach { item ->
                     AppCard(padding = 16.dp, spacing = 5.dp) {
                         if (item.question.isNotBlank()) {
@@ -2757,7 +2537,7 @@ private fun HistoryScreen(history: List<HistoryItem>, onClear: () -> Unit, onGoH
                                 color = p.faint
                             )
                         }
-                        Text(item.answer, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = p.ink, lineHeight = 19.sp)
+                        Text(item.answer, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, color = p.ink, lineHeight = 20.sp)
                         if (item.explanation.isNotBlank()) {
                             Text(item.explanation, fontSize = 12.5.sp, color = p.body, lineHeight = 17.sp)
                         }

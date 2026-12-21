@@ -117,13 +117,6 @@ object Telemetry {
         )
     }
 
-    fun trackPrep(context: Context, count: Int) {
-        trackEvent(
-            context, "prep_used",
-            JSONObject().put("count", count).put("mode", SettingsStore.mode.name)
-        )
-    }
-
     fun trackLaunch(context: Context) {
         try {
             val isNew = !SettingsStore.hasInstallId()

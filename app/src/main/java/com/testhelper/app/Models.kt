@@ -1,9 +1,9 @@
 package com.testhelper.app
 
 enum class AssistMode(val title: String, val description: String, val badge: String?) {
-    FAST("Швидкий", "За кілька секунд", "старт"),
+    FAST("Швидкий", "Найшвидша відповідь", "старт"),
     BALANCED("Збалансований", "Баланс швидкості", "популярний"),
-    AUTO("Авто", "Підбирає режим сама", "auto"),
+    AUTO("Авто", "Підбирає сам", "auto"),
     MAX("Максимальний", "Максимум точності", "max")
 }
 
@@ -68,13 +68,6 @@ data class VideoResult(
     val text: String = "",
     val confidence: Double = 0.0,
     val question: String = "",
-    val explanation: String = ""
-)
-
-data class PrepItem(
-    val question: String,
-    val letter: String,
-    val text: String,
     val explanation: String = ""
 )
 
