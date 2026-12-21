@@ -65,6 +65,8 @@ internal fun SettingsScreen(
     onStealth: (Boolean) -> Unit,
     doubleTapHide: Boolean,
     onDoubleTapHide: (Boolean) -> Unit,
+    copyAnswerOnLongPress: Boolean,
+    onCopyAnswerOnLongPress: (Boolean) -> Unit,
     onOpenOwnKey: () -> Unit,
     onOpenGuide: () -> Unit,
     onOpenTelegram: () -> Unit,
@@ -207,6 +209,13 @@ internal fun SettingsScreen(
                 subtitle = "2 рази — приховати, ще 2 — повернути",
                 checked = doubleTapHide,
                 onChange = onDoubleTapHide
+            )
+            HorizontalDivider(color = p.stroke)
+            SettingsToggleRow(
+                title = "Копіювати відповідь",
+                subtitle = "Довге натискання на кнопку копіює останню текстову відповідь",
+                checked = copyAnswerOnLongPress,
+                onChange = onCopyAnswerOnLongPress
             )
         }
 

@@ -6,6 +6,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -82,6 +84,8 @@ class AssistantService : Service() {
     private val exitingAnswerViews = mutableListOf<View>()
     private var answerJob: Job? = null
     private var answerBubbleJob: Job? = null
+    @Volatile
+    private var lastAnswerText: String = ""
 
     // Answer-card drag state
     private var dragDownX = 0f
@@ -361,7 +365,11 @@ class AssistantService : Service() {
                             cancelPendingSingleTap()
                             lastTapUpTime = 0L
                             view.setPressedFeedback(false)
-                            openApp()
+                            if (SettingsStore.copyAnswerOnLongPress && lastAnswerText.isNotBlank()) {
+                                copyLastAnswer(view)
+                            } else {
+                                openApp()
+                            }
                         }
                     }
                     longPressRunnable = r
@@ -551,6 +559,22 @@ class AssistantService : Service() {
         }
         bubbleView = null
         bubbleParams = null
+    }
+
+    private fun copyLastAnswer(view: BubbleView) {
+        val text = lastAnswerText.trim()
+        if (text.isBlank()) return
+        try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            clipboard?.setPrimaryClip(ClipData.newPlainText("Solver", text))
+            if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(22)
+            view.playCopyFeedback()
+            // Android 13+ already shows its own quiet clipboard confirmation.
+            if (Build.VERSION.SDK_INT < 33) {
+                Toast.makeText(this, "Скопійовано", Toast.LENGTH_SHORT).show()
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun openApp() {
@@ -1013,6 +1037,17 @@ class AssistantService : Service() {
         result: AnalysisResult,
         verified: Boolean = false
     ) {
+        val answerText = if (result.answers.isEmpty()) {
+            "Питання на екрані не знайдено"
+        } else {
+            val isPairs = result.answers.size > 1 && result.answers.any {
+                it.text.contains("—") || it.text.contains("–")
+            }
+            result.answers.joinToString(if (isPairs) "\n" else " • ") { it.text }
+        }
+        if (result.answers.isNotEmpty() && answerText.isNotBlank()) {
+            lastAnswerText = answerText
+        }
         // Short answers (including several correct options / matching pairs /
         // several typed blanks) can be shown right inside the bubble.
         if (SettingsStore.answerOutput == "button" &&
@@ -1039,14 +1074,6 @@ class AssistantService : Service() {
             }
         }
         removeAnswerCard(animated = false)
-        val answerText = if (result.answers.isEmpty()) {
-            "Питання на екрані не знайдено"
-        } else {
-            val isPairs = result.answers.size > 1 && result.answers.any {
-                it.text.contains("—") || it.text.contains("–")
-            }
-            result.answers.joinToString(if (isPairs) "\n" else " • ") { it.text }
-        }
         val explanation = if (SettingsStore.showExplanation) result.explanation else ""
         val hasLetters = result.answers.isNotEmpty() &&
             result.answers.all { it.letter.isNotBlank() }
@@ -1100,6 +1127,17 @@ class AssistantService : Service() {
         fun pd(v: Float) = (v * density).toInt()
         val op = resolveOverlayPalette(this)
         val glass = SettingsStore.glassEffect
+        val glassColors = if (glass) glassTextColorsFor(op) else null
+        val inkColor = glassColors?.ink ?: op.ink
+        val bodyColor = glassColors?.body ?: op.body
+        val mutedColor = glassColors?.muted ?: op.muted
+        val letterColor = if (glassColors != null) glassColors.ink else op.accentDeep
+        val starColor = when {
+            isError -> op.danger
+            verifyLabel.isNotBlank() -> op.success
+            glassColors != null -> glassColors.star
+            else -> op.accent
+        }
 
         val fontBold = ResourcesCompat.getFont(this, R.font.inter_bold)
         val fontSemi = ResourcesCompat.getFont(this, R.font.inter_semibold)
@@ -1155,14 +1193,7 @@ class AssistantService : Service() {
         }
         val brand = ImageView(this).apply {
             setImageResource(R.drawable.ic_star_white)
-            setColorFilter(
-                when {
-                    isError -> op.danger
-                    verifyLabel.isNotBlank() -> op.success
-                    else -> op.accent
-                },
-                PorterDuff.Mode.SRC_IN
-            )
+            setColorFilter(starColor, PorterDuff.Mode.SRC_IN)
             layoutParams = LinearLayout.LayoutParams(pd(m.brandSizeDp), pd(m.brandSizeDp))
         }
         val headerSpacer = View(this).apply {
@@ -1172,15 +1203,15 @@ class AssistantService : Service() {
             text = "✕"
             textSize = m.closeSizeDp * 0.46f
             typeface = fontBold
-            setTextColor(op.muted)
+            setTextColor(mutedColor)
             gravity = Gravity.CENTER
             includeFontPadding = false
             contentDescription = "Закрити"
             layoutParams = LinearLayout.LayoutParams(pd(m.closeSizeDp), pd(m.closeSizeDp))
             val closeShape = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(if (glass) withAlphaArgb(op.soft, 0.62f) else op.soft)
-                setStroke(pd(1f), if (glass) withAlphaArgb(op.stroke, 0.88f) else op.stroke)
+                setColor(glassColors?.closeFill ?: op.soft)
+                setStroke(pd(1f), glassColors?.closeStroke ?: op.stroke)
             }
             background = RippleDrawable(
                 ColorStateList.valueOf(withAlphaArgb(op.accent, 0.22f)),
@@ -1198,7 +1229,7 @@ class AssistantService : Service() {
             text = if (hasLetter) letterText else answer
             textSize = if (hasLetter) m.letterTextSp else m.answerTextSp
             typeface = if (hasLetter) fontExtra else fontBold
-            setTextColor(if (hasLetter) op.accentDeep else op.ink)
+            setTextColor(if (hasLetter) letterColor else inkColor)
             setLineSpacing(0f, 1.12f)
             gravity = if (hasLetter) Gravity.CENTER else Gravity.START
             setPadding(0, pd(m.headerGapDp + 1f), 0, 0)
@@ -1213,7 +1244,7 @@ class AssistantService : Service() {
                 text = body
                 textSize = m.secondaryTextSp
                 typeface = fontSemi
-                setTextColor(op.body)
+                setTextColor(bodyColor)
                 setLineSpacing(0f, 1.2f)
                 gravity = if (hasLetter) Gravity.CENTER_HORIZONTAL else Gravity.START
                 setPadding(0, pd(m.headerGapDp + 2f), 0, 0)
@@ -1229,7 +1260,7 @@ class AssistantService : Service() {
                 text = detail
                 textSize = m.detailTextSp
                 typeface = fontRegular
-                setTextColor(op.muted)
+                setTextColor(mutedColor)
                 setLineSpacing(0f, 1.22f)
                 setPadding(0, pd(m.headerGapDp + 2f), 0, 0)
                 maxLines = 2

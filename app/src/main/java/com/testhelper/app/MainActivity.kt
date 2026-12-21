@@ -166,6 +166,7 @@ private fun HelperScreen() {
     var answerOutput by remember { mutableStateOf(SettingsStore.answerOutput) }
     var answerCardSize by remember { mutableStateOf(SettingsStore.answerCardSize) }
     var doubleTapHide by remember { mutableStateOf(SettingsStore.doubleTapHide) }
+    var copyAnswerOnLongPress by remember { mutableStateOf(SettingsStore.copyAnswerOnLongPress) }
 
     var hasOverlay by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var ignoringBattery by remember { mutableStateOf(isIgnoringBattery(context)) }
@@ -720,6 +721,11 @@ private fun HelperScreen() {
                                         doubleTapHide = it
                                         SettingsStore.doubleTapHide = it
                                         sendBubbleUpdate()
+                                    },
+                                    copyAnswerOnLongPress = copyAnswerOnLongPress,
+                                    onCopyAnswerOnLongPress = {
+                                        copyAnswerOnLongPress = it
+                                        SettingsStore.copyAnswerOnLongPress = it
                                     },
                                     onOpenOwnKey = { screen = AppScreen.OWN_KEY },
                                     onOpenGuide = { openGuide(GuideMode.ALL) },

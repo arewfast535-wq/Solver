@@ -690,6 +690,14 @@ object SettingsStore {
             recordSettingChange("double_tap_hide", value.toString())
         }
 
+    /** Long-press on the floating button copies the latest text answer to the clipboard. */
+    var copyAnswerOnLongPress: Boolean
+        get() = prefsCache.getBoolean("copy_answer_long_press", false)
+        set(value) {
+            prefsCache.edit().putBoolean("copy_answer_long_press", value).apply()
+            recordSettingChange("copy_answer_long_press", value.toString())
+        }
+
     var installDateMs: Long
         get() {
             val existing = prefsCache.getLong("install_date", 0L)

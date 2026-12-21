@@ -14,13 +14,14 @@ import android.graphics.Shader
 import android.graphics.drawable.Drawable
 
 /**
- * Lightweight View-side "liquid glass" surface for the floating answer card:
- * translucent rounded gradient base, soft top-left specular sheen, accent wash
- * in the lower-right corner, an inner highlight and a luminous gradient rim.
- *
- * It is drawn with plain Android Canvas gradients (no blur / RenderEffect), so
- * it is cheap, works on every supported Android version and looks identical
- * over any app underneath the overlay window.
+ * Neutral liquid-glass surface for the floating answer card, inspired by the
+ * clear/regular glass materials used by modern Android glass libraries:
+ *  - achromatic translucent fill (lets the real backdrop show through);
+ *  - thin dark outer hairline so the glass reads on a white page;
+ *  - clean white edge highlight + small corner specular arcs (Fresnel rim);
+ *  - subtle inner refraction band and a soft corner glint.
+ * No colour tint, no heavy blur or RenderEffect, so it stays cheap and works on
+ * every supported Android version.
  */
 internal class GlassCardDrawable(
     private val cornerRadius: Float,
@@ -30,6 +31,10 @@ internal class GlassCardDrawable(
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val arc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
     private val boundsF = RectF()
     private val shape = Path()
 
@@ -40,7 +45,7 @@ internal class GlassCardDrawable(
         shape.reset()
         shape.addRoundRect(boundsF, cornerRadius, cornerRadius, Path.Direction.CW)
 
-        // Translucent glass base.
+        // 1. Achromatic translucent base.
         fill.shader = LinearGradient(
             boundsF.left, boundsF.top, boundsF.left, boundsF.bottom,
             style.top, style.bottom, Shader.TileMode.CLAMP
@@ -50,70 +55,120 @@ internal class GlassCardDrawable(
         val save = canvas.save()
         canvas.clipPath(shape)
 
-        // Soft specular sheen from the top-left.
+        // 2. Soft top-left corner glint, confined to the corner band.
+        val glintX = boundsF.left + cornerRadius * 0.12f
+        val glintY = boundsF.top + cornerRadius * 0.12f
         fill.shader = RadialGradient(
-            boundsF.left + boundsF.width() * 0.16f,
-            boundsF.top,
-            (boundsF.width() * 0.95f).coerceAtLeast(1f),
-            intArrayOf(style.sheen, Color.TRANSPARENT),
+            glintX, glintY,
+            (cornerRadius * 1.8f).coerceAtLeast(1f),
+            intArrayOf(style.cornerGlint, Color.TRANSPARENT),
             floatArrayOf(0f, 1f),
             Shader.TileMode.CLAMP
         )
         canvas.drawRect(boundsF, fill)
 
-        // Accent wash in the lower-right corner.
-        fill.shader = LinearGradient(
-            boundsF.left + boundsF.width() * 0.38f,
-            boundsF.top + boundsF.height() * 0.10f,
-            boundsF.right,
-            boundsF.bottom,
-            intArrayOf(Color.TRANSPARENT, style.wash),
-            floatArrayOf(0f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawRect(boundsF, fill)
-
-        // Inner top highlight line.
-        val innerInset = rimWidth * 1.6f
-        if (boundsF.width() > innerInset * 2f && boundsF.height() > innerInset * 2f) {
-            stroke.strokeWidth = (rimWidth * 0.7f).coerceAtLeast(1f)
+        // 3. Inner refraction band (simulated lens compression near the edge).
+        val bandStroke = (rimWidth * 2.2f).coerceAtLeast(1.5f)
+        val bandInset = rimWidth * 2.0f + bandStroke / 2f
+        if (boundsF.width() > bandInset * 2f && boundsF.height() > bandInset * 2f) {
+            stroke.strokeWidth = bandStroke
             stroke.shader = LinearGradient(
-                boundsF.left, boundsF.top + innerInset,
-                boundsF.left, boundsF.top + boundsF.height() * 0.42f,
+                boundsF.left, boundsF.top, boundsF.right, boundsF.bottom,
+                intArrayOf(style.refraction, Color.TRANSPARENT, style.refraction),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            val r = (cornerRadius - bandInset).coerceAtLeast(0f)
+            canvas.drawRoundRect(
+                boundsF.left + bandInset,
+                boundsF.top + bandInset,
+                boundsF.right - bandInset,
+                boundsF.bottom - bandInset,
+                r, r, stroke
+            )
+        }
+
+        // 4. Crisp inner top light band.
+        val topInset = rimWidth * 1.15f
+        if (boundsF.width() > topInset * 2f && boundsF.height() > topInset * 2f) {
+            stroke.strokeWidth = (rimWidth * 0.8f).coerceAtLeast(1f)
+            stroke.shader = LinearGradient(
+                boundsF.left, boundsF.top + topInset,
+                boundsF.left, boundsF.top + boundsF.height() * 0.45f,
                 intArrayOf(style.innerHighlight, Color.TRANSPARENT),
                 floatArrayOf(0f, 1f),
                 Shader.TileMode.CLAMP
             )
-            val innerRadius = (cornerRadius - innerInset).coerceAtLeast(0f)
+            val r = (cornerRadius - topInset).coerceAtLeast(0f)
             canvas.drawRoundRect(
-                boundsF.left + innerInset,
-                boundsF.top + innerInset,
-                boundsF.right - innerInset,
-                boundsF.bottom - innerInset,
-                innerRadius,
-                innerRadius,
-                stroke
+                boundsF.left + topInset,
+                boundsF.top + topInset,
+                boundsF.right - topInset,
+                boundsF.bottom - topInset,
+                r, r, stroke
             )
         }
         canvas.restoreToCount(save)
 
-        // Luminous gradient rim.
-        val half = rimWidth / 2f
-        val rimRect = RectF(
-            boundsF.left + half,
-            boundsF.top + half,
-            boundsF.right - half,
-            boundsF.bottom - half
+        // 5. Thin dark outer hairline — defines the glass edge on white pages.
+        val outlineWidth = (rimWidth * 0.65f).coerceAtLeast(1f)
+        val halfOutline = outlineWidth / 2f
+        stroke.shader = null
+        stroke.strokeWidth = outlineWidth
+        stroke.color = style.outline
+        val outlineRadius = (cornerRadius - halfOutline).coerceAtLeast(0f)
+        canvas.drawRoundRect(
+            boundsF.left + halfOutline,
+            boundsF.top + halfOutline,
+            boundsF.right - halfOutline,
+            boundsF.bottom - halfOutline,
+            outlineRadius, outlineRadius, stroke
         )
-        stroke.strokeWidth = rimWidth
-        stroke.shader = LinearGradient(
-            rimRect.left, rimRect.top, rimRect.right, rimRect.bottom,
-            intArrayOf(style.rimHighlight, style.rimAccent, style.rimAccent),
-            floatArrayOf(0f, 0.55f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        val r = (cornerRadius - half).coerceAtLeast(0f)
-        canvas.drawRoundRect(rimRect, r, r, stroke)
+
+        // 6. Clean neutral rim highlight (white at the light corner → subtle grey).
+        val rimStroke = (rimWidth * 1.1f).coerceAtLeast(1.5f)
+        val rimInset = rimStroke / 2f + rimWidth * 0.15f
+        if (boundsF.width() > rimInset * 2f && boundsF.height() > rimInset * 2f) {
+            val rimRectL = boundsF.left + rimInset
+            val rimRectT = boundsF.top + rimInset
+            val rimRectR = boundsF.right - rimInset
+            val rimRectB = boundsF.bottom - rimInset
+            val rimRadius = (cornerRadius - rimInset).coerceAtLeast(0f)
+            stroke.strokeWidth = rimStroke
+            stroke.shader = LinearGradient(
+                rimRectL, rimRectT, rimRectR, rimRectB,
+                intArrayOf(style.rimHighlight, style.rimMid, style.rimAccent),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRoundRect(rimRectL, rimRectT, rimRectR, rimRectB, rimRadius, rimRadius, stroke)
+
+            // 7. Specular corner arcs (top-left bright, bottom-right quiet).
+            val arcInset = rimInset + rimStroke * 0.15f
+            val arcRadius = cornerRadius - arcInset
+            if (arcRadius > 1f && boundsF.width() > arcInset * 2f + arcRadius * 2f &&
+                boundsF.height() > arcInset * 2f + arcRadius * 2f
+            ) {
+                val arcWidth = (rimStroke * 0.95f).coerceAtLeast(1f)
+                arc.strokeWidth = arcWidth
+                arc.color = style.rimHighlight
+                canvas.drawArc(
+                    boundsF.left + arcInset,
+                    boundsF.top + arcInset,
+                    boundsF.left + arcInset + arcRadius * 2f,
+                    boundsF.top + arcInset + arcRadius * 2f,
+                    180f, 90f, false, arc
+                )
+                arc.color = style.rimMid
+                canvas.drawArc(
+                    boundsF.right - arcInset - arcRadius * 2f,
+                    boundsF.bottom - arcInset - arcRadius * 2f,
+                    boundsF.right - arcInset,
+                    boundsF.bottom - arcInset,
+                    0f, 90f, false, arc
+                )
+            }
+        }
     }
 
     override fun setAlpha(alpha: Int) {
@@ -123,6 +178,7 @@ internal class GlassCardDrawable(
     override fun setColorFilter(colorFilter: ColorFilter?) {
         fill.colorFilter = colorFilter
         stroke.colorFilter = colorFilter
+        arc.colorFilter = colorFilter
     }
 
     @Deprecated("Deprecated in Java")

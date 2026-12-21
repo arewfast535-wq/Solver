@@ -57,6 +57,8 @@ class BubbleView(context: Context) : View(context) {
     private var dimmed: Boolean = false
     private var pressScale: Float = 1f
     private var pressAnimator: ValueAnimator? = null
+    private var copyFeedback: Float = 0f
+    private var copyAnimator: ValueAnimator? = null
 
     val isDimmed: Boolean
         get() = dimmed
@@ -74,15 +76,13 @@ class BubbleView(context: Context) : View(context) {
     )
 
     private var isGlass: Boolean = false
-    private var glassLightScheme: Boolean = false
     private var glassStealth: Boolean = false
 
     internal fun applyStyle(palette: OverlayPalette, glass: Boolean = false) {
         isGlass = glass
-        glassLightScheme = false
         glassStealth = glass && palette.isStealth
         colors = if (glass) {
-            bubbleGlassSchemeFor(palette, 0)
+            bubbleGlassSchemeFor(palette)
         } else {
             bubbleLogoSchemeFor(palette)
         }
@@ -168,6 +168,26 @@ class BubbleView(context: Context) : View(context) {
         pressAnimator = anim
     }
 
+    /** Quiet confirmation after a long-press copy: soft ring flash + tiny pulse. */
+    fun playCopyFeedback() {
+        copyAnimator?.cancel()
+        val anim = ValueAnimator.ofFloat(0f, 1f)
+        anim.duration = 520L
+        anim.interpolator = DecelerateInterpolator()
+        anim.addUpdateListener {
+            copyFeedback = it.animatedValue as Float
+            invalidate()
+        }
+        anim.addListener(object : android.animation.AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: android.animation.Animator) {
+                copyFeedback = 0f
+                invalidate()
+            }
+        })
+        anim.start()
+        copyAnimator = anim
+    }
+
     private fun animatePill(target: Float) {
         pillAnimator?.cancel()
         val start = pillProgress
@@ -209,6 +229,18 @@ class BubbleView(context: Context) : View(context) {
     }
     private val markPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val pillBadgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val refractionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val feedbackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.LEFT
         typeface = ResourcesCompat.getFont(context, R.font.inter_semibold)
@@ -235,6 +267,132 @@ class BubbleView(context: Context) : View(context) {
         canvas.restore()
     }
 
+    /**
+     * Neutral glass interior: small corner glints + a subtle refraction band
+     * just inside the edge. Drawn clipped to [shapePath] by the caller.
+     */
+    private fun drawGlassSheen(
+        canvas: Canvas,
+        outer: RectF,
+        corner: Float,
+        rectW: Float,
+        rectH: Float,
+        density: Float,
+        alpha: Float
+    ) {
+        if (alpha <= 0.01f) return
+        val minDim = minOf(rectW, rectH).coerceAtLeast(1f)
+        val strength = (if (glassStealth) 0.62f else 1f) * alpha
+        val glintAlpha = (165f * strength).toInt().coerceIn(0, 255)
+        glossPaint.shader = RadialGradient(
+            outer.left + minDim * 0.06f,
+            outer.top + minDim * 0.06f,
+            minDim * 0.30f,
+            intArrayOf(Color.argb(glintAlpha, 255, 255, 255), Color.TRANSPARENT),
+            floatArrayOf(0f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(outer.left, outer.top, outer.right, outer.bottom, glossPaint)
+
+        val bottomGlint = (55f * strength).toInt().coerceIn(0, 255)
+        glossPaint.shader = RadialGradient(
+            outer.right - minDim * 0.08f,
+            outer.bottom - minDim * 0.08f,
+            minDim * 0.34f,
+            intArrayOf(Color.argb(bottomGlint, 255, 255, 255), Color.TRANSPARENT),
+            floatArrayOf(0f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(outer.left, outer.top, outer.right, outer.bottom, glossPaint)
+
+        val bandWidth = (minDim * 0.050f).coerceIn(1.4f * density, 2.4f * density)
+        val bandInset = 1.2f * density + bandWidth / 2f
+        if (rectW > bandInset * 2f && rectH > bandInset * 2f) {
+            val r = (corner - bandInset).coerceAtLeast(0f)
+            refractionPaint.strokeWidth = bandWidth
+            refractionPaint.shader = LinearGradient(
+                outer.left, outer.top, outer.right, outer.bottom,
+                intArrayOf(
+                    Color.argb((150f * strength).toInt().coerceIn(0, 255), 255, 255, 255),
+                    Color.TRANSPARENT,
+                    Color.argb((75f * strength).toInt().coerceIn(0, 255), 255, 255, 255)
+                ),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRoundRect(
+                outer.left + bandInset,
+                outer.top + bandInset,
+                outer.right - bandInset,
+                outer.bottom - bandInset,
+                r, r, refractionPaint
+            )
+        }
+    }
+
+    /** Clean neutral glass edge: dark hairline + bright rim + corner arcs. */
+    private fun drawGlassEdge(
+        canvas: Canvas,
+        outer: RectF,
+        corner: Float,
+        density: Float,
+        alpha: Float
+    ) {
+        if (alpha <= 0.01f) return
+        val strength = (if (glassStealth) 0.62f else 1f) * alpha
+        val outlineWidth = 0.8f * density
+        outlinePaint.color = Color.argb((110f * strength).toInt().coerceIn(0, 255), 0, 0, 0)
+        outlinePaint.strokeWidth = outlineWidth
+        canvas.drawRoundRect(outer, corner, corner, outlinePaint)
+
+        val rimStroke = 1.15f * density
+        val rimInset = rimStroke / 2f + 0.25f * density
+        val rimCorner = (corner - rimInset).coerceAtLeast(2f)
+        val rl = outer.left + rimInset
+        val rt = outer.top + rimInset
+        val rr = outer.right - rimInset
+        val rb = outer.bottom - rimInset
+        borderPaint.strokeWidth = rimStroke
+        borderPaint.alpha = 255
+        borderPaint.shader = LinearGradient(
+            rl, rt, rr, rb,
+            intArrayOf(
+                Color.argb((225f * strength).toInt().coerceIn(0, 255), 255, 255, 255),
+                Color.argb((70f * strength).toInt().coerceIn(0, 255), 255, 255, 255),
+                Color.argb((170f * strength).toInt().coerceIn(0, 255), 255, 255, 255)
+            ),
+            floatArrayOf(0f, 0.55f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(rl, rt, rr, rb, rimCorner, rimCorner, borderPaint)
+
+        val arcInset = rimInset + rimStroke * 0.15f
+        val arcRadius = corner - arcInset
+        val rw = outer.width()
+        val rh = outer.height()
+        if (arcRadius > 1f && rw > arcInset * 2f + arcRadius * 2f &&
+            rh > arcInset * 2f + arcRadius * 2f
+        ) {
+            arcPaint.strokeWidth = (rimStroke * 0.95f).coerceAtLeast(1f)
+            arcPaint.color = Color.argb((235f * strength).toInt().coerceIn(0, 255), 255, 255, 255)
+            canvas.drawArc(
+                outer.left + arcInset,
+                outer.top + arcInset,
+                outer.left + arcInset + arcRadius * 2f,
+                outer.top + arcInset + arcRadius * 2f,
+                180f, 90f, false, arcPaint
+            )
+            arcPaint.color = Color.argb((110f * strength).toInt().coerceIn(0, 255), 255, 255, 255)
+            canvas.drawArc(
+                outer.right - arcInset - arcRadius * 2f,
+                outer.bottom - arcInset - arcRadius * 2f,
+                outer.right - arcInset,
+                outer.bottom - arcInset,
+                0f, 90f, false, arcPaint
+            )
+        }
+    }
+
     private val animTick = object : Runnable {
         override fun run() {
             invalidate()
@@ -251,6 +409,7 @@ class BubbleView(context: Context) : View(context) {
         removeCallbacks(animTick)
         pillAnimator?.cancel()
         pressAnimator?.cancel()
+        copyAnimator?.cancel()
         animate().cancel()
         super.onDetachedFromWindow()
     }
@@ -265,10 +424,16 @@ class BubbleView(context: Context) : View(context) {
         val density = resources.displayMetrics.density
         val uptime = SystemClock.uptimeMillis()
 
-        // Subtle press + busy breathing, kept inside the window bounds.
+        // Subtle press, busy breathing and copy-confirmation pulse.
         val breathing = if (busy) 1f + 0.018f * sin(uptime / 220.0).toFloat() else 1f
+        val copyPulse = if (copyFeedback > 0.001f) {
+            sin(copyFeedback * Math.PI).toFloat().coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val scale = pressScale * breathing * (1f + 0.045f * copyPulse)
         canvas.save()
-        canvas.scale(pressScale * breathing, pressScale * breathing, cx, cy)
+        canvas.scale(scale, scale, cx, cy)
 
         val inset = 4f * density
         val rectW = w - inset * 2f
@@ -306,40 +471,11 @@ class BubbleView(context: Context) : View(context) {
             canvas.drawRoundRect(outer, corner, corner, discPaint)
         }
 
-        // Highlight / liquid-glass sheen, clipped to the shape.
+        // Highlight / neutral liquid-glass interior, clipped to the shape.
         canvas.save()
         canvas.clipPath(shapePath)
         if (isGlass) {
-            // Keep the specular glint in the top-left corner so it never sits
-            // behind the centered star or the answer text and lowers contrast.
-            val minDim = minOf(rectW, rectH).coerceAtLeast(1f)
-            val sheenAlpha = when {
-                glassLightScheme -> 96
-                glassStealth -> 105
-                else -> 150
-            }
-            glossPaint.shader = RadialGradient(
-                outer.left + minDim * 0.12f,
-                outer.top + minDim * 0.12f,
-                minDim * 0.48f,
-                intArrayOf(Color.argb(sheenAlpha, 255, 255, 255), Color.TRANSPARENT),
-                floatArrayOf(0f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawRect(outer.left, outer.top, outer.right, outer.bottom, glossPaint)
-            if (glassLightScheme) {
-                val pr = Color.red(colors.progress)
-                val pg = Color.green(colors.progress)
-                val pb = Color.blue(colors.progress)
-                glossPaint.shader = LinearGradient(
-                    outer.left + rectW * 0.35f, outer.top + rectH * 0.25f,
-                    outer.right, outer.bottom,
-                    intArrayOf(Color.TRANSPARENT, Color.argb(46, pr, pg, pb)),
-                    floatArrayOf(0f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-                canvas.drawRect(outer.left, outer.top, outer.right, outer.bottom, glossPaint)
-            }
+            drawGlassSheen(canvas, outer, corner, rectW, rectH, density, discFill)
         } else {
             glossPaint.shader = LinearGradient(
                 outer.left, outer.top, outer.left, outer.top + rectH * 0.62f,
@@ -355,17 +491,27 @@ class BubbleView(context: Context) : View(context) {
         }
         canvas.restore()
 
-        // Rim: a hairline for normal mode, a brighter liquid glass edge when on.
-        borderPaint.color = colors.rim
-        borderPaint.alpha = if (isGlass) Color.alpha(colors.rim) else 255
-        borderPaint.strokeWidth = (if (isGlass) 1.25f else 1f) * density
-        val rimInset = (if (isGlass) 1.05f else 0.8f) * density
+        // Rim: simple hairline for logo mode, neutral glass edge for glass mode.
+        val rimInset = (if (isGlass) 1.0f else 0.8f) * density
         val rim = RectF(
             outer.left + rimInset, outer.top + rimInset,
             outer.right - rimInset, outer.bottom - rimInset
         )
         val rimCorner = (corner - rimInset).coerceAtLeast(2f)
-        canvas.drawRoundRect(rim, rimCorner, rimCorner, borderPaint)
+        if (isGlass) {
+            val discEdgeAlpha = if (hasPillContent) {
+                (1f - pillProgress).coerceIn(0f, 1f)
+            } else {
+                1f
+            }
+            drawGlassEdge(canvas, outer, corner, density, discEdgeAlpha)
+        } else {
+            borderPaint.shader = null
+            borderPaint.color = colors.rim
+            borderPaint.alpha = 255
+            borderPaint.strokeWidth = 1f * density
+            canvas.drawRoundRect(rim, rimCorner, rimCorner, borderPaint)
+        }
 
         // Loading state: quiet track + travelling arc around the rim while busy.
         if (busy) {
@@ -408,46 +554,12 @@ class BubbleView(context: Context) : View(context) {
             if (isGlass) {
                 canvas.save()
                 canvas.clipPath(shapePath)
-                val pillMinDim = minOf(rectW, rectH).coerceAtLeast(1f)
-                val pillSheen = when {
-                    glassLightScheme -> 96
-                    glassStealth -> 95
-                    else -> 130
-                }
-                glossPaint.shader = RadialGradient(
-                    outer.left + pillMinDim * 0.12f,
-                    outer.top + pillMinDim * 0.12f,
-                    pillMinDim * 0.48f,
-                    intArrayOf(
-                        Color.argb((pillSheen * p).toInt(), 255, 255, 255),
-                        Color.TRANSPARENT
-                    ),
-                    floatArrayOf(0f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-                canvas.drawRect(outer.left, outer.top, outer.right, outer.bottom, glossPaint)
-                if (glassLightScheme) {
-                    val pr = Color.red(colors.progress)
-                    val pg = Color.green(colors.progress)
-                    val pb = Color.blue(colors.progress)
-                    glossPaint.shader = LinearGradient(
-                        outer.left + rectW * 0.35f, outer.top + rectH * 0.25f,
-                        outer.right, outer.bottom,
-                        intArrayOf(Color.TRANSPARENT, Color.argb((42 * p).toInt(), pr, pg, pb)),
-                        floatArrayOf(0f, 1f),
-                        Shader.TileMode.CLAMP
-                    )
-                    canvas.drawRect(outer.left, outer.top, outer.right, outer.bottom, glossPaint)
-                }
+                drawGlassSheen(canvas, outer, corner, rectW, rectH, density, p)
                 canvas.restore()
-
-                // Bright glass rim on the pill.
-                borderPaint.color = if (glassLightScheme) colors.progress else colors.answerMark
-                borderPaint.alpha = (p * (if (glassLightScheme) 105 else 135)).toInt()
-                borderPaint.strokeWidth = 1.2f * density
-                canvas.drawRoundRect(rim, rimCorner, rimCorner, borderPaint)
+                drawGlassEdge(canvas, outer, corner, density, p)
             } else {
                 // Faint rim on the pill for crispness.
+                borderPaint.shader = null
                 borderPaint.color = colors.answerMark
                 borderPaint.alpha = (p * 46f).toInt()
                 borderPaint.strokeWidth = 1f * density
@@ -482,6 +594,13 @@ class BubbleView(context: Context) : View(context) {
             val pulse = if (busy) 1f + 0.07f * sin(uptime / 180.0).toFloat() else 1f
             val size = minOf(rectW, rectH) * 0.50f * pulse
             drawStar(canvas, cx, cy, size, colors.mark, starAlphaBase)
+        }
+
+        // Soft neutral ring flash for the long-press copy confirmation.
+        if (copyPulse > 0.01f) {
+            feedbackPaint.strokeWidth = 1.6f * density
+            feedbackPaint.color = Color.argb((180f * copyPulse).toInt().coerceIn(0, 255), 255, 255, 255)
+            canvas.drawRoundRect(outer, corner, corner, feedbackPaint)
         }
 
         canvas.restore()

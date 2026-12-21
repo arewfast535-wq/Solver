@@ -12,6 +12,12 @@
 - **Де:** `шлях/до/файлу` (коміт, якщо відомий)
 ```
 
+### 2026-12-21 — Редизайн v10: нейтральне рідке скло overlay і копіювання відповіді довгим тапом
+
+- **Що:** `OverlayStyle.glassCardStyleFor`/`glassTextColorsFor` переведено на ахроматичну палітру (нейтральні сірі/білі, без фіолетового wash); `bubbleGlassSchemeFor` — єдина нейтральна clear-glass схема; `GlassCardDrawable` малює темний зовнішній контур, білу градієнтну кромку, внутрішню світлову смугу, смугу заломлення, кутовий блік і дуги-спеки; `BubbleView` аналогічно отримав нейтральні кутові бліки/refraction-смугу/контур/білу кромку/дуги; текст/зірочка/закриття картки в glass-режимі нейтральні. Додано `SettingsStore.copyAnswerOnLongPress` (default false), перемикач «Копіювати відповідь» у «Поведінка», `lastAnswerText` в `AssistantService`, `copyLastAnswer()` (ClipboardManager + легка вібрація + `BubbleView.playCopyFeedback()` ring-pulse + Toast лише API<33); вимкнена опція лишає довге натискання = відкриття застосунку.
+- **Чому:** попереднє скло давало синє/фіолетове залиття навіть на білому фоні; дослідження показало, що якісне скло — це нейтральна прозорість + чисті білі бліки країв + темна зовнішня кромка + адаптація через реальний фон, а не тонування. Копіювання прибрало потребу в зайвих кнопках на картці й типово вимкнене, щоб не змінювати звичну поведінку довгого натискання.
+- **Де:** `app/src/main/java/com/testhelper/app/{OverlayStyle,OverlayGlass,OverlayViews,AssistantService,SettingsStore,SettingsScreen,MainActivity,Telemetry}.kt`, `README.md`, `docs/STATE.md`. **Перевірено:** `assemblePublic`, `testPublicUnitTest` — успішно; емулятор і debug-збірка не запускались.
+
 ### 2026-12-21 — Редизайн v9: легкий сніг із вимикачем і спрощена картка відповіді
 
 - **Що:** додано `SnowUi.kt` (`LocalSnowEnabled`, `SnowOverlay`) — один Canvas із 24 детермінованими сніжинками й однією 18-секундною `infiniteTransition`, що читається лише в draw-фазі; вбудовано в `AppBackground`; `SettingsStore.snowEffect` (`snow_effect`, default true), перемикач «Сніг» у «Налаштування» → «Вигляд» (спільний `EffectToggleRow` з «Рідким склом»); вимкнення повністю прибирає Canvas. У `AssistantService.showCard` прибрано заголовок «Відповідь/Підказка/Помічник» і внутрішню панель навколо літери — одна заокруглена картка з маленькою зірочкою/закриттям угорі й самою відповіддю; `glassLetterPanelStyleFor` видалено.

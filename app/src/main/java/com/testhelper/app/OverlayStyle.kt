@@ -111,129 +111,128 @@ internal fun resolveOverlayPalette(context: Context): OverlayPalette {
     )
 }
 
-/** Glass surface colours used by the overlay answer card and letter panel. */
+/**
+ * Neutral liquid-glass card material: achromatic translucent base, clean white
+ * edge highlights, a subtle inner refraction band, a thin neutral outline and
+ * corner specular arcs. No hue is baked into the surface, so it adapts to the
+ * app/page showing through (white stays white/neutral, dark stays dark).
+ */
 internal data class GlassCardStyle(
     val top: Int,
     val bottom: Int,
-    val sheen: Int,
-    val wash: Int,
+    val cornerGlint: Int,
     val rimHighlight: Int,
+    val rimMid: Int,
     val rimAccent: Int,
-    val innerHighlight: Int
+    val innerHighlight: Int,
+    val refraction: Int,
+    val outline: Int
 )
 
-/**
- * Translucent liquid-glass card palette. Alpha levels are tuned so muted text
- * keeps >= 4.5:1 contrast even over a pure white or pure black page behind the
- * floating overlay window, while 8-18% of the page still shows through.
- */
+/** Neutral text/star colours for glass cards, readable over both light and dark pages. */
+internal data class GlassTextColors(
+    val ink: Int,
+    val body: Int,
+    val muted: Int,
+    val star: Int,
+    val closeFill: Int,
+    val closeStroke: Int
+)
+
+internal fun glassTextColorsFor(op: OverlayPalette): GlassTextColors = if (op.isDark) {
+    GlassTextColors(
+        ink = Color(0xFFFAFAFB).toArgb(),
+        body = Color(0xFFE2E2E5).toArgb(),
+        muted = Color(0xFFCCCCD1).toArgb(),
+        star = Color(0xFFF4F4F6).toArgb(),
+        closeFill = Color(0x26FFFFFF).toArgb(),
+        closeStroke = Color(0x40FFFFFF).toArgb()
+    )
+} else {
+    GlassTextColors(
+        ink = Color(0xFF171719).toArgb(),
+        body = Color(0xFF333338).toArgb(),
+        muted = Color(0xFF505055).toArgb(),
+        star = Color(0xFF222225).toArgb(),
+        closeFill = Color(0x12000000).toArgb(),
+        closeStroke = Color(0x1F000000).toArgb()
+    )
+}
+
 internal fun glassCardStyleFor(op: OverlayPalette, isError: Boolean, verified: Boolean): GlassCardStyle {
     val white = Color(0xFFFFFFFF).toArgb()
-    val rimColor = when {
+    val semanticRim = when {
         isError -> op.danger
         verified -> op.success
-        else -> op.accent
+        else -> 0
     }
-    return when {
-        op.isStealth -> GlassCardStyle(
-            top = withAlphaArgb(Color(0xFF1E2034).toArgb(), 0.90f),
-            bottom = withAlphaArgb(Color(0xFF0D0F1C).toArgb(), 0.94f),
-            sheen = withAlphaArgb(white, 0.06f),
-            wash = withAlphaArgb(Color(0xFF3B2F8A).toArgb(), 0.04f),
-            rimHighlight = withAlphaArgb(white, 0.32f),
-            rimAccent = withAlphaArgb(rimColor, 0.50f),
-            innerHighlight = withAlphaArgb(white, 0.08f)
-        )
-        op.isDark -> GlassCardStyle(
-            top = withAlphaArgb(op.cardTop, 0.92f),
-            bottom = withAlphaArgb(Color(0xFF191C38).toArgb(), 0.92f),
-            // Subtle highlights keep muted text >= 4.5:1 even over a white page.
-            sheen = withAlphaArgb(white, 0.05f),
-            wash = withAlphaArgb(Color(0xFF3B2F8A).toArgb(), 0.08f),
-            rimHighlight = withAlphaArgb(white, 0.42f),
-            rimAccent = withAlphaArgb(rimColor, 0.68f),
-            innerHighlight = withAlphaArgb(white, 0.12f)
-        )
-        else -> GlassCardStyle(
-            top = withAlphaArgb(white, 0.90f),
-            bottom = withAlphaArgb(op.accentSoft, 0.92f),
-            sheen = withAlphaArgb(white, 0.35f),
-            wash = withAlphaArgb(op.accent, 0.06f),
-            rimHighlight = withAlphaArgb(white, 0.96f),
-            rimAccent = withAlphaArgb(rimColor, 0.58f),
-            innerHighlight = withAlphaArgb(white, 0.55f)
+    if (op.isDark) {
+        val stealth = op.isStealth
+        return GlassCardStyle(
+            top = withAlphaArgb(Color(0xFF1F1F22).toArgb(), if (stealth) 0.82f else 0.78f),
+            bottom = withAlphaArgb(Color(0xFF111113).toArgb(), if (stealth) 0.88f else 0.84f),
+            cornerGlint = withAlphaArgb(white, if (stealth) 0.08f else 0.12f),
+            rimHighlight = withAlphaArgb(white, if (stealth) 0.42f else 0.62f),
+            rimMid = withAlphaArgb(white, if (stealth) 0.10f else 0.18f),
+            rimAccent = if (semanticRim != 0) {
+                withAlphaArgb(semanticRim, 0.72f)
+            } else {
+                withAlphaArgb(Color(0xFFD8D8DC).toArgb(), if (stealth) 0.24f else 0.34f)
+            },
+            innerHighlight = withAlphaArgb(white, if (stealth) 0.16f else 0.30f),
+            refraction = withAlphaArgb(white, if (stealth) 0.10f else 0.20f),
+            outline = withAlphaArgb(Color(0xFF000000).toArgb(), if (stealth) 0.50f else 0.58f)
         )
     }
+    return GlassCardStyle(
+        top = withAlphaArgb(Color(0xFFFCFCFD).toArgb(), 0.82f),
+        bottom = withAlphaArgb(Color(0xFFE7E7EB).toArgb(), 0.88f),
+        cornerGlint = withAlphaArgb(white, 0.55f),
+        rimHighlight = withAlphaArgb(white, 0.98f),
+        rimMid = withAlphaArgb(white, 0.45f),
+        rimAccent = if (semanticRim != 0) {
+            withAlphaArgb(semanticRim, 0.65f)
+        } else {
+            withAlphaArgb(Color(0xFFB4B4BC).toArgb(), 0.55f)
+        },
+        innerHighlight = withAlphaArgb(white, 0.80f),
+        refraction = withAlphaArgb(white, 0.50f),
+        outline = withAlphaArgb(Color(0xFF000000).toArgb(), 0.34f)
+    )
 }
 
 /**
- * Translucent "liquid glass" variant of the bubble and answer-pill colours.
- * Coloured schemes become smoky tinted glass with opaque white marks (>= 5:1
- * even over a white page); the light scheme becomes milky frosted glass with
- * dark ink; stealth stays dim and translucent with brighter accent text.
+ * Neutral clear-glass bubble/pill palette. The surface is almost achromatic
+ * and translucent, letting the actual page colour show through (white page →
+ * neutral smoky glass, dark page → dark glass) with white marks/text that keep
+ * >= 5:1 contrast even on a white page.
  */
-internal fun bubbleGlassSchemeFor(palette: OverlayPalette, index: Int): BubbleScheme {
+internal fun bubbleGlassSchemeFor(palette: OverlayPalette): BubbleScheme {
     val white = Color(0xFFFFFFFF).toArgb()
-    val ink = Color(0xFF121526).toArgb()
     if (palette.isStealth) {
         return BubbleScheme(
-            top = withAlphaArgb(Color(0xFF1E2034).toArgb(), 0.82f),
-            bottom = withAlphaArgb(Color(0xFF0D0F1C).toArgb(), 0.86f),
-            mark = palette.accentDeep,
-            rim = withAlphaArgb(white, 0.46f),
-            progress = palette.accentDeep,
-            answerTop = withAlphaArgb(Color(0xFF1E2034).toArgb(), 0.84f),
-            answerBottom = withAlphaArgb(Color(0xFF0D0F1C).toArgb(), 0.88f),
-            answerText = withAlphaArgb(white, 0.95f),
-            answerMark = palette.accentDeep
+            top = withAlphaArgb(Color(0xFF222225).toArgb(), 0.74f),
+            bottom = withAlphaArgb(Color(0xFF0F0F11).toArgb(), 0.82f),
+            mark = Color(0xFFE8E8EC).toArgb(),
+            rim = withAlphaArgb(white, 0.50f),
+            progress = Color(0xFFF0F0F2).toArgb(),
+            answerTop = withAlphaArgb(Color(0xFF222225).toArgb(), 0.78f),
+            answerBottom = withAlphaArgb(Color(0xFF0F0F11).toArgb(), 0.86f),
+            answerText = withAlphaArgb(white, 0.96f),
+            answerMark = Color(0xFFF0F0F2).toArgb()
         )
     }
-    return when (index.coerceIn(0, 4)) {
-        2 -> BubbleScheme(
-            top = withAlphaArgb(Color(0xFF27437C).toArgb(), 0.80f),
-            bottom = withAlphaArgb(Color(0xFF172B54).toArgb(), 0.84f),
-            mark = white,
-            rim = withAlphaArgb(white, 0.60f),
-            progress = white,
-            answerTop = withAlphaArgb(Color(0xFF27437C).toArgb(), 0.86f),
-            answerBottom = withAlphaArgb(Color(0xFF172B54).toArgb(), 0.90f),
-            answerText = white,
-            answerMark = white
-        )
-        3 -> BubbleScheme(
-            top = withAlphaArgb(Color(0xFF144C41).toArgb(), 0.82f),
-            bottom = withAlphaArgb(Color(0xFF0E3B33).toArgb(), 0.86f),
-            mark = white,
-            rim = withAlphaArgb(white, 0.58f),
-            progress = white,
-            answerTop = withAlphaArgb(Color(0xFF144C41).toArgb(), 0.86f),
-            answerBottom = withAlphaArgb(Color(0xFF0E3B33).toArgb(), 0.90f),
-            answerText = white,
-            answerMark = white
-        )
-        4 -> BubbleScheme(
-            top = withAlphaArgb(white, 0.90f),
-            bottom = withAlphaArgb(Color(0xFFEEF0FF).toArgb(), 0.86f),
-            mark = ink,
-            rim = withAlphaArgb(palette.accentFill, 0.55f),
-            progress = palette.accentFill,
-            answerTop = withAlphaArgb(white, 0.94f),
-            answerBottom = withAlphaArgb(Color(0xFFE4E8FF).toArgb(), 0.90f),
-            answerText = ink,
-            answerMark = ink
-        )
-        else -> BubbleScheme(
-            top = withAlphaArgb(Color(0xFF3B3A8C).toArgb(), 0.78f),
-            bottom = withAlphaArgb(Color(0xFF23224F).toArgb(), 0.82f),
-            mark = white,
-            rim = withAlphaArgb(white, 0.62f),
-            progress = white,
-            answerTop = withAlphaArgb(Color(0xFF3B3A8C).toArgb(), 0.84f),
-            answerBottom = withAlphaArgb(Color(0xFF23224F).toArgb(), 0.88f),
-            answerText = white,
-            answerMark = white
-        )
-    }
+    return BubbleScheme(
+        top = withAlphaArgb(Color(0xFF2B2B2E).toArgb(), 0.62f),
+        bottom = withAlphaArgb(Color(0xFF151517).toArgb(), 0.70f),
+        mark = white,
+        rim = withAlphaArgb(white, 0.72f),
+        progress = white,
+        answerTop = withAlphaArgb(Color(0xFF2B2B2E).toArgb(), 0.72f),
+        answerBottom = withAlphaArgb(Color(0xFF151517).toArgb(), 0.80f),
+        answerText = white,
+        answerMark = white
+    )
 }
 
 /**
