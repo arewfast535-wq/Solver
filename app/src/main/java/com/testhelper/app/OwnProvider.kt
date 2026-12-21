@@ -330,25 +330,4 @@ object OwnProviders {
         return k.take(4) + "…" + k.takeLast(4)
     }
 
-    /**
-     * Cheap client-side format check before spending a probe request. The
-     * real validation still always calls the provider API afterwards.
-     */
-    fun keyFormatError(providerId: String, rawKey: String): String? {
-        val k = rawKey.trim()
-        if (k.isEmpty()) return "Вставте API-ключ"
-        if (k.any { it.isWhitespace() }) return "Ключ не має містити пробілів або переносів."
-        return when (byId(providerId).id) {
-            "gemini" -> if (!k.startsWith("AIza") || k.length < 30) {
-                "Ключ Gemini має починатися з «AIza…» і містити близько 39 символів. Скопіюйте повний ключ із Google AI Studio."
-            } else null
-            "groq" -> if (!k.startsWith("gsk_") || k.length < 20) {
-                "Ключ Groq має починатися з «gsk_…». Скопіюйте повний ключ із Groq Console."
-            } else null
-            "openrouter" -> if (!k.startsWith("sk-or-") || k.length < 20) {
-                "Ключ OpenRouter має починатися з «sk-or-…». Скопіюйте повний ключ із OpenRouter."
-            } else null
-            else -> if (k.length < 8) "Ключ закороткий (мінімум 8 символів)." else null
-        }
-    }
 }

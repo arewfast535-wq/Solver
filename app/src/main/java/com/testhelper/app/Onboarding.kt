@@ -328,11 +328,6 @@ internal fun OnboardingScreen(
             checkMessage = "Вставте API-ключ"
             return
         }
-        val formatError = parts.firstNotNullOfOrNull { OwnProviders.keyFormatError(provider, it) }
-        if (formatError != null) {
-            checkMessage = formatError
-            return
-        }
         if (model.isBlank()) {
             checkMessage = "Вкажіть ID моделі"
             return
@@ -382,9 +377,8 @@ internal fun OnboardingScreen(
     fun submitExa(onSuccess: (() -> Unit)? = null) {
         if (exaChecking) return
         val key = exaInput.trim()
-        val formatError = ExaClient.keyFormatError(key)
-        if (formatError != null) {
-            exaMessage = formatError
+        if (key.isEmpty()) {
+            exaMessage = "Вставте ключ Exa"
             return
         }
         exaChecking = true

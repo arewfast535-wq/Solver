@@ -39,6 +39,16 @@
 
 > Оновлюй цей файл у кінці кожної сесії. На початку сесії читай його разом із `AGENTS.md` та `docs/DECISIONS.md`, а також перевіряй `git status` і `git log --oneline -5`.
 
+## 2026-12-21 — Фікс валідації ключів: сервер замість перевірки формату
+
+- **Що:**
+  - Прибрано клієнтські перевірки формату ключа (`OwnProviders.keyFormatError`, `ExaClient.keyFormatError`) та їх виклики в `AiClient.validateOwnKey`, `Onboarding.kt`, `MainActivity.kt`. Тепер для будь-якого непорожнього ключа Gemini/Groq/OpenRouter/custom/Exa одразу виконується реальний автентифікований пробний запит до API; порожнє поле лише локально показує «Вставте API-ключ»/«Вставте ключ Exa». `KeyValidationTest` оновлено (порожні ключі + ліміти).
+  - `Solver.apk` (2.2.0/15) перезібрано: SHA-256 `C7FFAEE1A626066040C67471F3CC62B62CA0EF958E5E0AF9320EE0593C9F3F77`, підпис legacy `CN=Android Debug` (`bd2bc377…`), 7 дозволів, без `FOREGROUND_SERVICE_SPECIAL_USE`; `testPublicUnitTest` — **BUILD SUCCESSFUL**.
+- **Чому:** робочі ключі Gemini (й інших провайдерів) могли мати інший формат, ніж жорстко очікував клієнт, і відхилялися до запиту на сервер; тепер валідність визначає виключно провайдер.
+- **Де:** `app/src/main/java/com/testhelper/app/{OwnProvider,AiClient,ExaClient,Onboarding,MainActivity}.kt`, `app/src/test/java/com/testhelper/app/KeyValidationTest.kt`, `README.md`, `docs/DECISIONS.md`.
+- **Деплой/блокер:** повний деплой 2.2.0 заблоковано квотою Cloudflare D1 (error 7500, скидання о 00:00 UTC / 02:00 Київ 22.12): `migration10` не застосовано, KV має 12 промокодів/8 грантів, `releases` у D1 порожня. Живий `solver-stats` — тимчасова KV-версія `1d3f8e4f…`, яка збігається з поточним `stats-worker/worker.js` + KV-гілки. За командою власника задеплоєно все, що не залежить від D1 (див. нижче/наприкінці сесії).
+- **Наступні кроки:** після 02:00 Київ виконати `finish-restore.cjs` (KV→D1, migration10, River, normal stats-worker, видалення KV), опублікувати `Solver.apk` у `/admin` → «Оновлення» зі схваленими title/notes і перевірити `/api/update?vc=14&vn=2.1.4` → `hasUpdate:true`.
+
 ## 2026-12-21 — Аудит Play Protect-тригерів, чистий manifest і legacy-підпис
 
 - **Що:**

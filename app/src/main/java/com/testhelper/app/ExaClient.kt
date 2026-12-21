@@ -30,26 +30,10 @@ object ExaClient {
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
-    private val uuidKeyRegex = Regex(
-        "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-    )
-    private val tokenKeyRegex = Regex("^(exa_[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{32,})$")
-
-    /** Cheap client-side format check before making a real probe request. */
-    fun keyFormatError(raw: String): String? {
-        val k = raw.trim()
-        if (k.isEmpty()) return "Вставте ключ Exa"
-        if (k.any { it.isWhitespace() }) return "Ключ Exa не має містити пробілів або переносів."
-        if (!uuidKeyRegex.matches(k) && !tokenKeyRegex.matches(k)) {
-            return "Ключ Exa виглядає некоректно. Скопіюйте повний ключ із dashboard.exa.ai/api-keys."
-        }
-        return null
-    }
-
-    /** Real validation: format check + one tiny Search request to api.exa.ai. */
+    /** Real validation: one tiny Search request; Exa itself decides if the key works. */
     fun validateKey(rawKey: String): KeyCheckResult {
         val k = rawKey.trim()
-        keyFormatError(k)?.let { return KeyCheckResult(false, it) }
+        if (k.isEmpty()) return KeyCheckResult(false, "Вставте ключ Exa")
         return try {
             val body = JSONObject()
                 .put("query", "Solver API key check")

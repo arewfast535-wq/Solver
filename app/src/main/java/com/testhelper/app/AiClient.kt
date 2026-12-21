@@ -448,7 +448,7 @@ object AiClient {
 
     /**
      * "Перевірити ключі" in settings: checks every key added for the selected
-     * provider with a format check and a real authenticated API probe. Never throws.
+     * provider with a real authenticated API probe. Never throws.
      */
     fun testOwnProvider(cfg: OwnProviderConfig): String {
         if (cfg.model.isBlank()) return "Вкажіть ID моделі"
@@ -465,14 +465,14 @@ object AiClient {
     }
 
     /**
-     * Real key validation: first checks the provider-specific key format, then
-     * makes an authenticated probe request to the provider API (and a tiny chat
-     * request for custom/unknown endpoints). An invalid key is rejected before
-     * it can be saved.
+     * Real key validation: the provider's own API decides whether the key is
+     * valid — no client-side prefix/length format gate. An authenticated probe
+     * request is always sent (plus a tiny chat request for custom/unknown
+     * endpoints). An invalid key is rejected before it can be saved.
      */
     fun validateOwnKey(cfg: OwnProviderConfig): KeyCheckResult {
         val key = cfg.key.trim()
-        OwnProviders.keyFormatError(cfg.id, key)?.let { return KeyCheckResult(false, it) }
+        if (key.isEmpty()) return KeyCheckResult(false, "Вставте API-ключ")
         if (cfg.model.isBlank()) return KeyCheckResult(false, "Вкажіть ID моделі")
         val base = cfg.baseUrl.trim().trimEnd('/')
         if (!base.startsWith("https://")) {

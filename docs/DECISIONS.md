@@ -12,6 +12,13 @@
 - **Де:** `шлях/до/файлу` (коміт, якщо відомий)
 ```
 
+### 2026-12-21 — Валідація ключів без клієнтської перевірки формату
+
+- **Що:** прибрано `OwnProviders.keyFormatError` і `ExaClient.keyFormatError` та всі передперевірки формату в `AiClient.validateOwnKey`, `Onboarding.kt` (крок ключа/Exa) і `MainActivity.kt` (`OwnKeyScreen`). Порожнє поле й далі відхиляється локально («Вставте API-ключ»/«Вставте ключ Exa»); для будь-якого непорожнього ключа одразу йде реальний автентифікований запит до API провайдера/Exa, і саме відповідь сервера вирішує, чи ключ робочий. `KeyValidationTest` оновлено (перевірка порожніх ключів + ліміти).
+- **Чому:** клієнтські шаблони (`AIza…` для Gemini, `gsk_…` для Groq, `sk-or-…` для OpenRouter, UUID/`exa_` для Exa) відхиляли робочі ключі ще до звернення до сервера — зокрема актуальні ключі Gemini іншого формату; провайдер має вирішувати сам.
+- **Де:** `app/src/main/java/com/testhelper/app/{OwnProvider,AiClient,ExaClient,Onboarding,MainActivity}.kt`, `app/src/test/java/com/testhelper/app/KeyValidationTest.kt`, `README.md`, `docs/STATE.md`.
+- **Перевірено:** `.\gradlew.bat assemblePublic testPublicUnitTest` — **BUILD SUCCESSFUL**; APK 2.2.0 (15) перезібрано, `Solver.apk` SHA-256 `C7FFAEE1A626066040C67471F3CC62B62CA0EF958E5E0AF9320EE0593C9F3F77`, підпис legacy `bd2bc377…`.
+
 ### 2026-12-21 — Аудит Play Protect-тригерів: чистий manifest, legacy-підпис, HTTPS-оновлення
 
 - **Що:**

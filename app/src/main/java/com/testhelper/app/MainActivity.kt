@@ -1735,11 +1735,6 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
             checkMessage = "Вставте API-ключ"
             return
         }
-        val formatError = parts.firstNotNullOfOrNull { OwnProviders.keyFormatError(provider, it) }
-        if (formatError != null) {
-            checkMessage = formatError
-            return
-        }
         if (model.isBlank()) {
             checkMessage = "Вкажіть ID моделі"
             return
@@ -2336,9 +2331,8 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
                     onClick = {
                         if (exaBusy) return@PrimaryButton
                         val key = exaInput.trim()
-                        val formatError = ExaClient.keyFormatError(key)
-                        if (formatError != null) {
-                            exaMessage = formatError
+                        if (key.isEmpty()) {
+                            exaMessage = "Вставте ключ Exa"
                             return@PrimaryButton
                         }
                         exaBusy = true
