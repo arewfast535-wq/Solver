@@ -93,6 +93,14 @@ object SettingsStore {
 
     fun init(context: Context) {
         prefsCache = prefs(context)
+        // First-run onboarding is only for genuinely new installs. Decide once
+        // (and persist the decision) before the defaults below add their own
+        // keys, so an update of an existing install never resets anything or
+        // shows onboarding again.
+        if (!prefsCache.contains(OnboardingState.PREF_KEY)) {
+            val existingUser = OnboardingState.looksLikeExistingInstall(prefsCache.all.keys)
+            prefsCache.edit().putBoolean(OnboardingState.PREF_KEY, existingUser).apply()
+        }
         stableInstallId = computeStableInstallId(context)
         // Stable id survives reinstall (same signing key): Android ID is hashed
         // locally and never sent raw. Existing random ids migrate once and are
@@ -534,6 +542,13 @@ object SettingsStore {
     var themeDark: Boolean
         get() = prefsCache.getBoolean("theme_dark", false)
         set(value) = prefsCache.edit().putBoolean("theme_dark", value).apply()
+
+    /** True once first-run onboarding was finished/skipped (or migrated for old installs in init). */
+    var onboardingCompleted: Boolean
+        get() = prefsCache.getBoolean(OnboardingState.PREF_KEY, false)
+        set(value) {
+            prefsCache.edit().putBoolean(OnboardingState.PREF_KEY, value).apply()
+        }
 
     var bubbleAlpha: Float
         get() = prefsCache.getFloat("bubble_alpha", 1f).coerceIn(0.25f, 1f)

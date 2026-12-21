@@ -3,7 +3,7 @@
     <!-- windowLightNavigationBar exists from API 27; keep it out of the
          base values so API 26 devices never see the attribute. -->
     <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#F6F5F1</item>
+        <item name="android:windowBackground">#F4F5F7</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">true</item>

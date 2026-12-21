@@ -25,7 +25,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -161,9 +160,7 @@ fun UpdateDialog(
                 info.title.ifBlank { "Доступне оновлення Solver ${info.version}" }
             )
         },
-        // The M3 dialog surface comes from the dark scheme here while onSurface
-        // is the light-theme ink, so the title needs an explicit color.
-        titleContentColor = Color.White,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
         text = {
             Column {
                 Box(
