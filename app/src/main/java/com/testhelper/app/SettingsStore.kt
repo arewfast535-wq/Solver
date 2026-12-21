@@ -101,6 +101,14 @@ object SettingsStore {
             val existingUser = OnboardingState.looksLikeExistingInstall(prefsCache.all.keys)
             prefsCache.edit().putBoolean(OnboardingState.PREF_KEY, existingUser).apply()
         }
+        // The purple redesign keeps the classic light/dark/system themes;
+        // map values from removed experimental theme options back safely.
+        val savedTheme = prefsCache.getString("theme_mode", null)
+        if (savedTheme == "amoled") {
+            prefsCache.edit().putString("theme_mode", "dark").putBoolean("theme_dark", true).apply()
+        } else if (savedTheme == "paper" || savedTheme == "graphite") {
+            prefsCache.edit().putString("theme_mode", "light").putBoolean("theme_dark", false).apply()
+        }
         stableInstallId = computeStableInstallId(context)
         // Stable id survives reinstall (same signing key): Android ID is hashed
         // locally and never sent raw. Existing random ids migrate once and are
@@ -574,14 +582,14 @@ object SettingsStore {
             recordSettingChange("answer_hold_sec", value.toString())
         }
 
-    /** "system", "light", "paper", "graphite", "dark" or "amoled" (migrates from the old boolean toggle). */
+    /** "light", "dark" or "system" (migrates from the old boolean toggle). */
     var themeMode: String
         get() = prefsCache.getString("theme_mode", null)
             ?: if (prefsCache.getBoolean("theme_dark", false)) "dark" else "light"
         set(value) {
             prefsCache.edit()
                 .putString("theme_mode", value)
-                .putBoolean("theme_dark", value == "dark" || value == "amoled")
+                .putBoolean("theme_dark", value == "dark")
                 .apply()
             recordSettingChange("theme_mode", value)
         }

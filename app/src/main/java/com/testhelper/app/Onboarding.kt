@@ -117,13 +117,13 @@ private fun StepHeroIcon(icon: ImageVector) {
     val p = LocalPalette.current
     Box(
         Modifier
-            .size(64.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .background(p.accentSoft)
-            .border(1.dp, p.accent.copy(alpha = 0.16f), RoundedCornerShape(20.dp)),
+            .size(68.dp)
+            .clip(RoundedCornerShape(22.dp))
+            .background(Brush.linearGradient(listOf(p.accentSoft2, p.accentSoft)))
+            .border(1.dp, p.stroke, RoundedCornerShape(22.dp)),
         contentAlignment = Alignment.Center
     ) {
-        Icon(icon, contentDescription = null, tint = p.accent, modifier = Modifier.size(28.dp))
+        Icon(icon, contentDescription = null, tint = p.accent, modifier = Modifier.size(30.dp))
     }
 }
 
@@ -430,11 +430,11 @@ internal fun OnboardingScreen(
                                 Box(contentAlignment = Alignment.Center) {
                                     Box(
                                         Modifier
-                                            .size(120.dp)
+                                            .size(132.dp)
                                             .background(
                                                 Brush.radialGradient(
                                                     listOf(
-                                                        p.accent.copy(alpha = if (p.isDark) 0.16f else 0.10f),
+                                                        p.accent.copy(alpha = if (p.isDark) 0.32f else 0.22f),
                                                         Color.Transparent
                                                     )
                                                 ),
@@ -695,13 +695,20 @@ internal fun OnboardingScreen(
                             ) {
                                 Box(
                                     Modifier
-                                        .size(68.dp)
+                                        .size(72.dp)
                                         .clip(CircleShape)
-                                        .background(p.successSoft)
-                                        .border(1.dp, p.success.copy(alpha = 0.20f), CircleShape),
+                                        .background(
+                                            Brush.linearGradient(
+                                                listOf(
+                                                    p.success.copy(alpha = 0.20f),
+                                                    p.accent.copy(alpha = 0.16f)
+                                                )
+                                            )
+                                        )
+                                        .border(1.dp, p.stroke, CircleShape),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text("✓", fontSize = 28.sp, fontWeight = FontWeight.ExtraBold, color = p.success)
+                                    Text("✓", fontSize = 30.sp, fontWeight = FontWeight.ExtraBold, color = p.success)
                                 }
                                 Spacer(Modifier.height(4.dp))
                                 Text("Готово", fontSize = 26.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)

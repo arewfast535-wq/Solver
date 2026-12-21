@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -78,16 +77,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Shared visual language: calm, editorial surfaces with one disciplined accent
- * per theme, hairline borders, restrained elevation and no decorative purple
- * gradients. Every palette is a complete light/dark scheme (surface, text,
- * accent, semantic tones) so controls, dialogs and custom cards stay coherent.
+ * Shared visual language: cool lavender-tinted surfaces, the deep indigo/violet
+ * accent, layered gradients, soft shadows, generous radii and tactile press
+ * feedback. Both light and dark palettes are complete schemes so controls,
+ * dialogs and custom cards stay coherent in either theme.
  */
 internal data class AppPalette(
-    val id: String,
-    val label: String,
     val isDark: Boolean,
-    val ambientAlpha: Float,
     val bg: Color,
     val bgTop: Color,
     val card: Color,
@@ -101,9 +97,10 @@ internal data class AppPalette(
     val muted: Color,
     val faint: Color,
     val accent: Color,
+    val accent2: Color,
     val accentFill: Color,
-    val onAccent: Color,
     val accentDeep: Color,
+    val onAccent: Color,
     val accentSoft: Color,
     val accentSoft2: Color,
     val success: Color,
@@ -111,118 +108,87 @@ internal data class AppPalette(
     val warning: Color,
     val warningSoft: Color,
     val danger: Color,
-    val dangerSoft: Color
+    val dangerSoft: Color,
+    val heroStart: Color,
+    val heroEnd: Color,
+    val heroText: Color,
+    val heroSub: Color
 )
 
 internal val LightPalette = AppPalette(
-    id = "light", label = "Світла", isDark = false, ambientAlpha = 0.06f,
-    bg = Color(0xFFF5F4F0), bgTop = Color(0xFFEEEFEA),
-    card = Color(0xFFFFFFFF), cardAlt = Color(0xFFFAF9F6),
-    soft = Color(0xFFEFEDE7), softStrong = Color(0xFFE4E1D9),
-    stroke = Color(0xFFE7E4DC), strokeStrong = Color(0xFFD5D1C6),
-    ink = Color(0xFF1B1D1B), body = Color(0xFF3F4540),
-    muted = Color(0xFF545C56), faint = Color(0xFF606861),
-    accent = Color(0xFF176B5B), accentFill = Color(0xFF176B5B),
-    onAccent = Color(0xFFFFFFFF), accentDeep = Color(0xFF0F4E42),
-    accentSoft = Color(0xFFE6F1EE), accentSoft2 = Color(0xFFD3E8E2),
-    success = Color(0xFF1C7550), successSoft = Color(0xFFE1F1E8),
-    warning = Color(0xFF8A5E14), warningSoft = Color(0xFFF7EEDC),
-    danger = Color(0xFFB0433D), dangerSoft = Color(0xFFF8E6E4)
-)
-
-internal val GraphitePalette = AppPalette(
-    id = "graphite", label = "Графіт", isDark = false, ambientAlpha = 0.06f,
-    bg = Color(0xFFECEDEF), bgTop = Color(0xFFE4E7EB),
-    card = Color(0xFFFFFFFF), cardAlt = Color(0xFFF8F9FA),
-    soft = Color(0xFFE9EBEE), softStrong = Color(0xFFDDE0E4),
-    stroke = Color(0xFFDEE1E5), strokeStrong = Color(0xFFC6CBD1),
-    ink = Color(0xFF161A1E), body = Color(0xFF3B434A),
-    muted = Color(0xFF4F5962), faint = Color(0xFF5B656E),
-    accent = Color(0xFF2C5F80), accentFill = Color(0xFF2C5F80),
-    onAccent = Color(0xFFFFFFFF), accentDeep = Color(0xFF1E4560),
-    accentSoft = Color(0xFFE4EDF4), accentSoft2 = Color(0xFFD1E1ED),
-    success = Color(0xFF1F7457), successSoft = Color(0xFFE1F0EA),
-    warning = Color(0xFF855E17), warningSoft = Color(0xFFF6EEDC),
-    danger = Color(0xFFAE443F), dangerSoft = Color(0xFFF8E6E4)
-)
-
-internal val PaperPalette = AppPalette(
-    id = "paper", label = "Папір", isDark = false, ambientAlpha = 0.05f,
-    bg = Color(0xFFF5EDDD), bgTop = Color(0xFFEFE4CF),
-    card = Color(0xFFFCF6E9), cardAlt = Color(0xFFF8F1E2),
-    soft = Color(0xFFEDE3D0), softStrong = Color(0xFFE4D8C2),
-    stroke = Color(0xFFE1D6C1), strokeStrong = Color(0xFFCBBCA0),
-    ink = Color(0xFF2A2218), body = Color(0xFF4F4538),
-    muted = Color(0xFF655744), faint = Color(0xFF6F614E),
-    accent = Color(0xFF7D3E48), accentFill = Color(0xFF7D3E48),
-    onAccent = Color(0xFFFFF9F2), accentDeep = Color(0xFF5D2B34),
-    accentSoft = Color(0xFFF1E2E0), accentSoft2 = Color(0xFFE7D0CE),
-    success = Color(0xFF476E4B), successSoft = Color(0xFFE4EBD9),
-    warning = Color(0xFF7F5B1C), warningSoft = Color(0xFFF1E6CE),
-    danger = Color(0xFF9C3B34), dangerSoft = Color(0xFFF3DDD8)
+    isDark = false,
+    bg = Color(0xFFF4F5FB),
+    bgTop = Color(0xFFEBEDFF),
+    card = Color(0xFFFFFFFF),
+    cardAlt = Color(0xFFF9FAFF),
+    soft = Color(0xFFF1F3FB),
+    softStrong = Color(0xFFE7EAF6),
+    stroke = Color(0xFFE6E8F3),
+    strokeStrong = Color(0xFFD7DBEC),
+    ink = Color(0xFF121526),
+    body = Color(0xFF3E4562),
+    muted = Color(0xFF575F80),
+    faint = Color(0xFF606A8B),
+    accent = Color(0xFF5558E8),
+    accent2 = Color(0xFF8B5CF6),
+    accentFill = Color(0xFF5558E8),
+    accentDeep = Color(0xFF393CC4),
+    onAccent = Color(0xFFFFFFFF),
+    accentSoft = Color(0xFFEEF0FF),
+    accentSoft2 = Color(0xFFE2E5FF),
+    success = Color(0xFF0B7A55),
+    successSoft = Color(0xFFE2F7EE),
+    warning = Color(0xFF8B5C10),
+    warningSoft = Color(0xFFFCF3E2),
+    danger = Color(0xFFBE3944),
+    dangerSoft = Color(0xFFFDECEF),
+    heroStart = Color(0xFF171A35),
+    heroEnd = Color(0xFF2C2F6E),
+    heroText = Color(0xFFFFFFFF),
+    heroSub = Color(0xFFC6CAF3)
 )
 
 internal val DarkPalette = AppPalette(
-    id = "dark", label = "Темна", isDark = true, ambientAlpha = 0.07f,
-    bg = Color(0xFF111416), bgTop = Color(0xFF171C20),
-    card = Color(0xFF191D21), cardAlt = Color(0xFF14171A),
-    soft = Color(0xFF21262B), softStrong = Color(0xFF2B3238),
-    stroke = Color(0xFF262C31), strokeStrong = Color(0xFF3A424A),
-    ink = Color(0xFFF0F2F1), body = Color(0xFFC6CBC7),
-    muted = Color(0xFFA3ACA6), faint = Color(0xFF8A948D),
-    accent = Color(0xFF7AC5B2), accentFill = Color(0xFF7AC5B2),
-    onAccent = Color(0xFF0A1B17), accentDeep = Color(0xFFA9DDD0),
-    accentSoft = Color(0xFF173029), accentSoft2 = Color(0xFF1F3E35),
-    success = Color(0xFF6DCE9A), successSoft = Color(0xFF152B20),
-    warning = Color(0xFFD9B366), warningSoft = Color(0xFF2B2416),
-    danger = Color(0xFFE38D85), dangerSoft = Color(0xFF301B1A)
-)
-
-internal val AmoledPalette = AppPalette(
-    id = "amoled", label = "AMOLED", isDark = true, ambientAlpha = 0f,
-    bg = Color(0xFF000000), bgTop = Color(0xFF000000),
-    card = Color(0xFF0B0C0D), cardAlt = Color(0xFF070808),
-    soft = Color(0xFF131516), softStrong = Color(0xFF1C1F21),
-    stroke = Color(0xFF1E2123), strokeStrong = Color(0xFF2D3236),
-    ink = Color(0xFFF3F4F3), body = Color(0xFFC4C9C5),
-    muted = Color(0xFF9CA59F), faint = Color(0xFF858F88),
-    accent = Color(0xFF6FD4BE), accentFill = Color(0xFF6FD4BE),
-    onAccent = Color(0xFF051612), accentDeep = Color(0xFFA5E6D8),
-    accentSoft = Color(0xFF0D251F), accentSoft2 = Color(0xFF14332B),
-    success = Color(0xFF65D098), successSoft = Color(0xFF0E2419),
-    warning = Color(0xFFD8B268), warningSoft = Color(0xFF251D11),
-    danger = Color(0xFFE58E86), dangerSoft = Color(0xFF2B1615)
+    isDark = true,
+    bg = Color(0xFF090B12),
+    bgTop = Color(0xFF12152B),
+    card = Color(0xFF15192B),
+    cardAlt = Color(0xFF111421),
+    soft = Color(0xFF1C2137),
+    softStrong = Color(0xFF262C48),
+    stroke = Color(0xFF252B45),
+    strokeStrong = Color(0xFF343B5D),
+    ink = Color(0xFFF4F6FD),
+    body = Color(0xFFC8CDE4),
+    muted = Color(0xFF9CA4C8),
+    faint = Color(0xFF838CB2),
+    accent = Color(0xFFA4ABFF),
+    accent2 = Color(0xFFC2A7FF),
+    accentFill = Color(0xFF5A5FEA),
+    accentDeep = Color(0xFFC7CCFF),
+    onAccent = Color(0xFFFFFFFF),
+    accentSoft = Color(0xFF1D2244),
+    accentSoft2 = Color(0xFF262C5C),
+    success = Color(0xFF4BD3A2),
+    successSoft = Color(0xFF102C24),
+    warning = Color(0xFFF0B45C),
+    warningSoft = Color(0xFF2E2515),
+    danger = Color(0xFFF28D95),
+    dangerSoft = Color(0xFF341B22),
+    heroStart = Color(0xFF1A1E3D),
+    heroEnd = Color(0xFF2B2564),
+    heroText = Color(0xFFFFFFFF),
+    heroSub = Color(0xFFC2C7F0)
 )
 
 internal val LocalPalette = compositionLocalOf { LightPalette }
 
-/** Resolves a stored theme mode ("system", "light", "paper", "graphite", "dark", "amoled"). */
+/** Resolves "system", "light" or "dark" (legacy/removed custom modes fall back gracefully). */
 internal fun resolveTheme(mode: String, systemDark: Boolean): Pair<AppPalette, Boolean> = when (mode) {
-    "paper" -> PaperPalette to false
-    "graphite" -> GraphitePalette to false
-    "dark" -> DarkPalette to true
-    "amoled" -> AmoledPalette to true
-    "light" -> LightPalette to false
+    "dark", "amoled" -> DarkPalette to true
+    "light", "paper", "graphite" -> LightPalette to false
     else -> if (systemDark) DarkPalette to true else LightPalette to false
 }
-
-internal data class ThemeOption(
-    val id: String,
-    val label: String,
-    val previewBg: Color,
-    val previewCard: Color,
-    val previewAccent: Color,
-    val splitPreview: Boolean = false
-)
-
-internal val themeOptions = listOf(
-    ThemeOption("system", "Системна", LightPalette.bg, DarkPalette.card, LightPalette.accent, splitPreview = true),
-    ThemeOption("light", "Світла", LightPalette.bg, LightPalette.card, LightPalette.accent),
-    ThemeOption("paper", "Папір", PaperPalette.bg, PaperPalette.card, PaperPalette.accent),
-    ThemeOption("graphite", "Графіт", GraphitePalette.bg, GraphitePalette.card, GraphitePalette.accent),
-    ThemeOption("dark", "Темна", DarkPalette.bg, DarkPalette.card, DarkPalette.accent),
-    ThemeOption("amoled", "AMOLED", AmoledPalette.bg, AmoledPalette.card, AmoledPalette.accent)
-)
 
 internal val Inter = FontFamily(
     Font(R.font.inter_regular, FontWeight.Normal),
@@ -289,38 +255,41 @@ internal val LogoBoxColor = Color(0xFF17171B)
 @Composable
 internal fun AppBackground() {
     val p = LocalPalette.current
-    val background = if (p.bgTop == p.bg) {
-        SolidColor(p.bg)
-    } else {
-        Brush.verticalGradient(listOf(p.bgTop, p.bg, p.bg), startY = 0f, endY = 1000f)
-    }
-    Box(Modifier.fillMaxSize().background(background)) {
-        if (p.ambientAlpha > 0f) {
-            Box(
-                Modifier
-                    .size(340.dp)
-                    .align(Alignment.TopEnd)
-                    .offset(x = 150.dp, y = (-170).dp)
-                    .background(
-                        Brush.radialGradient(
-                            listOf(p.accent.copy(alpha = p.ambientAlpha), Color.Transparent)
-                        ),
-                        CircleShape
-                    )
-            )
-            Box(
-                Modifier
-                    .size(260.dp)
-                    .align(Alignment.TopStart)
-                    .offset(x = (-150).dp, y = 420.dp)
-                    .background(
-                        Brush.radialGradient(
-                            listOf(p.accent.copy(alpha = p.ambientAlpha * 0.55f), Color.Transparent)
-                        ),
-                        CircleShape
-                    )
-            )
-        }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(p.bgTop, p.bg, p.bg), startY = 0f, endY = 1150f))
+    ) {
+        Box(
+            Modifier
+                .size(360.dp)
+                .align(Alignment.TopEnd)
+                .offset(x = 140.dp, y = (-170).dp)
+                .background(
+                    Brush.radialGradient(
+                        listOf(
+                            p.accent.copy(alpha = if (p.isDark) 0.22f else 0.16f),
+                            Color.Transparent
+                        )
+                    ),
+                    CircleShape
+                )
+        )
+        Box(
+            Modifier
+                .size(300.dp)
+                .align(Alignment.TopStart)
+                .offset(x = (-170).dp, y = 360.dp)
+                .background(
+                    Brush.radialGradient(
+                        listOf(
+                            p.accent2.copy(alpha = if (p.isDark) 0.13f else 0.10f),
+                            Color.Transparent
+                        )
+                    ),
+                    CircleShape
+                )
+        )
     }
 }
 
@@ -328,8 +297,8 @@ internal fun AppBackground() {
 internal fun rememberPressScale(interaction: MutableInteractionSource, enabled: Boolean): Float {
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.975f else 1f,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = 800f),
+        targetValue = if (pressed && enabled) 0.965f else 1f,
+        animationSpec = spring(dampingRatio = 0.62f, stiffness = 700f),
         label = "pressScale"
     )
     return scale
@@ -353,14 +322,14 @@ internal fun LogoBox(size: Int) {
         Modifier
             .size(size.dp)
             .shadow(
-                8.dp,
+                10.dp,
                 shape,
-                ambientColor = Color.Black.copy(alpha = 0.14f),
-                spotColor = Color.Black.copy(alpha = 0.20f)
+                ambientColor = Color.Black.copy(alpha = 0.16f),
+                spotColor = Color.Black.copy(alpha = 0.24f)
             )
             .clip(shape)
             .background(LogoBoxColor)
-            .border(1.dp, p.strokeStrong.copy(alpha = 0.7f), shape)
+            .border(1.dp, p.strokeStrong.copy(alpha = 0.8f), shape)
     ) {
         Image(
             painter = painterResource(logoRes),
@@ -381,7 +350,7 @@ internal fun ScreenColumn(content: @Composable () -> Unit) {
                 .verticalScroll(rememberScrollState())
                 .statusBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             content()
         }
@@ -397,10 +366,9 @@ internal fun AppCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val p = LocalPalette.current
-    val shape = RoundedCornerShape(22.dp)
+    val shape = RoundedCornerShape(24.dp)
     val interaction = remember { MutableInteractionSource() }
     val scale = rememberPressScale(interaction, onClick != null)
-    val softShadow = if (p.isDark) 0.dp else 6.dp
     val base = modifier
         .fillMaxWidth()
         .graphicsLayer {
@@ -408,10 +376,10 @@ internal fun AppCard(
             scaleY = scale
         }
         .shadow(
-            elevation = softShadow,
+            elevation = if (p.isDark) 0.dp else 12.dp,
             shape = shape,
-            ambientColor = Color(0xFF14181A).copy(alpha = 0.05f),
-            spotColor = Color(0xFF14181A).copy(alpha = 0.09f)
+            ambientColor = Color(0xFF1C2050).copy(alpha = 0.06f),
+            spotColor = Color(0xFF1C2050).copy(alpha = 0.12f)
         )
         .clip(shape)
         .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
@@ -440,25 +408,30 @@ internal fun PrimaryButton(
     icon: ImageVector? = null
 ) {
     val p = LocalPalette.current
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(16.dp)
     val interaction = remember { MutableInteractionSource() }
     val scale = rememberPressScale(interaction, enabled)
+    val bg = if (enabled) {
+        Brush.linearGradient(listOf(p.accentFill, p.accent2))
+    } else {
+        SolidColor(p.softStrong)
+    }
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(50.dp)
+            .height(52.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
             .shadow(
-                elevation = if (enabled && !p.isDark) 5.dp else 0.dp,
+                elevation = if (enabled && !p.isDark) 10.dp else 0.dp,
                 shape = shape,
-                ambientColor = p.accentFill.copy(alpha = 0.16f),
-                spotColor = p.accentFill.copy(alpha = 0.24f)
+                ambientColor = p.accent.copy(alpha = 0.18f),
+                spotColor = p.accent.copy(alpha = 0.34f)
             )
             .clip(shape)
-            .background(if (enabled) SolidColor(p.accentFill) else SolidColor(p.softStrong))
+            .background(bg)
             .clickable(
                 interactionSource = interaction,
                 indication = LocalIndication.current,
@@ -500,17 +473,23 @@ internal fun SecondaryButton(
     icon: ImageVector? = null
 ) {
     val p = LocalPalette.current
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(16.dp)
     val interaction = remember { MutableInteractionSource() }
     val scale = rememberPressScale(interaction, enabled)
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(50.dp)
+            .height(52.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
+            .shadow(
+                elevation = if (enabled && !p.isDark) 4.dp else 0.dp,
+                shape = shape,
+                ambientColor = Color(0xFF1C2050).copy(alpha = 0.05f),
+                spotColor = Color(0xFF1C2050).copy(alpha = 0.08f)
+            )
             .clip(shape)
             .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
             .border(1.dp, if (enabled) p.strokeStrong else p.stroke, shape)
@@ -539,6 +518,120 @@ internal fun SecondaryButton(
                 fontSize = 14.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = if (enabled) p.ink else p.faint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/** Bright inverse button for the dark purple hero card. */
+@Composable
+internal fun HeroPrimaryButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    icon: ImageVector? = null
+) {
+    val p = LocalPalette.current
+    val shape = RoundedCornerShape(16.dp)
+    val interaction = remember { MutableInteractionSource() }
+    val scale = rememberPressScale(interaction, enabled)
+    val ink = Color(0xFF171A35)
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(52.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .shadow(
+                elevation = if (enabled) 12.dp else 0.dp,
+                shape = shape,
+                ambientColor = Color.Black.copy(alpha = 0.16f),
+                spotColor = Color.Black.copy(alpha = 0.30f)
+            )
+            .clip(shape)
+            .background(
+                if (enabled) Brush.linearGradient(listOf(Color(0xFFFFFFFF), Color(0xFFE8EBFF)))
+                else SolidColor(Color.White.copy(alpha = 0.10f))
+            )
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick
+            )
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) {
+                Icon(
+                    icon,
+                    contentDescription = null,
+                    tint = if (enabled) p.accentFill else p.heroSub.copy(alpha = 0.6f),
+                    modifier = Modifier.size(19.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                text,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (enabled) ink else p.heroSub.copy(alpha = 0.6f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/** Quiet translucent button for the dark purple hero card (stop action). */
+@Composable
+internal fun HeroGhostButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null
+) {
+    val p = LocalPalette.current
+    val shape = RoundedCornerShape(16.dp)
+    val interaction = remember { MutableInteractionSource() }
+    val scale = rememberPressScale(interaction, true)
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(52.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(shape)
+            .background(Color.White.copy(alpha = 0.10f))
+            .border(1.dp, Color.White.copy(alpha = 0.24f), shape)
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                role = Role.Button,
+                onClick = onClick
+            )
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) {
+                Icon(icon, contentDescription = null, tint = p.heroText, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                text,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = p.heroText,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -591,7 +684,7 @@ internal fun AppTextField(
         visualTransformation = visualTransformation,
         keyboardOptions = keyboardOptions,
         colors = appTextFieldColors(),
-        shape = RoundedCornerShape(14.dp)
+        shape = RoundedCornerShape(16.dp)
     )
 }
 
@@ -603,7 +696,7 @@ internal fun ChoiceChip(
     onClick: () -> Unit
 ) {
     val p = LocalPalette.current
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(50)
     val interaction = remember { MutableInteractionSource() }
     val scale = rememberPressScale(interaction, true)
     val bg by animateColorAsState(
@@ -636,7 +729,7 @@ internal fun ChoiceChip(
                 role = Role.Button,
                 onClick = onClick
             )
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 9.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -659,7 +752,7 @@ internal fun SelectableCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val p = LocalPalette.current
-    val shape = RoundedCornerShape(16.dp)
+    val shape = RoundedCornerShape(20.dp)
     val interaction = remember { MutableInteractionSource() }
     val scale = rememberPressScale(interaction, true)
     val bg by animateColorAsState(
@@ -678,6 +771,12 @@ internal fun SelectableCard(
                 scaleX = scale
                 scaleY = scale
             }
+            .shadow(
+                elevation = if (selected && !p.isDark) 8.dp else 0.dp,
+                shape = shape,
+                ambientColor = p.accent.copy(alpha = 0.10f),
+                spotColor = p.accent.copy(alpha = 0.22f)
+            )
             .clip(shape)
             .background(bg)
             .border(if (selected) 1.5.dp else 1.dp, border, shape)
@@ -736,8 +835,8 @@ internal fun BackButton(onClick: () -> Unit) {
             .shadow(
                 elevation = if (p.isDark) 0.dp else 4.dp,
                 shape = CircleShape,
-                ambientColor = Color(0xFF14181A).copy(alpha = 0.05f),
-                spotColor = Color(0xFF14181A).copy(alpha = 0.08f)
+                ambientColor = Color(0xFF1C2050).copy(alpha = 0.06f),
+                spotColor = Color(0xFF1C2050).copy(alpha = 0.10f)
             )
             .clip(CircleShape)
             .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
@@ -773,7 +872,7 @@ internal fun ScreenHeader(
             Spacer(Modifier.width(12.dp))
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(title, fontSize = 26.sp, lineHeight = 31.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
+            Text(title, fontSize = 24.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
             if (!subtitle.isNullOrBlank()) {
                 Text(subtitle, fontSize = 13.sp, lineHeight = 18.sp, color = p.muted)
             }
@@ -852,20 +951,20 @@ internal fun ExpandableCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val p = LocalPalette.current
-    val shape = RoundedCornerShape(22.dp)
+    val shape = RoundedCornerShape(24.dp)
     val rotation by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 550f),
+        animationSpec = spring(dampingRatio = 0.75f, stiffness = 500f),
         label = "expandArrow"
     )
     Column(
         Modifier
             .fillMaxWidth()
             .shadow(
-                elevation = if (p.isDark) 0.dp else 6.dp,
+                elevation = if (p.isDark) 0.dp else 12.dp,
                 shape = shape,
-                ambientColor = Color(0xFF14181A).copy(alpha = 0.05f),
-                spotColor = Color(0xFF14181A).copy(alpha = 0.09f)
+                ambientColor = Color(0xFF1C2050).copy(alpha = 0.06f),
+                spotColor = Color(0xFF1C2050).copy(alpha = 0.12f)
             )
             .clip(shape)
             .background(Brush.verticalGradient(listOf(p.card, p.cardAlt)))
@@ -902,8 +1001,8 @@ internal fun ExpandableCard(
         }
         AnimatedVisibility(
             visible = expanded,
-            enter = expandVertically(tween(230)) + fadeIn(tween(190)),
-            exit = shrinkVertically(tween(190)) + fadeOut(tween(130))
+            enter = expandVertically(tween(240)) + fadeIn(tween(200)),
+            exit = shrinkVertically(tween(200)) + fadeOut(tween(140))
         ) {
             Column(
                 Modifier.padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
@@ -940,6 +1039,31 @@ internal fun StatusMark(done: Boolean, size: Dp = 28.dp, warn: Boolean = false) 
             fontSize = (size.value * 0.5f).coerceIn(12f, 22f).sp,
             fontWeight = FontWeight.Bold,
             color = fg
+        )
+    }
+}
+
+@Composable
+internal fun GhostTextButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    contentColor: Color? = null
+) {
+    val p = LocalPalette.current
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(p.soft)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = contentColor ?: p.accent
         )
     }
 }

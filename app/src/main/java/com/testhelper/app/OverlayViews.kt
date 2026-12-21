@@ -171,8 +171,9 @@ class BubbleView(context: Context) : View(context) {
         strokeCap = Paint.Cap.ROUND
     }
     private val markPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val pillBadgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.CENTER
+        textAlign = Paint.Align.LEFT
         typeface = ResourcesCompat.getFont(context, R.font.inter_semibold)
             ?: Typeface.create("sans-serif-medium", Typeface.BOLD)
     }
@@ -241,10 +242,10 @@ class BubbleView(context: Context) : View(context) {
         val outer = RectF(cx - rectW / 2f, cy - rectH / 2f, cx + rectW / 2f, cy + rectH / 2f)
         val shapePath = Path().apply { addRoundRect(outer, corner, corner, Path.Direction.CW) }
 
-        // Soft layered shadow below the shape.
-        val baseShadowAlpha = if (showPill && pillProgress > 0.5f) 1f else 1f
+        // Soft layered shadow below the shape (slightly deeper while it morphs into a pill).
+        val shadowBoost = 1f + 0.22f * pillProgress.coerceIn(0f, 1f)
         listOf(3.2f * density to 34, 5.5f * density to 22, 1.5f * density to 46).forEach { (off, a) ->
-            shadowPaint.alpha = (a * baseShadowAlpha).toInt()
+            shadowPaint.alpha = (a * shadowBoost).toInt().coerceAtMost(255)
             val sr = RectF(outer.left + density * 0.5f, outer.top + off, outer.right - density * 0.5f, outer.bottom + off)
             canvas.drawRoundRect(sr, corner, corner, shadowPaint)
         }
@@ -266,6 +267,12 @@ class BubbleView(context: Context) : View(context) {
             Color.argb(26, 255, 255, 255), Color.TRANSPARENT, Shader.TileMode.CLAMP
         )
         canvas.drawRect(outer.left, outer.top, outer.right, outer.top + rectH * 0.62f, glossPaint)
+        val pressAmount = ((1f - pressScale) / 0.08f).coerceIn(0f, 1f)
+        if (pressAmount > 0.01f) {
+            glossPaint.shader = null
+            glossPaint.color = Color.argb((pressAmount * 30f).toInt(), 255, 255, 255)
+            canvas.drawRect(outer.left, outer.top, outer.right, outer.bottom, glossPaint)
+        }
         canvas.restore()
 
         // Hairline rim.
@@ -280,16 +287,18 @@ class BubbleView(context: Context) : View(context) {
         val rimCorner = (corner - rimInset).coerceAtLeast(2f)
         canvas.drawRoundRect(rim, rimCorner, rimCorner, borderPaint)
 
-        // Loading arc travels quietly around the rim while busy.
+        // Loading state: quiet track + travelling arc around the rim while busy.
         if (busy) {
             progressPaint.color = colors.progress
-            progressPaint.alpha = 235
             progressPaint.strokeWidth = 2.5f * density
             val contour = Path().apply { addRoundRect(rim, rimCorner, rimCorner, Path.Direction.CW) }
+            progressPaint.alpha = 52
+            canvas.drawPath(contour, progressPaint)
+            progressPaint.alpha = 240
             val measure = PathMeasure(contour, true)
             val len = measure.length
             if (len > 0f) {
-                val segLen = len * 0.26f
+                val segLen = len * 0.27f
                 val start = (uptime / 4.2f) % len
                 val seg = Path()
                 if (start + segLen <= len) {
@@ -322,23 +331,26 @@ class BubbleView(context: Context) : View(context) {
             borderPaint.strokeWidth = 1f * density
             canvas.drawRoundRect(rim, rimCorner, rimCorner, borderPaint)
 
-            val starSize = minOf(rectH * 0.36f, 17f * density)
-            val starCx = outer.left + 15f * density
-            drawStar(canvas, starCx, cy, starSize, colors.answerMark, p)
+            // Leading icon badge + left-aligned answer text gives the pill a clear hierarchy.
+            val badgeR = minOf(rectH * 0.23f, 10.5f * density)
+            val badgeCx = outer.left + 8f * density + badgeR
+            pillBadgePaint.color = colors.answerText
+            pillBadgePaint.alpha = (p * 0.18f * 255f).toInt()
+            canvas.drawCircle(badgeCx, cy, badgeR, pillBadgePaint)
+            drawStar(canvas, badgeCx, cy, badgeR * 1.18f, colors.answerMark, p)
 
-            val baseSize = 13f * resources.displayMetrics.scaledDensity
+            val baseSize = 13.5f * resources.displayMetrics.scaledDensity
             textPaint.color = colors.answerText
             textPaint.alpha = (p * 255f).toInt()
             textPaint.textSize = baseSize
             val measured = textPaint.measureText(txt)
-            val textLeft = outer.left + 15f * density + starSize / 2f + 8f * density
+            val textLeft = badgeCx + badgeR + 7f * density
             val rightPad = 14f * density
             val avail = (outer.right - rightPad - textLeft).coerceAtLeast(1f)
             val fit = if (measured > avail && measured > 0f) (avail / measured).coerceAtLeast(0.62f) else 1f
             textPaint.textSize = baseSize * fit
-            val textCx = textLeft + avail / 2f
             val textY = cy - (textPaint.descent() + textPaint.ascent()) / 2f
-            canvas.drawText(txt, textCx, textY, textPaint)
+            canvas.drawText(txt, textLeft, textY, textPaint)
         }
 
         // Centered star mark (pulses gently while busy, fades under the pill).

@@ -1131,15 +1131,15 @@ private fun LaunchCard(
         label = "launchPulseAlpha"
     )
     val statusLabel = when {
-        serviceOn -> "Активний"
-        !hasAccess -> "Потрібен ключ"
-        !hasOverlay -> "Потрібен дозвіл"
-        else -> "Готово"
+        serviceOn -> "АКТИВНО"
+        !hasAccess -> "ПОТРІБЕН КЛЮЧ"
+        !hasOverlay -> "ПОТРІБЕН ДОЗВІЛ"
+        else -> "ГОТОВО ДО ЗАПУСКУ"
     }
     val statusColor = when {
-        serviceOn -> p.success
-        !hasAccess || !hasOverlay -> p.warning
-        else -> p.accent
+        serviceOn -> Color(0xFF7DE2B8)
+        !hasAccess || !hasOverlay -> Color(0xFFFFC66B)
+        else -> Color(0xFFC4B5FD)
     }
     val title = when {
         serviceOn -> "Помічник працює"
@@ -1153,77 +1153,117 @@ private fun LaunchCard(
         !hasOverlay -> "Щоб кнопка була видна на екрані тесту."
         else -> "Запустіть перед початком тесту."
     }
-    AppCard(padding = 20.dp, spacing = 14.dp) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Row(
-                Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(p.soft)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+    val heroShape = RoundedCornerShape(28.dp)
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = if (p.isDark) 0.dp else 20.dp,
+                shape = heroShape,
+                ambientColor = p.accent.copy(alpha = 0.20f),
+                spotColor = p.accent.copy(alpha = 0.32f)
+            )
+            .clip(heroShape)
+            .background(Brush.linearGradient(listOf(p.heroStart, p.heroEnd)))
+            .border(1.dp, Color.White.copy(alpha = 0.08f), heroShape)
+    ) {
+        Box(
+            Modifier
+                .size(250.dp)
+                .align(Alignment.TopEnd)
+                .offset(x = 90.dp, y = (-100).dp)
+                .background(
+                    Brush.radialGradient(
+                        listOf(p.accent2.copy(alpha = 0.55f), Color.Transparent)
+                    ),
+                    CircleShape
+                )
+        )
+        Box(
+            Modifier
+                .size(190.dp)
+                .align(Alignment.BottomStart)
+                .offset(x = (-80).dp, y = 80.dp)
+                .background(
+                    Brush.radialGradient(
+                        listOf(p.accent.copy(alpha = 0.42f), Color.Transparent)
+                    ),
+                    CircleShape
+                )
+        )
+        Column(
+            Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Color.White.copy(alpha = 0.10f))
+                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(50))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(statusColor.copy(alpha = if (serviceOn) pulse else 1f))
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        statusLabel,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.8.sp,
+                        color = Color.White.copy(alpha = 0.88f)
+                    )
+                }
+                Spacer(Modifier.weight(1f))
                 Box(
                     Modifier
-                        .size(7.dp)
+                        .size(34.dp)
                         .clip(CircleShape)
-                        .background(statusColor.copy(alpha = if (serviceOn) pulse else 1f))
-                )
-                Spacer(Modifier.width(7.dp))
+                        .background(Color.White.copy(alpha = 0.09f))
+                        .border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("✦", fontSize = 15.sp, color = Color.White.copy(alpha = 0.90f))
+                }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(
-                    statusLabel,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = statusColor
+                    title,
+                    fontSize = 26.sp,
+                    lineHeight = 31.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = p.heroText
+                )
+                Text(
+                    subtitle,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    color = p.heroSub
                 )
             }
-            Spacer(Modifier.weight(1f))
-            Box(
-                Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(13.dp))
-                    .background(p.accentSoft)
-                    .border(1.dp, p.accent.copy(alpha = 0.14f), RoundedCornerShape(13.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    Icons.Filled.Star,
-                    contentDescription = null,
-                    tint = p.accent,
-                    modifier = Modifier.size(20.dp)
+            Spacer(Modifier.height(2.dp))
+            if (serviceOn) {
+                HeroGhostButton(
+                    text = "Вимкнути",
+                    onClick = onStop,
+                    icon = Icons.Filled.Close
+                )
+            } else {
+                HeroPrimaryButton(
+                    text = when {
+                        !hasAccess -> "Додати ключ"
+                        !hasOverlay -> "Дозволити показ"
+                        else -> "Запустити"
+                    },
+                    onClick = onStart,
+                    icon = if (hasAccess && hasOverlay) Icons.Filled.PlayArrow else null
                 )
             }
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text(
-                title,
-                fontSize = 25.sp,
-                lineHeight = 30.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = p.ink
-            )
-            Text(
-                subtitle,
-                fontSize = 13.5.sp,
-                lineHeight = 19.sp,
-                color = p.muted
-            )
-        }
-        if (serviceOn) {
-            SecondaryButton(
-                text = "Вимкнути",
-                onClick = onStop,
-                icon = Icons.Filled.Close
-            )
-        } else {
-            PrimaryButton(
-                text = when {
-                    !hasAccess -> "Додати ключ"
-                    !hasOverlay -> "Дозволити показ"
-                    else -> "Запустити"
-                },
-                onClick = onStart,
-                icon = if (hasAccess && hasOverlay) Icons.Filled.PlayArrow else null
-            )
         }
     }
 }
@@ -1335,7 +1375,7 @@ private fun ModeListRow(
             Modifier
                 .size(36.dp)
                 .clip(RoundedCornerShape(11.dp))
-                .background(iconBg),
+                .background(if (selected) Brush.linearGradient(listOf(p.accentFill, p.accent2)) else SolidColor(p.soft)),
             contentAlignment = Alignment.Center
         ) {
             when (item) {
@@ -1636,12 +1676,8 @@ private fun SettingsScreen(
     } else {
         ownPreset.label + " · ключ не додано"
     }
-    val knownThemeIds = setOf("light", "paper", "graphite", "dark", "amoled")
     ScreenColumn {
-        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text("Налаштування", fontSize = 28.sp, lineHeight = 34.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
-            Text("Підключення, вигляд і поведінка", fontSize = 13.sp, color = p.muted)
-        }
+        ScreenHeader(title = "Налаштування")
 
         SectionLabel("Підключення")
         AppCard(padding = 0.dp, spacing = 0.dp) {
@@ -1663,33 +1699,6 @@ private fun SettingsScreen(
                 subtitleWarning = false,
                 trailingPill = null,
                 onClick = onOpenGuide
-            )
-        }
-
-        SectionLabel("Тема оформлення")
-        AppCard(padding = 14.dp, spacing = 10.dp) {
-            themeOptions.chunked(2).forEach { rowOptions ->
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    rowOptions.forEach { option ->
-                        val selected = if (option.id == "system") {
-                            themeMode == "system" || themeMode !in knownThemeIds
-                        } else {
-                            themeMode == option.id
-                        }
-                        ThemeChoiceTile(
-                            option = option,
-                            selected = selected,
-                            onClick = { onThemeMode(option.id) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-            Text(
-                "Системна обирає світлу або темну тему за налаштуваннями телефону.",
-                fontSize = 11.5.sp,
-                lineHeight = 15.sp,
-                color = p.muted
             )
         }
 
@@ -1739,8 +1748,15 @@ private fun SettingsScreen(
             }
         }
 
-        SectionLabel("Поведінка")
+        SectionLabel("Застосунок")
         AppCard(padding = 16.dp) {
+            Text("Тема", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.body)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ChoiceChip("Світла", themeMode == "light") { onThemeMode("light") }
+                ChoiceChip("Темна", themeMode == "dark") { onThemeMode("dark") }
+                ChoiceChip("Системна", themeMode == "system") { onThemeMode("system") }
+            }
+            HorizontalDivider(color = p.stroke)
             SettingToggle("Коротке пояснення", showExplanation, onShowExplanation)
             HorizontalDivider(color = p.stroke)
             SettingToggle("Вібрація", vibration, onVibration)
@@ -1781,9 +1797,9 @@ private fun SettingsScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 val schemeColors = listOf(
                     p.accentFill to "Тема",
-                    Color(0xFF2F668A) to "Океан",
+                    Color(0xFF6D5DF6) to "Фіолет",
+                    Color(0xFF4C6FE8) to "Синя",
                     Color(0xFF1C7A66) to "Смарагд",
-                    Color(0xFF343B44) to "Графіт",
                     Color(0xFFFFFFFF) to "Світла"
                 )
                 schemeColors.forEachIndexed { idx, entry ->
@@ -1916,7 +1932,7 @@ private fun SettingsLinkRow(
             Modifier
                 .size(42.dp)
                 .clip(RoundedCornerShape(13.dp))
-                .background(if (badgeFilled) p.accentFill else p.accentSoft)
+                .background(if (badgeFilled) Brush.linearGradient(listOf(p.accentFill, p.accent2)) else SolidColor(p.accentSoft))
                 .border(
                     1.dp,
                     if (badgeFilled) p.accentFill else p.accent.copy(alpha = 0.14f),
@@ -1963,76 +1979,6 @@ private fun SettingOptionGroup(label: String, content: @Composable () -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(label, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.muted)
         content()
-    }
-}
-
-@Composable
-private fun ThemeChoiceTile(
-    option: ThemeOption,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val p = LocalPalette.current
-    SelectableCard(
-        selected = selected,
-        onClick = onClick,
-        modifier = modifier,
-        padding = 10.dp
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            ThemePreviewSwatch(option = option, modifier = Modifier.size(34.dp))
-            Spacer(Modifier.width(9.dp))
-            Text(
-                option.label,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = if (selected) p.accentDeep else p.ink,
-                maxLines = 1,
-                modifier = Modifier.weight(1f)
-            )
-            if (selected) {
-                Box(
-                    Modifier
-                        .size(18.dp)
-                        .clip(CircleShape)
-                        .background(p.accentFill),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("✓", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = p.onAccent)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ThemePreviewSwatch(option: ThemeOption, modifier: Modifier = Modifier) {
-    val p = LocalPalette.current
-    val shape = RoundedCornerShape(10.dp)
-    val bg = if (option.splitPreview) {
-        Brush.horizontalGradient(listOf(LightPalette.bg, DarkPalette.bg))
-    } else {
-        SolidColor(option.previewBg)
-    }
-    Box(modifier.clip(shape).background(bg).border(1.dp, p.strokeStrong, shape)) {
-        Box(
-            Modifier
-                .padding(top = 5.dp, end = 5.dp)
-                .size(15.dp)
-                .align(Alignment.TopEnd)
-                .clip(RoundedCornerShape(5.dp))
-                .background(option.previewCard)
-                .border(1.dp, p.stroke.copy(alpha = 0.55f), RoundedCornerShape(5.dp))
-        )
-        Box(
-            Modifier
-                .padding(start = 6.dp, bottom = 5.dp)
-                .size(8.dp)
-                .align(Alignment.BottomStart)
-                .clip(CircleShape)
-                .background(option.previewAccent)
-        )
     }
 }
 
