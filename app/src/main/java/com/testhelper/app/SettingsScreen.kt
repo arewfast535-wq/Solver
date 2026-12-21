@@ -47,6 +47,8 @@ import androidx.compose.ui.unit.sp
 internal fun SettingsScreen(
     glassEnabled: Boolean,
     onGlassEnabled: (Boolean) -> Unit,
+    snowEnabled: Boolean,
+    onSnowEnabled: (Boolean) -> Unit,
     bubbleDp: Float,
     onBubbleChange: (Float) -> Unit,
     bubbleAlpha: Float,
@@ -126,7 +128,23 @@ internal fun SettingsScreen(
 
         SettingsSectionLabel("Вигляд")
         AppCard(padding = 16.dp, spacing = 0.dp) {
-            GlassToggleRow(checked = glassEnabled, onChange = onGlassEnabled)
+            EffectToggleRow(
+                emblem = "✦",
+                title = "Рідке скло",
+                subtitleOn = "Увімкнено · напівпрозорі картки з відблисками",
+                subtitleOff = "Вимкнено · звичайні поверхні",
+                checked = glassEnabled,
+                onChange = onGlassEnabled
+            )
+            HorizontalDivider(color = p.stroke, modifier = Modifier.padding(vertical = 14.dp))
+            EffectToggleRow(
+                emblem = "❄",
+                title = "Сніг",
+                subtitleOn = "Увімкнено · легкі сніжинки на фоні",
+                subtitleOff = "Вимкнено · без ефекту",
+                checked = snowEnabled,
+                onChange = onSnowEnabled
+            )
         }
 
         SettingsSectionLabel("Відповідь")
@@ -488,7 +506,14 @@ private fun GuideShortcutRow(onClick: () -> Unit) {
 }
 
 @Composable
-private fun GlassToggleRow(checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun EffectToggleRow(
+    emblem: String,
+    title: String,
+    subtitleOn: String,
+    subtitleOff: String,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit
+) {
     val p = LocalPalette.current
     Row(verticalAlignment = Alignment.CenterVertically) {
         val emblemShape = RoundedCornerShape(13.dp)
@@ -511,7 +536,7 @@ private fun GlassToggleRow(checked: Boolean, onChange: (Boolean) -> Unit) {
             contentAlignment = Alignment.Center
         ) {
             Text(
-                "✦",
+                emblem,
                 fontSize = 18.sp,
                 color = if (checked) p.onAccent else p.muted
             )
@@ -519,17 +544,13 @@ private fun GlassToggleRow(checked: Boolean, onChange: (Boolean) -> Unit) {
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
-                "Рідке скло",
+                title,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = p.ink
             )
             Text(
-                if (checked) {
-                    "Увімкнено · напівпрозорі картки з відблисками"
-                } else {
-                    "Вимкнено · звичайні поверхні"
-                },
+                if (checked) subtitleOn else subtitleOff,
                 fontSize = 11.5.sp,
                 lineHeight = 15.sp,
                 color = p.muted

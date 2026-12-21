@@ -563,6 +563,14 @@ object SettingsStore {
             recordSettingChange("glass_effect", value.toString())
         }
 
+    /** Subtle snowfall in the app background; off removes it completely. */
+    var snowEffect: Boolean
+        get() = prefsCache.getBoolean("snow_effect", true)
+        set(value) {
+            prefsCache.edit().putBoolean("snow_effect", value).apply()
+            recordSettingChange("snow_effect", value.toString())
+        }
+
     /** True once first-run onboarding was finished/skipped (or migrated for old installs in init). */
     var onboardingCompleted: Boolean
         get() = prefsCache.getBoolean(OnboardingState.PREF_KEY, false)

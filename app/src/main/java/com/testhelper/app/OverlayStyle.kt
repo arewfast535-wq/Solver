@@ -166,32 +166,6 @@ internal fun glassCardStyleFor(op: OverlayPalette, isError: Boolean, verified: B
     }
 }
 
-/** Smaller translucent glass slab behind a letter answer inside the card. */
-internal fun glassLetterPanelStyleFor(op: OverlayPalette): GlassCardStyle {
-    val white = Color(0xFFFFFFFF).toArgb()
-    return if (op.isDark) {
-        GlassCardStyle(
-            top = withAlphaArgb(op.accentSoft, 0.72f),
-            bottom = withAlphaArgb(op.accentSoft2, 0.58f),
-            sheen = withAlphaArgb(white, 0.10f),
-            wash = withAlphaArgb(op.accent, 0.10f),
-            rimHighlight = withAlphaArgb(white, 0.28f),
-            rimAccent = withAlphaArgb(op.accent, 0.45f),
-            innerHighlight = withAlphaArgb(white, 0.08f)
-        )
-    } else {
-        GlassCardStyle(
-            top = withAlphaArgb(op.accentSoft, 0.76f),
-            bottom = withAlphaArgb(op.accentSoft2, 0.64f),
-            sheen = withAlphaArgb(white, 0.36f),
-            wash = withAlphaArgb(op.accent, 0.08f),
-            rimHighlight = withAlphaArgb(white, 0.72f),
-            rimAccent = withAlphaArgb(op.accent, 0.38f),
-            innerHighlight = withAlphaArgb(white, 0.45f)
-        )
-    }
-}
-
 /**
  * Translucent "liquid glass" variant of the bubble and answer-pill colours.
  * Coloured schemes become smoky tinted glass with opaque white marks (>= 5:1

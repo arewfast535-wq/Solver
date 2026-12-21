@@ -331,6 +331,7 @@ internal fun AppBackground() {
                     )
             )
         }
+        SnowOverlay(Modifier.fillMaxSize())
     }
 }
 

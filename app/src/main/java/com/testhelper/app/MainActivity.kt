@@ -154,6 +154,7 @@ private fun HelperScreen() {
     var onboardingDone by remember { mutableStateOf(SettingsStore.onboardingCompleted) }
     var themeMode by remember { mutableStateOf(SettingsStore.themeMode) }
     var glassEnabled by remember { mutableStateOf(SettingsStore.glassEffect) }
+    var snowEnabled by remember { mutableStateOf(SettingsStore.snowEffect) }
     val systemDark = isSystemInDarkTheme()
     val (palette, dark) = resolveTheme(themeMode, systemDark)
 
@@ -434,7 +435,8 @@ private fun HelperScreen() {
     ) {
         CompositionLocalProvider(
             LocalPalette provides palette,
-            LocalGlassEnabled provides glassEnabled
+            LocalGlassEnabled provides glassEnabled,
+            LocalSnowEnabled provides snowEnabled
         ) {
             updateInfo?.let { info ->
                 UpdateDialog(
@@ -665,6 +667,11 @@ private fun HelperScreen() {
                                         SettingsStore.glassEffect = it
                                         // Refresh a running floating bubble/card immediately.
                                         sendBubbleUpdate()
+                                    },
+                                    snowEnabled = snowEnabled,
+                                    onSnowEnabled = {
+                                        snowEnabled = it
+                                        SettingsStore.snowEffect = it
                                     },
                                     bubbleDp = bubbleDp,
                                     onBubbleChange = {

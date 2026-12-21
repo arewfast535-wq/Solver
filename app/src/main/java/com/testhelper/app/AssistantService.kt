@@ -1107,11 +1107,6 @@ class AssistantService : Service() {
         val fontExtra = ResourcesCompat.getFont(this, R.font.inter_extrabold) ?: fontBold
         val m = AnswerCardMetrics.forSize(SettingsStore.answerCardSize)
 
-        val shortTitle = when {
-            isError -> "Помічник"
-            title.equals("Підказка", ignoreCase = true) -> "Підказка"
-            else -> "Відповідь"
-        }
         val hasLetter = letterText.isNotBlank()
 
         val card = LinearLayout(this).apply {
@@ -1152,7 +1147,8 @@ class AssistantService : Service() {
             elevation = pd(if (op.isDark) 4f else m.elevationDp).toFloat()
         }
 
-        // Header: brand star + short section label + subtle ripple close button.
+        // Minimal top row: a tiny brand star at the edge and the close button.
+        // No "Відповідь" caption and no nested frame — one clean rounded card.
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1169,18 +1165,8 @@ class AssistantService : Service() {
             )
             layoutParams = LinearLayout.LayoutParams(pd(m.brandSizeDp), pd(m.brandSizeDp))
         }
-        val headerTitleView = TextView(this).apply {
-            text = shortTitle
-            textSize = maxOf(m.detailTextSp, 10.5f)
-            typeface = fontSemi
-            setTextColor(if (isError) op.danger else op.muted)
-            includeFontPadding = false
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = pd(6f)
-                marginEnd = pd(6f)
-            }
+        val headerSpacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
         val closeView = TextView(this).apply {
             text = "✕"
@@ -1204,7 +1190,7 @@ class AssistantService : Service() {
             setOnClickListener { removeAnswerCard(animated = true) }
         }
         header.addView(brand)
-        header.addView(headerTitleView)
+        header.addView(headerSpacer)
         header.addView(closeView)
         card.addView(header)
 
@@ -1214,33 +1200,8 @@ class AssistantService : Service() {
             typeface = if (hasLetter) fontExtra else fontBold
             setTextColor(if (hasLetter) op.accentDeep else op.ink)
             setLineSpacing(0f, 1.12f)
-            // A letter (or several letters) sits in a soft purple panel; longer
-            // text answers stay clean, left-aligned and on the card surface.
             gravity = if (hasLetter) Gravity.CENTER else Gravity.START
-            if (hasLetter) {
-                background = if (glass) {
-                    GlassCardDrawable(
-                        cornerRadius = pd(maxOf(14f, m.cornerRadiusDp * 0.62f)).toFloat(),
-                        rimWidth = pd(1f).toFloat(),
-                        style = glassLetterPanelStyleFor(op)
-                    )
-                } else {
-                    GradientDrawable().apply {
-                        shape = GradientDrawable.RECTANGLE
-                        cornerRadius = pd(maxOf(14f, m.cornerRadiusDp * 0.62f)).toFloat()
-                        orientation = GradientDrawable.Orientation.LEFT_RIGHT
-                        colors = intArrayOf(op.accentSoft, op.accentSoft2)
-                        setStroke(pd(1f), withAlphaArgb(op.accent, 0.16f))
-                    }
-                }
-                setPadding(pd(12f), pd(7f), pd(12f), pd(8f))
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = pd(m.headerGapDp + 3f) }
-            } else {
-                setPadding(0, pd(m.headerGapDp + 1f), 0, 0)
-            }
+            setPadding(0, pd(m.headerGapDp + 1f), 0, 0)
             maxLines = if (hasLetter) 3 else 6
             ellipsize = android.text.TextUtils.TruncateAt.END
             includeFontPadding = false
@@ -1314,23 +1275,13 @@ class AssistantService : Service() {
             dp(if (hasLetter) m.minLetterWidthDp else m.minTextWidthDp),
             maxW
         )
-        val panelExtra = if (hasLetter) pd(26f) else 0
         val desiredW = (
             answerTextView.paint.measureText(if (hasLetter) letterText else answer) +
-                pd(m.horizontalPaddingDp * 2f + 2f) + panelExtra
+                pd(m.horizontalPaddingDp * 2f + 2f)
             ).toInt()
-        val headerPaint = android.graphics.Paint().apply {
-            textSize = android.util.TypedValue.applyDimension(
-                android.util.TypedValue.COMPLEX_UNIT_SP,
-                maxOf(m.detailTextSp, 10.5f),
-                resources.displayMetrics
-            )
-            typeface = fontSemi
-        }
         val headerW = (
             pd(m.horizontalPaddingDp * 2f) +
                 pd(m.brandSizeDp) + pd(12f) +
-                headerPaint.measureText(shortTitle) +
                 pd(m.closeSizeDp)
             ).toInt()
         val verifyW = if (verifyLabel.isNotBlank()) {
