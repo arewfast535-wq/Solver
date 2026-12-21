@@ -291,7 +291,7 @@ class AssistantService : Service() {
 
     private fun applyBubbleStyle() {
         val bv = bubbleView ?: return
-        bv.applyStyle(resolveOverlayPalette(this), SettingsStore.bubbleColor)
+        bv.applyStyle(resolveOverlayPalette(this), SettingsStore.bubbleColor, SettingsStore.glassEffect)
     }
 
     private fun ensureBubble() {
@@ -300,7 +300,7 @@ class AssistantService : Service() {
         val size = dp(effectiveBubbleSizeDp().toFloat())
 
         val view = BubbleView(this)
-        view.applyStyle(resolveOverlayPalette(this), SettingsStore.bubbleColor)
+        view.applyStyle(resolveOverlayPalette(this), SettingsStore.bubbleColor, SettingsStore.glassEffect)
         view.applyBaseAlpha(effectiveBubbleAlpha())
         val params = WindowManager.LayoutParams(
             size, size,
@@ -1054,6 +1054,7 @@ class AssistantService : Service() {
         val density = resources.displayMetrics.density
         fun pd(v: Float) = (v * density).toInt()
         val op = resolveOverlayPalette(this)
+        val glass = SettingsStore.glassEffect
 
         val fontBold = ResourcesCompat.getFont(this, R.font.inter_bold)
         val fontSemi = ResourcesCompat.getFont(this, R.font.inter_semibold)
@@ -1086,16 +1087,22 @@ class AssistantService : Service() {
                 verifyLabel.isNotBlank() -> op.success
                 else -> withAlphaArgb(op.accent, 0.34f)
             }
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = pd(m.cornerRadiusDp).toFloat()
-                gradientType = GradientDrawable.LINEAR_GRADIENT
-                orientation = GradientDrawable.Orientation.TOP_BOTTOM
-                colors = intArrayOf(op.cardTop, op.cardBottom)
-                setStroke(
-                    pd(if (isError || verifyLabel.isNotBlank()) 1.25f else 1f),
-                    rimColor
+            val rimWidthPx = pd(if (isError || verifyLabel.isNotBlank()) 1.25f else 1f)
+            background = if (glass) {
+                GlassCardDrawable(
+                    cornerRadius = pd(m.cornerRadiusDp).toFloat(),
+                    rimWidth = rimWidthPx.toFloat(),
+                    style = glassCardStyleFor(op, isError, verifyLabel.isNotBlank())
                 )
+            } else {
+                GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = pd(m.cornerRadiusDp).toFloat()
+                    gradientType = GradientDrawable.LINEAR_GRADIENT
+                    orientation = GradientDrawable.Orientation.TOP_BOTTOM
+                    colors = intArrayOf(op.cardTop, op.cardBottom)
+                    setStroke(rimWidthPx, rimColor)
+                }
             }
             elevation = pd(if (op.isDark) 4f else m.elevationDp).toFloat()
         }
@@ -1141,8 +1148,8 @@ class AssistantService : Service() {
             layoutParams = LinearLayout.LayoutParams(pd(m.closeSizeDp), pd(m.closeSizeDp))
             val closeShape = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(op.soft)
-                setStroke(pd(1f), op.stroke)
+                setColor(if (glass) withAlphaArgb(op.soft, 0.62f) else op.soft)
+                setStroke(pd(1f), if (glass) withAlphaArgb(op.stroke, 0.88f) else op.stroke)
             }
             background = RippleDrawable(
                 ColorStateList.valueOf(withAlphaArgb(op.accent, 0.22f)),
@@ -1166,12 +1173,20 @@ class AssistantService : Service() {
             // text answers stay clean, left-aligned and on the card surface.
             gravity = if (hasLetter) Gravity.CENTER else Gravity.START
             if (hasLetter) {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = pd(maxOf(14f, m.cornerRadiusDp * 0.62f)).toFloat()
-                    orientation = GradientDrawable.Orientation.LEFT_RIGHT
-                    colors = intArrayOf(op.accentSoft, op.accentSoft2)
-                    setStroke(pd(1f), withAlphaArgb(op.accent, 0.16f))
+                background = if (glass) {
+                    GlassCardDrawable(
+                        cornerRadius = pd(maxOf(14f, m.cornerRadiusDp * 0.62f)).toFloat(),
+                        rimWidth = pd(1f).toFloat(),
+                        style = glassLetterPanelStyleFor(op)
+                    )
+                } else {
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = pd(maxOf(14f, m.cornerRadiusDp * 0.62f)).toFloat()
+                        orientation = GradientDrawable.Orientation.LEFT_RIGHT
+                        colors = intArrayOf(op.accentSoft, op.accentSoft2)
+                        setStroke(pd(1f), withAlphaArgb(op.accent, 0.16f))
+                    }
                 }
                 setPadding(pd(12f), pd(7f), pd(12f), pd(8f))
                 layoutParams = LinearLayout.LayoutParams(
@@ -1234,8 +1249,8 @@ class AssistantService : Service() {
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = pd(m.cornerRadiusDp * 0.5f).toFloat()
-                    setColor(op.successSoft)
-                    setStroke(pd(1f), withAlphaArgb(op.success, 0.34f))
+                    setColor(if (glass) withAlphaArgb(op.successSoft, 0.78f) else op.successSoft)
+                    setStroke(pd(1f), withAlphaArgb(op.success, if (glass) 0.48f else 0.34f))
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,

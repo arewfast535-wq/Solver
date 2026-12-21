@@ -8,6 +8,7 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PathMeasure
+import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -68,8 +69,19 @@ class BubbleView(context: Context) : View(context) {
         answerMark = Color.parseColor("#F3F4F5")
     )
 
-    internal fun applyStyle(palette: OverlayPalette, schemeIndex: Int) {
-        colors = bubbleSchemeFor(palette, schemeIndex)
+    private var isGlass: Boolean = false
+    private var glassLightScheme: Boolean = false
+    private var glassStealth: Boolean = false
+
+    internal fun applyStyle(palette: OverlayPalette, schemeIndex: Int, glass: Boolean = false) {
+        isGlass = glass
+        glassLightScheme = glass && !palette.isStealth && schemeIndex.coerceIn(0, 4) == 4
+        glassStealth = glass && palette.isStealth
+        colors = if (glass) {
+            bubbleGlassSchemeFor(palette, schemeIndex)
+        } else {
+            bubbleSchemeFor(palette, schemeIndex)
+        }
         invalidate()
     }
 
@@ -250,23 +262,66 @@ class BubbleView(context: Context) : View(context) {
             canvas.drawRoundRect(sr, corner, corner, shadowPaint)
         }
 
-        // Tonal disc (or answer pill base when the pill is visible).
-        val discShader = LinearGradient(
-            outer.left, outer.top, outer.right, outer.bottom,
-            colors.top, colors.bottom, Shader.TileMode.CLAMP
-        )
-        discPaint.shader = discShader
-        discPaint.alpha = 255
-        canvas.drawRoundRect(outer, corner, corner, discPaint)
+        // Tonal disc (or answer pill base when the pill is visible). In glass
+        // mode the disc fades out while the translucent answer pill fades in,
+        // so the pill never becomes an opaque colored block.
+        val hasPillContent = answerText != null || pillText != null
+        val discFill = if (isGlass && hasPillContent) {
+            (1f - pillProgress).coerceIn(0f, 1f)
+        } else {
+            1f
+        }
+        if (discFill > 0.01f) {
+            val discShader = LinearGradient(
+                outer.left, outer.top, outer.right, outer.bottom,
+                colors.top, colors.bottom, Shader.TileMode.CLAMP
+            )
+            discPaint.shader = discShader
+            discPaint.alpha = (discFill * 255f).toInt()
+            canvas.drawRoundRect(outer, corner, corner, discPaint)
+        }
 
-        // Very soft top highlight for depth (clipped to the shape).
+        // Highlight / liquid-glass sheen, clipped to the shape.
         canvas.save()
         canvas.clipPath(shapePath)
-        glossPaint.shader = LinearGradient(
-            outer.left, outer.top, outer.left, outer.top + rectH * 0.62f,
-            Color.argb(26, 255, 255, 255), Color.TRANSPARENT, Shader.TileMode.CLAMP
-        )
-        canvas.drawRect(outer.left, outer.top, outer.right, outer.top + rectH * 0.62f, glossPaint)
+        if (isGlass) {
+            // Keep the specular glint in the top-left corner so it never sits
+            // behind the centered star or the answer text and lowers contrast.
+            val minDim = minOf(rectW, rectH).coerceAtLeast(1f)
+            val sheenAlpha = when {
+                glassLightScheme -> 96
+                glassStealth -> 105
+                else -> 150
+            }
+            glossPaint.shader = RadialGradient(
+                outer.left + minDim * 0.12f,
+                outer.top + minDim * 0.12f,
+                minDim * 0.48f,
+                intArrayOf(Color.argb(sheenAlpha, 255, 255, 255), Color.TRANSPARENT),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(outer.left, outer.top, outer.right, outer.bottom, glossPaint)
+            if (glassLightScheme) {
+                val pr = Color.red(colors.progress)
+                val pg = Color.green(colors.progress)
+                val pb = Color.blue(colors.progress)
+                glossPaint.shader = LinearGradient(
+                    outer.left + rectW * 0.35f, outer.top + rectH * 0.25f,
+                    outer.right, outer.bottom,
+                    intArrayOf(Color.TRANSPARENT, Color.argb(46, pr, pg, pb)),
+                    floatArrayOf(0f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(outer.left, outer.top, outer.right, outer.bottom, glossPaint)
+            }
+        } else {
+            glossPaint.shader = LinearGradient(
+                outer.left, outer.top, outer.left, outer.top + rectH * 0.62f,
+                Color.argb(26, 255, 255, 255), Color.TRANSPARENT, Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(outer.left, outer.top, outer.right, outer.top + rectH * 0.62f, glossPaint)
+        }
         val pressAmount = ((1f - pressScale) / 0.08f).coerceIn(0f, 1f)
         if (pressAmount > 0.01f) {
             glossPaint.shader = null
@@ -275,11 +330,11 @@ class BubbleView(context: Context) : View(context) {
         }
         canvas.restore()
 
-        // Hairline rim.
+        // Rim: a hairline for normal mode, a brighter liquid glass edge when on.
         borderPaint.color = colors.rim
-        borderPaint.alpha = 255
-        borderPaint.strokeWidth = 1f * density
-        val rimInset = 0.8f * density
+        borderPaint.alpha = if (isGlass) Color.alpha(colors.rim) else 255
+        borderPaint.strokeWidth = (if (isGlass) 1.25f else 1f) * density
+        val rimInset = (if (isGlass) 1.05f else 0.8f) * density
         val rim = RectF(
             outer.left + rimInset, outer.top + rimInset,
             outer.right - rimInset, outer.bottom - rimInset
@@ -325,17 +380,60 @@ class BubbleView(context: Context) : View(context) {
             pillPaint.alpha = (p * 255f).toInt()
             canvas.drawRoundRect(outer, corner, corner, pillPaint)
 
-            // Faint rim on the pill for crispness.
-            borderPaint.color = colors.answerMark
-            borderPaint.alpha = (p * 46f).toInt()
-            borderPaint.strokeWidth = 1f * density
-            canvas.drawRoundRect(rim, rimCorner, rimCorner, borderPaint)
+            if (isGlass) {
+                canvas.save()
+                canvas.clipPath(shapePath)
+                val pillMinDim = minOf(rectW, rectH).coerceAtLeast(1f)
+                val pillSheen = when {
+                    glassLightScheme -> 96
+                    glassStealth -> 95
+                    else -> 130
+                }
+                glossPaint.shader = RadialGradient(
+                    outer.left + pillMinDim * 0.12f,
+                    outer.top + pillMinDim * 0.12f,
+                    pillMinDim * 0.48f,
+                    intArrayOf(
+                        Color.argb((pillSheen * p).toInt(), 255, 255, 255),
+                        Color.TRANSPARENT
+                    ),
+                    floatArrayOf(0f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(outer.left, outer.top, outer.right, outer.bottom, glossPaint)
+                if (glassLightScheme) {
+                    val pr = Color.red(colors.progress)
+                    val pg = Color.green(colors.progress)
+                    val pb = Color.blue(colors.progress)
+                    glossPaint.shader = LinearGradient(
+                        outer.left + rectW * 0.35f, outer.top + rectH * 0.25f,
+                        outer.right, outer.bottom,
+                        intArrayOf(Color.TRANSPARENT, Color.argb((42 * p).toInt(), pr, pg, pb)),
+                        floatArrayOf(0f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                    canvas.drawRect(outer.left, outer.top, outer.right, outer.bottom, glossPaint)
+                }
+                canvas.restore()
+
+                // Bright glass rim on the pill.
+                borderPaint.color = if (glassLightScheme) colors.progress else colors.answerMark
+                borderPaint.alpha = (p * (if (glassLightScheme) 105 else 135)).toInt()
+                borderPaint.strokeWidth = 1.2f * density
+                canvas.drawRoundRect(rim, rimCorner, rimCorner, borderPaint)
+            } else {
+                // Faint rim on the pill for crispness.
+                borderPaint.color = colors.answerMark
+                borderPaint.alpha = (p * 46f).toInt()
+                borderPaint.strokeWidth = 1f * density
+                canvas.drawRoundRect(rim, rimCorner, rimCorner, borderPaint)
+            }
 
             // Leading icon badge + left-aligned answer text gives the pill a clear hierarchy.
             val badgeR = minOf(rectH * 0.23f, 10.5f * density)
             val badgeCx = outer.left + 8f * density + badgeR
             pillBadgePaint.color = colors.answerText
-            pillBadgePaint.alpha = (p * 0.18f * 255f).toInt()
+            pillBadgePaint.alpha = (p * (if (isGlass) 0.24f else 0.18f) * 255f).toInt()
             canvas.drawCircle(badgeCx, cy, badgeR, pillBadgePaint)
             drawStar(canvas, badgeCx, cy, badgeR * 1.18f, colors.answerMark, p)
 

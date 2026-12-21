@@ -585,44 +585,48 @@ private fun HelperScreen() {
                             label = "screen"
                         ) { currentScreen ->
                             when (currentScreen) {
-                                AppScreen.HOME -> HomeScreen(
-                                    serviceOn = serviceOn,
-                                    hasOverlay = hasOverlay,
-                                    batteryOk = batteryOk,
-                                    dark = dark,
-                                    onToggleTheme = { setThemeMode(if (dark) "light" else "dark") },
-                                    mode = mode,
-                                    onModeChange = {
-                                        mode = it
-                                        SettingsStore.mode = it
-                                    },
-                                    onStart = { launchAssistant() },
-                                    onStop = { stopAssistant() },
-                                    onOverlayClick = { openOverlaySettings(context) },
-                                    onBatteryClick = { showOemHint = true },
-                                    onOpenOwnKey = { screen = AppScreen.OWN_KEY },
-                                    onOpenHistory = { screen = AppScreen.HISTORY },
-                                    history = history,
-                                    updateBanner = updateBanner,
-                                    onUpdateOpen = {
-                                        updateBanner?.let {
-                                            updateAutoStart = false
-                                            updateInfo = it
+                                AppScreen.HOME -> CompositionLocalProvider(
+                                    LocalGlassEnabled provides false
+                                ) {
+                                    HomeScreen(
+                                        serviceOn = serviceOn,
+                                        hasOverlay = hasOverlay,
+                                        batteryOk = batteryOk,
+                                        dark = dark,
+                                        onToggleTheme = { setThemeMode(if (dark) "light" else "dark") },
+                                        mode = mode,
+                                        onModeChange = {
+                                            mode = it
+                                            SettingsStore.mode = it
+                                        },
+                                        onStart = { launchAssistant() },
+                                        onStop = { stopAssistant() },
+                                        onOverlayClick = { openOverlaySettings(context) },
+                                        onBatteryClick = { showOemHint = true },
+                                        onOpenOwnKey = { screen = AppScreen.OWN_KEY },
+                                        onOpenHistory = { screen = AppScreen.HISTORY },
+                                        history = history,
+                                        updateBanner = updateBanner,
+                                        onUpdateOpen = {
+                                            updateBanner?.let {
+                                                updateAutoStart = false
+                                                updateInfo = it
+                                            }
+                                        },
+                                        onUpdateAction = {
+                                            updateBanner?.let {
+                                                updateAutoStart = true
+                                                updateInfo = it
+                                            }
+                                        },
+                                        onUpdateHide = {
+                                            updateBanner?.let { info ->
+                                                UpdateChecker.hideBanner(context, info.version)
+                                                updateBanner = null
+                                            }
                                         }
-                                    },
-                                    onUpdateAction = {
-                                        updateBanner?.let {
-                                            updateAutoStart = true
-                                            updateInfo = it
-                                        }
-                                    },
-                                    onUpdateHide = {
-                                        updateBanner?.let { info ->
-                                            UpdateChecker.hideBanner(context, info.version)
-                                            updateBanner = null
-                                        }
-                                    }
-                                )
+                                    )
+                                }
                                 AppScreen.VIDEO -> VideoScreen(
                                     videoMode = videoMode,
                                     onVideoModeChange = {
@@ -658,12 +662,12 @@ private fun HelperScreen() {
                                     onOpenGuide = { openGuide(GuideMode.ALL) }
                                 )
                                 AppScreen.SETTINGS -> SettingsScreen(
-                                    themeMode = themeMode,
-                                    onThemeMode = { setThemeMode(it) },
                                     glassEnabled = glassEnabled,
                                     onGlassEnabled = {
                                         glassEnabled = it
                                         SettingsStore.glassEffect = it
+                                        // Refresh a running floating bubble/card immediately.
+                                        sendBubbleUpdate()
                                     },
                                     bubbleDp = bubbleDp,
                                     onBubbleChange = {
