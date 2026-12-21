@@ -578,22 +578,6 @@ object SettingsStore {
             recordSettingChange("bubble_alpha", "%.2f".format(v))
         }
 
-    /** "letter" (default), "text" or "both" — what the answer card/pill shows. */
-    var answerDisplay: String
-        get() = prefsCache.getString("answer_display", "letter") ?: "letter"
-        set(value) {
-            prefsCache.edit().putString("answer_display", value).apply()
-            recordSettingChange("answer_display", value)
-        }
-
-    /** Seconds to keep an answer visible; 0 = never auto-hide. */
-    var answerHoldSec: Int
-        get() = prefsCache.getInt("answer_hold_sec", 10)
-        set(value) {
-            prefsCache.edit().putInt("answer_hold_sec", value).apply()
-            recordSettingChange("answer_hold_sec", value.toString())
-        }
-
     /** "light", "dark" or "system" (migrates from the old boolean toggle). */
     var themeMode: String
         get() = prefsCache.getString("theme_mode", null)
@@ -690,12 +674,12 @@ object SettingsStore {
         }
 
     /** Bubble color scheme index 0..4 (coral/blue/green/violet/mono). */
-    var bubbleColor: Int
-        get() = prefsCache.getInt("bubble_color", 0).coerceIn(0, 4)
+    /** Double tap on the floating button fades it almost invisible; another double tap restores it. */
+    var doubleTapHide: Boolean
+        get() = prefsCache.getBoolean("double_tap_hide", true)
         set(value) {
-            val v = value.coerceIn(0, 4)
-            prefsCache.edit().putInt("bubble_color", v).apply()
-            recordSettingChange("bubble_color", v.toString())
+            prefsCache.edit().putBoolean("double_tap_hide", value).apply()
+            recordSettingChange("double_tap_hide", value.toString())
         }
 
     var installDateMs: Long

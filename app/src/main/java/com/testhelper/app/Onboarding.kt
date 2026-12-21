@@ -2,6 +2,7 @@ package com.testhelper.app
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
@@ -82,13 +83,16 @@ internal object OnboardingState {
     fun looksLikeExistingInstall(prefKeys: Set<String>): Boolean = prefKeys.isNotEmpty()
 }
 
-/** Shared success detection for provider key checks and neutral "Готово". */
+/** Shared success detection for provider key checks and the welcome message. */
 internal fun ownKeyCheckLooksOk(message: String): Boolean =
-    (message.contains("Ключ працює") &&
-        !message.contains("не підходить") &&
-        !message.contains("Немає") &&
-        !message.contains("кодом") &&
-        !message.contains("Не вдалося")) || message == "Готово"
+    message.startsWith("✦ Вітаємо!") ||
+        message.startsWith("Вітаємо!") ||
+        (message.contains("Ключ працює") &&
+            !message.contains("не підходить") &&
+            !message.contains("Немає") &&
+            !message.contains("кодом") &&
+            !message.contains("Не вдалося")) ||
+        message == "Готово"
 
 private fun providerShortNote(id: String): String = when (id) {
     "gemini" -> "Найкраще для скріншотів"
@@ -234,6 +238,7 @@ internal fun OnboardingScreen(
     var checkMessage by remember { mutableStateOf("") }
     var checking by remember { mutableStateOf(false) }
     var promoBusy by remember { mutableStateOf(false) }
+    var lastAutoPromo by remember { mutableStateOf("") }
 
     var exaInput by remember { mutableStateOf("") }
     var showExaKey by remember { mutableStateOf(false) }
@@ -257,6 +262,7 @@ internal fun OnboardingScreen(
         SettingsStore.ownProvider = id
         keys = SettingsStore.ownKeys(id)
         newKey = ""
+        lastAutoPromo = ""
         showNewKey = false
         checkMessage = ""
         model = SettingsStore.ownModel(id)
@@ -293,9 +299,20 @@ internal fun OnboardingScreen(
             checkMessage = res.message
             if (res.ok) {
                 newKey = ""
+                lastAutoPromo = ""
+                Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
                 GateChecker.checkAsync(context, force = true) { _ -> }
             }
         }
+    }
+
+    fun maybeAutoRedeem(raw: String) {
+        val key = PromoClient.formatCode(raw)
+        if (key == lastAutoPromo) return
+        lastAutoPromo = key
+        if (!PromoClient.isCompletePromoCode(raw)) return
+        if (checking || promoBusy) return
+        redeemPromo(raw)
     }
 
     fun addKeyAction() {
@@ -538,7 +555,10 @@ internal fun OnboardingScreen(
                                 }
                                 AppTextField(
                                     value = newKey,
-                                    onValueChange = { newKey = it },
+                                    onValueChange = {
+                                        newKey = it
+                                        maybeAutoRedeem(it)
+                                    },
                                     label = "Додати ключ",
                                     placeholder = "Вставте API-ключ",
                                     singleLine = false,

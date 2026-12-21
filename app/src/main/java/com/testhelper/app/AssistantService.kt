@@ -23,12 +23,14 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.animation.AccelerateInterpolator
@@ -58,8 +60,8 @@ class AssistantService : Service() {
         const val ACTION_UPDATE_BUBBLE = "com.testhelper.app.UPDATE_BUBBLE"
         const val EXTRA_BUBBLE_SIZE = "bubble_size"
         const val EXTRA_BUBBLE_ALPHA = "bubble_alpha"
-        const val EXTRA_BUBBLE_COLOR = "bubble_color"
         const val EXTRA_STEALTH = "stealth"
+        const val ANSWER_AUTO_HIDE_MS = 10_000L
 
         @Volatile
         var isRunning: Boolean = false
@@ -291,7 +293,8 @@ class AssistantService : Service() {
 
     private fun applyBubbleStyle() {
         val bv = bubbleView ?: return
-        bv.applyStyle(resolveOverlayPalette(this), SettingsStore.bubbleColor, SettingsStore.glassEffect)
+        if (!SettingsStore.doubleTapHide && bv.isDimmed) bv.setDimmed(false)
+        bv.applyStyle(resolveOverlayPalette(this), SettingsStore.glassEffect)
     }
 
     private fun ensureBubble() {
@@ -300,7 +303,7 @@ class AssistantService : Service() {
         val size = dp(effectiveBubbleSizeDp().toFloat())
 
         val view = BubbleView(this)
-        view.applyStyle(resolveOverlayPalette(this), SettingsStore.bubbleColor, SettingsStore.glassEffect)
+        view.applyStyle(resolveOverlayPalette(this), SettingsStore.glassEffect)
         view.applyBaseAlpha(effectiveBubbleAlpha())
         val params = WindowManager.LayoutParams(
             size, size,
@@ -321,6 +324,19 @@ class AssistantService : Service() {
         var moved = false
         var longPressFired = false
         var longPressRunnable: Runnable? = null
+        var lastTapUpTime = 0L
+        var lastTapX = 0f
+        var lastTapY = 0f
+        var singleTapRunnable: Runnable? = null
+        val doubleTapTimeout = ViewConfiguration.getDoubleTapTimeout().toLong()
+        val doubleTapSlop = ViewConfiguration.get(this).scaledDoubleTapSlop
+            .toFloat()
+            .coerceAtLeast(dp(20f).toFloat())
+
+        fun cancelPendingSingleTap() {
+            singleTapRunnable?.let { mainHandler.removeCallbacks(it) }
+            singleTapRunnable = null
+        }
 
         view.setOnTouchListener { _, event ->
             when (event.actionMasked) {
@@ -331,10 +347,19 @@ class AssistantService : Service() {
                     startY = params.y
                     moved = false
                     longPressFired = false
+                    val now = SystemClock.uptimeMillis()
+                    if (SettingsStore.doubleTapHide && singleTapRunnable != null &&
+                        lastTapUpTime > 0L && now - lastTapUpTime <= doubleTapTimeout
+                    ) {
+                        // Possible second tap of a double tap; wait for UP.
+                        cancelPendingSingleTap()
+                    }
                     view.setPressedFeedback(true)
                     val r = Runnable {
                         if (!moved) {
                             longPressFired = true
+                            cancelPendingSingleTap()
+                            lastTapUpTime = 0L
                             view.setPressedFeedback(false)
                             openApp()
                         }
@@ -350,6 +375,8 @@ class AssistantService : Service() {
                         moved = true
                         view.setPressedFeedback(false)
                         longPressRunnable?.let { mainHandler.removeCallbacks(it) }
+                        cancelPendingSingleTap()
+                        lastTapUpTime = 0L
                     }
                     if (moved) {
                         val sw = metricsWidth()
@@ -363,14 +390,52 @@ class AssistantService : Service() {
                     }
                     true
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
                     longPressRunnable?.let { mainHandler.removeCallbacks(it) }
                     view.setPressedFeedback(false)
                     if (!moved && !longPressFired) {
-                        // Tapping the pill just re-runs the analysis right away.
-                        revertBubbleAnswer()
-                        analyzeCurrentScreen()
+                        if (SettingsStore.doubleTapHide) {
+                            val now = SystemClock.uptimeMillis()
+                            val withinTime = lastTapUpTime > 0L && now - lastTapUpTime <= doubleTapTimeout
+                            val withinSlop =
+                                kotlin.math.abs(event.rawX - lastTapX) <= doubleTapSlop &&
+                                    kotlin.math.abs(event.rawY - lastTapY) <= doubleTapSlop
+                            if (withinTime && withinSlop) {
+                                // Double tap: fade almost invisible / restore previous style.
+                                lastTapUpTime = 0L
+                                cancelPendingSingleTap()
+                                view.setDimmed(!view.isDimmed)
+                            } else {
+                                lastTapUpTime = now
+                                lastTapX = event.rawX
+                                lastTapY = event.rawY
+                                cancelPendingSingleTap()
+                                val r = Runnable {
+                                    singleTapRunnable = null
+                                    lastTapUpTime = 0L
+                                    if (bubbleView === view) {
+                                        // Single tap (confirmed): re-run analysis.
+                                        revertBubbleAnswer()
+                                        analyzeCurrentScreen()
+                                    }
+                                }
+                                singleTapRunnable = r
+                                mainHandler.postDelayed(r, doubleTapTimeout)
+                            }
+                        } else {
+                            lastTapUpTime = 0L
+                            cancelPendingSingleTap()
+                            revertBubbleAnswer()
+                            analyzeCurrentScreen()
+                        }
                     }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    longPressRunnable?.let { mainHandler.removeCallbacks(it) }
+                    view.setPressedFeedback(false)
+                    cancelPendingSingleTap()
+                    lastTapUpTime = 0L
                     true
                 }
                 else -> false
@@ -448,14 +513,9 @@ class AssistantService : Service() {
         val targetH = dp(effectiveBubbleSizeDp().coerceAtLeast(44).toFloat())
         animateBubbleResize(targetW, targetH)
         answerBubbleJob?.cancel()
-        val holdSec = SettingsStore.answerHoldSec
-        answerBubbleJob = if (holdSec > 0) {
-            scope.launch {
-                delay(holdSec * 1000L)
-                revertBubbleAnswer()
-            }
-        } else {
-            null
+        answerBubbleJob = scope.launch {
+            delay(ANSWER_AUTO_HIDE_MS)
+            revertBubbleAnswer()
         }
     }
 
@@ -962,22 +1022,16 @@ class AssistantService : Service() {
             // Without visible labels (vseosvita-style radio rows) the letter is
             // only an option position, so keep the option text next to it.
             val orderOnly = allHaveLetters && !result.labelsVisible
-            val pillText = when (SettingsStore.answerDisplay) {
-                "text" -> result.answers.joinToString(" • ") { it.text }
-                "both" -> if (allHaveLetters) {
+            // Auto format: letter(s) when the test has visible labels, otherwise
+            // letter + option text (radio rows), or plain text for typed answers.
+            val pillText = if (allHaveLetters) {
+                if (orderOnly) {
                     result.answers.joinToString(" • ") { "${it.letter} · ${it.text}" }
                 } else {
-                    result.answers.joinToString(" • ") { it.text }
+                    result.answers.joinToString(", ") { it.letter }
                 }
-                else -> if (allHaveLetters) {
-                    if (orderOnly) {
-                        result.answers.joinToString(" • ") { "${it.letter} · ${it.text}" }
-                    } else {
-                        result.answers.joinToString(", ") { it.letter }
-                    }
-                } else {
-                    result.answers.joinToString(" • ") { it.text }
-                }
+            } else {
+                result.answers.joinToString(" • ") { it.text }
             }
             if (pillText.length <= 26 && !pillText.contains("\n")) {
                 showAnswerInBubble(pillText)
@@ -996,30 +1050,21 @@ class AssistantService : Service() {
         val explanation = if (SettingsStore.showExplanation) result.explanation else ""
         val hasLetters = result.answers.isNotEmpty() &&
             result.answers.all { it.letter.isNotBlank() }
-        val letterText = if (hasLetters && SettingsStore.answerDisplay != "text") {
+        // Auto format: the letter is primary; when the page has no visible
+        // labels the letter is only a position, so option text is shown below.
+        // Typed / open answers quietly fall back to the text answer.
+        val letterText = if (hasLetters) {
             result.answers.joinToString(", ") { it.letter }
         } else {
             ""
         }
-        // Letter mode: only the letter (+explanation). Both mode: letter on
-        // top, answer text below it. Text mode: no letter at all. When the
-        // page has no visible labels the letter is only a position, so the
-        // option text is shown below it even in letter mode.
-        val secondaryText = when {
-            hasLetters && SettingsStore.answerDisplay == "both" -> answerText
-            hasLetters && SettingsStore.answerDisplay == "letter" && !result.labelsVisible -> answerText
-            else -> ""
-        }
+        val secondaryText = if (hasLetters && !result.labelsVisible) answerText else ""
         showCard(
             title = if (result.answers.isEmpty()) "Підказка" else "Правильна відповідь",
             answer = answerText,
             body = secondaryText,
             detail = explanation,
-            autoDismissMs = if (SettingsStore.answerHoldSec <= 0) {
-                Long.MAX_VALUE
-            } else {
-                SettingsStore.answerHoldSec * 1000L
-            },
+            autoDismissMs = ANSWER_AUTO_HIDE_MS,
             boxes = result.answers.mapNotNull { it.box },
             questionBox = result.questionBox,
             letterText = letterText,

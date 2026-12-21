@@ -156,8 +156,6 @@ private fun HelperScreen() {
     var glassEnabled by remember { mutableStateOf(SettingsStore.glassEffect) }
     val systemDark = isSystemInDarkTheme()
     val (palette, dark) = resolveTheme(themeMode, systemDark)
-    var answerDisplay by remember { mutableStateOf(SettingsStore.answerDisplay) }
-    var answerHoldSec by remember { mutableStateOf(SettingsStore.answerHoldSec) }
 
     var mode by remember { mutableStateOf(SettingsStore.mode) }
     var bubbleDp by remember { mutableStateOf(SettingsStore.bubbleSizeDp.toFloat()) }
@@ -166,6 +164,7 @@ private fun HelperScreen() {
     var bubbleAlpha by remember { mutableStateOf(SettingsStore.bubbleAlpha) }
     var answerOutput by remember { mutableStateOf(SettingsStore.answerOutput) }
     var answerCardSize by remember { mutableStateOf(SettingsStore.answerCardSize) }
+    var doubleTapHide by remember { mutableStateOf(SettingsStore.doubleTapHide) }
 
     var hasOverlay by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var ignoringBattery by remember { mutableStateOf(isIgnoringBattery(context)) }
@@ -177,7 +176,6 @@ private fun HelperScreen() {
     var showOemHint by remember { mutableStateOf(false) }
     var videoMode by remember { mutableStateOf(SettingsStore.videoMode) }
     var stealth by remember { mutableStateOf(SettingsStore.stealthMode) }
-    var bubbleColor by remember { mutableStateOf(SettingsStore.bubbleColor) }
     var filmingCustom by remember { mutableStateOf(SettingsStore.filmingCustom) }
     var updateInfo by remember { mutableStateOf<UpdateChecker.Info?>(null) }
     var updateBanner by remember { mutableStateOf<UpdateChecker.Info?>(null) }
@@ -384,7 +382,6 @@ private fun HelperScreen() {
             .setAction(AssistantService.ACTION_UPDATE_BUBBLE)
             .putExtra(AssistantService.EXTRA_BUBBLE_SIZE, SettingsStore.bubbleSizeDp)
             .putExtra(AssistantService.EXTRA_BUBBLE_ALPHA, SettingsStore.bubbleAlpha)
-            .putExtra(AssistantService.EXTRA_BUBBLE_COLOR, SettingsStore.bubbleColor)
             .putExtra(AssistantService.EXTRA_STEALTH, SettingsStore.stealthMode)
         try {
             ContextCompat.startForegroundService(context, intent)
@@ -701,16 +698,6 @@ private fun HelperScreen() {
                                         vibration = it
                                         SettingsStore.vibration = it
                                     },
-                                    answerDisplay = answerDisplay,
-                                    onAnswerDisplay = {
-                                        answerDisplay = it
-                                        SettingsStore.answerDisplay = it
-                                    },
-                                    answerHoldSec = answerHoldSec,
-                                    onAnswerHoldSec = {
-                                        answerHoldSec = it
-                                        SettingsStore.answerHoldSec = it
-                                    },
                                     stealth = stealth,
                                     onStealth = {
                                         stealth = it
@@ -721,15 +708,11 @@ private fun HelperScreen() {
                                             JSONObject().put("enabled", it)
                                         )
                                     },
-                                    bubbleColor = bubbleColor,
-                                    onBubbleColor = {
-                                        bubbleColor = it
-                                        SettingsStore.bubbleColor = it
+                                    doubleTapHide = doubleTapHide,
+                                    onDoubleTapHide = {
+                                        doubleTapHide = it
+                                        SettingsStore.doubleTapHide = it
                                         sendBubbleUpdate()
-                                        Telemetry.trackEvent(
-                                            context, "bubble_color_changed",
-                                            JSONObject().put("index", it)
-                                        )
                                     },
                                     onOpenOwnKey = { screen = AppScreen.OWN_KEY },
                                     onOpenGuide = { openGuide(GuideMode.ALL) },
@@ -1663,6 +1646,7 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
     var showNewKey by remember { mutableStateOf(false) }
     var checkMessage by remember { mutableStateOf("") }
     var checking by remember { mutableStateOf(false) }
+    var lastAutoPromo by remember { mutableStateOf("") }
     var expandedModel by remember(provider) { mutableStateOf<String?>(null) }
     var quotaMessage by remember { mutableStateOf("") }
     var quotaBusy by remember { mutableStateOf(false) }
@@ -1683,6 +1667,8 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
     }
     val preset = OwnProviders.byId(provider)
     val cfgNow = SettingsStore.ownProviderConfig()
+    val premiumActive = SettingsStore.hasActivePremium()
+    val hasAccess = cfgNow != null || premiumActive
     val selectedModel = OwnProviders.findModel(provider, model)
     val keyToken = keys.joinToString("|")
     var liveQuota by remember(provider) {
@@ -1712,9 +1698,20 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
             checkMessage = res.message
             if (res.ok) {
                 newKey = ""
+                lastAutoPromo = ""
+                Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
                 GateChecker.checkAsync(context, force = true) { _ -> }
             }
         }
+    }
+
+    fun maybeAutoRedeem(raw: String) {
+        val key = PromoClient.formatCode(raw)
+        if (key == lastAutoPromo) return
+        lastAutoPromo = key
+        if (!PromoClient.isCompletePromoCode(raw)) return
+        if (checking || promoBusy) return
+        redeemPromo(raw)
     }
 
     ScreenColumn {
@@ -1726,13 +1723,14 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
 
         AppCard(padding = 16.dp, spacing = 0.dp) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusMark(done = cfgNow != null, size = 34.dp)
+                StatusMark(done = hasAccess, size = 34.dp)
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         when {
                             cfgNow != null && keys.size > 1 -> "Ключі додані (${keys.size})"
                             cfgNow != null -> "Ключ додано"
+                            premiumActive -> "Доступ активовано"
                             else -> "Ключ ще не додано"
                         },
                         fontSize = 14.5.sp,
@@ -1740,7 +1738,11 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
                         color = p.ink
                     )
                     Text(
-                        if (cfgNow != null) preset.label + " · " + cfgNow.model + " · ключів: ${keys.size}" else "Виберіть провайдера й вставте ключ нижче",
+                        when {
+                            cfgNow != null -> preset.label + " · " + cfgNow.model + " · ключів: ${keys.size}"
+                            premiumActive -> "Можна користуватися Solver без власного ключа"
+                            else -> "Виберіть провайдера й вставте ключ нижче"
+                        },
                         fontSize = 12.sp,
                         color = p.muted,
                         maxLines = 2,
@@ -1762,6 +1764,7 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
                                 SettingsStore.ownProvider = item.id
                                 keys = SettingsStore.ownKeys(item.id)
                                 newKey = ""
+                                lastAutoPromo = ""
                                 showNewKey = false
                                 checkMessage = ""
                                 expandedModel = null
@@ -1890,7 +1893,10 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
             }
             AppTextField(
                 value = newKey,
-                onValueChange = { newKey = it },
+                onValueChange = {
+                    newKey = it
+                    maybeAutoRedeem(it)
+                },
                 label = "Додати ключ",
                 placeholder = "Вставте ключ; можна кілька через новий рядок або кому",
                 singleLine = false,

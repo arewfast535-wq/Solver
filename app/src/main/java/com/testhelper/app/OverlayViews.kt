@@ -54,8 +54,12 @@ class BubbleView(context: Context) : View(context) {
     private var baseAlpha: Float = 1f
     private var compact: Boolean = false
     private var appearing: Boolean = false
+    private var dimmed: Boolean = false
     private var pressScale: Float = 1f
     private var pressAnimator: ValueAnimator? = null
+
+    val isDimmed: Boolean
+        get() = dimmed
 
     private var colors: BubbleScheme = BubbleScheme(
         top = Color.parseColor("#343B44"),
@@ -73,22 +77,43 @@ class BubbleView(context: Context) : View(context) {
     private var glassLightScheme: Boolean = false
     private var glassStealth: Boolean = false
 
-    internal fun applyStyle(palette: OverlayPalette, schemeIndex: Int, glass: Boolean = false) {
+    internal fun applyStyle(palette: OverlayPalette, glass: Boolean = false) {
         isGlass = glass
-        glassLightScheme = glass && !palette.isStealth && schemeIndex.coerceIn(0, 4) == 4
+        glassLightScheme = false
         glassStealth = glass && palette.isStealth
         colors = if (glass) {
-            bubbleGlassSchemeFor(palette, schemeIndex)
+            bubbleGlassSchemeFor(palette, 0)
         } else {
-            bubbleSchemeFor(palette, schemeIndex)
+            bubbleLogoSchemeFor(palette)
         }
         invalidate()
+    }
+
+    /** Quick-dim target: barely visible, but still discoverable on screen. */
+    private fun dimmedAlpha(): Float = (baseAlpha * 0.16f).coerceIn(0.08f, 0.16f)
+
+    private fun restingAlpha(): Float = when {
+        dimmed -> dimmedAlpha()
+        compact -> baseAlpha * 0.60f
+        else -> baseAlpha
+    }
+
+    /** Double-tap mode: fade almost invisible, keeping the current style. */
+    fun setDimmed(value: Boolean) {
+        if (dimmed == value) return
+        dimmed = value
+        appearing = false
+        animate()
+            .alpha(restingAlpha())
+            .setDuration(260L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
     }
 
     fun applyBaseAlpha(value: Float) {
         baseAlpha = value.coerceIn(0.25f, 1f)
         if (!appearing) {
-            alpha = if (compact) baseAlpha * 0.55f else baseAlpha
+            alpha = restingAlpha()
         }
     }
 
@@ -102,11 +127,11 @@ class BubbleView(context: Context) : View(context) {
         animate().cancel()
         if (value) {
             animate()
-                .scaleX(0.78f).scaleY(0.78f).alpha(baseAlpha * 0.60f)
+                .scaleX(0.78f).scaleY(0.78f).alpha(restingAlpha())
                 .setDuration(160).start()
         } else {
             animate()
-                .scaleX(1f).scaleY(1f).alpha(baseAlpha)
+                .scaleX(1f).scaleY(1f).alpha(restingAlpha())
                 .setDuration(220).start()
         }
     }
@@ -118,7 +143,7 @@ class BubbleView(context: Context) : View(context) {
         scaleY = 0.72f
         post {
             animate()
-                .alpha(if (compact) baseAlpha * 0.55f else baseAlpha)
+                .alpha(restingAlpha())
                 .scaleX(1f)
                 .scaleY(1f)
                 .setDuration(260L)

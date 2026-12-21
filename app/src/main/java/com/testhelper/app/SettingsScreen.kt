@@ -59,14 +59,10 @@ internal fun SettingsScreen(
     onShowExplanation: (Boolean) -> Unit,
     vibration: Boolean,
     onVibration: (Boolean) -> Unit,
-    answerDisplay: String,
-    onAnswerDisplay: (String) -> Unit,
-    answerHoldSec: Int,
-    onAnswerHoldSec: (Int) -> Unit,
     stealth: Boolean,
     onStealth: (Boolean) -> Unit,
-    bubbleColor: Int,
-    onBubbleColor: (Int) -> Unit,
+    doubleTapHide: Boolean,
+    onDoubleTapHide: (Boolean) -> Unit,
     onOpenOwnKey: () -> Unit,
     onOpenGuide: () -> Unit,
     onOpenTelegram: () -> Unit,
@@ -83,17 +79,28 @@ internal fun SettingsScreen(
 
     val ownPreset = OwnProviders.byId(SettingsStore.ownProvider)
     val ownCfg = SettingsStore.ownProviderConfig()
+    val premiumActive = SettingsStore.hasActivePremium()
+    val connected = ownCfg != null || premiumActive
     val ownKeyCount = SettingsStore.ownKeys(ownPreset.id).size
-    val providerMark = when (ownPreset.id) {
-        "gemini" -> "G"
-        "groq" -> "Q"
-        "openrouter" -> "O"
+    val accessViaPremium = ownCfg == null && premiumActive
+    val providerMark = when {
+        accessViaPremium -> "✦"
+        ownPreset.id == "gemini" -> "G"
+        ownPreset.id == "groq" -> "Q"
+        ownPreset.id == "openrouter" -> "O"
         else -> "+"
     }
+    val providerLabel = if (accessViaPremium) "Solver" else ownPreset.label
     val keySummary = when {
-        ownCfg == null -> "Натисніть, щоб додати ключ"
-        ownKeyCount > 1 -> ownCfg.model + " · ключів: $ownKeyCount"
-        else -> ownCfg.model
+        ownCfg != null && ownKeyCount > 1 -> ownCfg.model + " · ключів: $ownKeyCount"
+        ownCfg != null -> ownCfg.model
+        premiumActive -> "Доступ активовано · можна користуватися"
+        else -> "Натисніть, щоб додати ключ"
+    }
+    val connectionStatus = when {
+        ownCfg != null -> "API-КЛЮЧ · ПІДКЛЮЧЕНО"
+        premiumActive -> "ДОСТУП · АКТИВОВАНО"
+        else -> "API-КЛЮЧ · НЕ ДОДАНО"
     }
 
     ScreenColumn {
@@ -107,9 +114,10 @@ internal fun SettingsScreen(
         AppCard(padding = 0.dp, spacing = 0.dp) {
             ConnectionRow(
                 providerMark = providerMark,
-                providerLabel = ownPreset.label,
+                providerLabel = providerLabel,
                 summary = keySummary,
-                connected = ownCfg != null,
+                statusText = connectionStatus,
+                connected = connected,
                 onClick = onOpenOwnKey
             )
             HorizontalDivider(color = p.stroke, modifier = Modifier.padding(start = 76.dp, end = 16.dp))
@@ -151,23 +159,6 @@ internal fun SettingsScreen(
                     )
                 }
             }
-            HorizontalDivider(color = p.stroke)
-            SettingOptionGroup("Що показувати") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ChoiceChip("Літера", answerDisplay == "letter") { onAnswerDisplay("letter") }
-                    ChoiceChip("Текст", answerDisplay == "text") { onAnswerDisplay("text") }
-                    ChoiceChip("Разом", answerDisplay == "both") { onAnswerDisplay("both") }
-                }
-            }
-            HorizontalDivider(color = p.stroke)
-            SettingOptionGroup("Тримати відповідь") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ChoiceChip("5 с", answerHoldSec == 5) { onAnswerHoldSec(5) }
-                    ChoiceChip("10 с", answerHoldSec == 10) { onAnswerHoldSec(10) }
-                    ChoiceChip("20 с", answerHoldSec == 20) { onAnswerHoldSec(20) }
-                    ChoiceChip("Завжди", answerHoldSec == 0) { onAnswerHoldSec(0) }
-                }
-            }
         }
 
         SettingsSectionLabel("Поведінка")
@@ -192,11 +183,18 @@ internal fun SettingsScreen(
                 checked = stealth,
                 onChange = onStealth
             )
+            HorizontalDivider(color = p.stroke)
+            SettingsToggleRow(
+                title = "Приховування кнопки",
+                subtitle = "2 рази — приховати, ще 2 — повернути",
+                checked = doubleTapHide,
+                onChange = onDoubleTapHide
+            )
         }
 
         ExpandableCard(
             title = "Кнопка на екрані",
-            subtitle = "Розмір, прозорість і колір зірки",
+            subtitle = "Розмір і прозорість зірки",
             expanded = bubbleExpanded,
             onToggle = { bubbleExpanded = !bubbleExpanded }
         ) {
@@ -217,52 +215,6 @@ internal fun SettingsScreen(
                 steps = 14,
                 colors = sliderColors()
             )
-            HorizontalDivider(color = p.stroke)
-            Text("Колір зірки", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.muted)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                val schemeColors = listOf(
-                    p.accentFill to "Тема",
-                    Color(0xFF6D5DF6) to "Фіолет",
-                    Color(0xFF4C6FE8) to "Синя",
-                    Color(0xFF1C7A66) to "Смарагд",
-                    Color(0xFFFFFFFF) to "Світла"
-                )
-                schemeColors.forEachIndexed { idx, entry ->
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Box(
-                            Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(entry.first)
-                                .border(
-                                    if (bubbleColor == idx) 2.dp else 1.dp,
-                                    if (bubbleColor == idx) p.accent else p.strokeStrong,
-                                    CircleShape
-                                )
-                                .clickable { onBubbleColor(idx) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (bubbleColor == idx) {
-                                Text(
-                                    "✓",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = when (idx) {
-                                        0 -> p.onAccent
-                                        4 -> Color(0xFF141821)
-                                        else -> Color.White
-                                    }
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(4.dp))
-                        Text(entry.second, fontSize = 10.sp, color = p.muted)
-                    }
-                }
-            }
         }
 
         ExpandableCard(
@@ -396,6 +348,7 @@ private fun ConnectionRow(
     providerMark: String,
     providerLabel: String,
     summary: String,
+    statusText: String,
     connected: Boolean,
     onClick: () -> Unit
 ) {
@@ -452,7 +405,7 @@ private fun ConnectionRow(
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    "API-КЛЮЧ · " + if (connected) "ПІДКЛЮЧЕНО" else "НЕ ДОДАНО",
+                    statusText,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 0.6.sp,

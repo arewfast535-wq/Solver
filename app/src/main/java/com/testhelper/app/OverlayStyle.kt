@@ -263,53 +263,22 @@ internal fun bubbleGlassSchemeFor(palette: OverlayPalette, index: Int): BubbleSc
 }
 
 /**
- * Five bubble colour schemes, all built from the restrained violet/indigo
- * palette of the app. Index 0 follows the active app theme accent; 1..4 are
- * curated fixed tones.
+ * Normal (non-glass) floating button: matches the Solver app logo — charcoal
+ * gradient square/squircle with a crisp white four-point star. The answer pill
+ * uses the same dark logo surface with white text so both states feel unified.
  */
-internal fun bubbleSchemeFor(palette: OverlayPalette, index: Int): BubbleScheme {
-    val s = if (palette.isStealth) 3 else index.coerceIn(0, 4)
-    val scheme = when (s) {
-        1 -> BubbleScheme(
-            top = Color(0xFF6257E8).toArgb(), bottom = Color(0xFF4638B8).toArgb(),
-            mark = Color(0xFFFFFFFF).toArgb(), rim = Color(0x38FFFFFF).toArgb(),
-            progress = Color(0xFFFFFFFF).toArgb(),
-            answerTop = Color(0xFF6257E8).toArgb(), answerBottom = Color(0xFF4638B8).toArgb(),
-            answerText = Color(0xFFFFFFFF).toArgb(), answerMark = Color(0xFFFFFFFF).toArgb()
-        )
-        2 -> BubbleScheme(
-            top = Color(0xFF3F63D9).toArgb(), bottom = Color(0xFF2B48A8).toArgb(),
-            mark = Color(0xFFFFFFFF).toArgb(), rim = Color(0x38FFFFFF).toArgb(),
-            progress = Color(0xFFFFFFFF).toArgb(),
-            answerTop = Color(0xFF3F63D9).toArgb(), answerBottom = Color(0xFF2B48A8).toArgb(),
-            answerText = Color(0xFFFFFFFF).toArgb(), answerMark = Color(0xFFFFFFFF).toArgb()
-        )
-        3 -> BubbleScheme(
-            top = Color(0xFF1C7A66).toArgb(), bottom = Color(0xFF0F4E42).toArgb(),
-            mark = Color(0xFFFFFFFF).toArgb(), rim = Color(0x38FFFFFF).toArgb(),
-            progress = Color(0xFFFFFFFF).toArgb(),
-            answerTop = Color(0xFF1C7A66).toArgb(), answerBottom = Color(0xFF0F4E42).toArgb(),
-            answerText = Color(0xFFFFFFFF).toArgb(), answerMark = Color(0xFFFFFFFF).toArgb()
-        )
-        4 -> BubbleScheme(
-            top = Color(0xFFFFFFFF).toArgb(), bottom = Color(0xFFEEF0FF).toArgb(),
-            mark = Color(0xFF121526).toArgb(), rim = Color(0x22000000).toArgb(),
-            progress = palette.accentFill,
-            answerTop = palette.accentFill, answerBottom = darkenArgb(palette.accentFill, 0.14f),
-            answerText = palette.onAccent, answerMark = palette.onAccent
-        )
-        else -> BubbleScheme(
-            top = palette.accentFill,
-            bottom = darkenArgb(palette.accentFill, 0.16f),
-            mark = palette.onAccent,
-            rim = withAlphaArgb(palette.onAccent, 0.24f),
-            progress = palette.onAccent,
-            answerTop = palette.accentFill,
-            answerBottom = darkenArgb(palette.accentFill, 0.14f),
-            answerText = palette.onAccent,
-            answerMark = palette.onAccent
-        )
-    }
+internal fun bubbleLogoSchemeFor(palette: OverlayPalette): BubbleScheme {
+    val scheme = BubbleScheme(
+        top = Color(0xFF2B2B34).toArgb(),
+        bottom = Color(0xFF0A0A0F).toArgb(),
+        mark = Color(0xFFFFFFFF).toArgb(),
+        rim = Color(0xFF3A3A46).toArgb(),
+        progress = Color(0xFFFFFFFF).toArgb(),
+        answerTop = Color(0xFF2B2B34).toArgb(),
+        answerBottom = Color(0xFF0A0A0F).toArgb(),
+        answerText = Color(0xFFFFFFFF).toArgb(),
+        answerMark = Color(0xFFFFFFFF).toArgb()
+    )
     if (!palette.isStealth) return scheme
     // Stealth answer pill stays dim and translucent on any theme.
     return scheme.copy(

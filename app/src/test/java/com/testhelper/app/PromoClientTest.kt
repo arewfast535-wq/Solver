@@ -18,6 +18,17 @@ class PromoClientTest {
     }
 
     @Test
+    fun detectsCompleteCodeOnlyWhenWholeCodeIsPresent() {
+        assertTrue(PromoClient.isCompletePromoCode("SOLVER-ABCD-EFGH-JKLM"))
+        assertTrue(PromoClient.isCompletePromoCode("  solver abcd efgh jklm  "))
+        assertFalse(PromoClient.isCompletePromoCode("SOLVER-ABCD"))
+        assertFalse(PromoClient.isCompletePromoCode("SOLVER-ABCD-EFGH-JKL"))
+        assertFalse(PromoClient.isCompletePromoCode("SOLVER-ABCD-EFGH-JKLMX"))
+        assertFalse(PromoClient.isCompletePromoCode("AIzaSyD-ExampleGeminiKey1234567890"))
+        assertFalse(PromoClient.isCompletePromoCode(""))
+    }
+
+    @Test
     fun formatsCanonicalCode() {
         assertEquals("SOLVER-ABCD-EFGH-JKLM", PromoClient.formatCode("abcd-efgh-jklm"))
         assertEquals("SOLVER-ABCD-EFGH-JKLM", PromoClient.formatCode("solver abcd efgh jklm"))

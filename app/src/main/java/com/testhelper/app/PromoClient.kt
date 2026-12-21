@@ -52,6 +52,12 @@ object PromoClient {
         return norm.length >= PREFIX.length && norm.startsWith(PREFIX)
     }
 
+    /** True once the whole SOLVER-XXXX-XXXX-XXXX value is in the field. */
+    fun isCompletePromoCode(raw: String): Boolean {
+        val norm = normalize(raw)
+        return norm.length == PREFIX.length + 12 && norm.startsWith(PREFIX)
+    }
+
     /** Canonical display form SOLVER-XXXX-XXXX-XXXX (or empty when blank). */
     fun formatCode(raw: String): String {
         val norm = normalize(raw)
@@ -97,7 +103,7 @@ object PromoClient {
     fun redeem(rawCode: String): RedeemResult {
         val norm = normalize(rawCode)
         if (norm.length < PREFIX.length + 4) {
-            return RedeemResult(false, "Перевірте код і спробуйте ще раз.")
+            return RedeemResult(false, "Перевірте введені дані й спробуйте ще раз.")
         }
         val base = BuildConfig.STATS_URL.trim().trimEnd('/')
         if (base.isBlank()) {
@@ -131,9 +137,14 @@ object PromoClient {
                     if (until > 0L) {
                         SettingsStore.premiumUntilMs = until
                     }
+                    val welcome = when {
+                        already -> "✦ Вітаємо! Доступ до Solver уже активовано."
+                        extended -> "✦ Вітаємо! Доступ до Solver продовжено."
+                        else -> "✦ Вітаємо! Доступ до Solver отримано."
+                    }
                     return RedeemResult(
                         ok = true,
-                        message = "Готово",
+                        message = welcome,
                         premiumUntil = until,
                         daysLeft = daysLeft,
                         already = already,
@@ -141,19 +152,16 @@ object PromoClient {
                     )
                 }
                 val code = root?.optString("code", "").orEmpty()
-                val serverMsg = root?.optString("error", "").orEmpty()
                 val message = when {
-                    code == "not_found" -> "Код не знайдено. Перевірте введені дані."
-                    code == "used" -> "Цей код уже використано."
-                    code == "revoked" -> "Цей код скасовано."
-                    code == "invalid_code" -> "Перевірте код і спробуйте ще раз."
-                    code == "install_required" -> serverMsg.ifBlank {
-                        "Не вдалося визначити встановлення. Перезапустіть застосунок."
-                    }
-                    response.code == 403 && serverMsg.isNotBlank() -> serverMsg
+                    code == "not_found" -> "Перевірте введені дані й спробуйте ще раз."
+                    code == "used" -> "Це вже використано."
+                    code == "revoked" -> "Це скасовано."
+                    code == "invalid_code" -> "Перевірте введені дані й спробуйте ще раз."
+                    code == "install_required" -> "Не вдалося визначити встановлення. Перезапустіть застосунок."
+                    response.code == 403 -> "Не вдалося активувати доступ. Перевірте введені дані."
                     response.code == 429 -> "Забагато спроб. Спробуйте за хвилину."
                     response.code == 401 -> "Сервіс тимчасово недоступний. Спробуйте пізніше."
-                    else -> "Не вдалося зберегти. Перевірте інтернет і спробуйте ще раз."
+                    else -> "Не вдалося активувати доступ. Перевірте інтернет і спробуйте ще раз."
                 }
                 RedeemResult(false, message)
             }

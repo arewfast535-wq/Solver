@@ -23,9 +23,11 @@ class OnboardingStateTest {
     fun keyCheckSuccessDetectionMatchesExistingMessages() {
         assertTrue(ownKeyCheckLooksOk("Готово"))
         assertTrue(ownKeyCheckLooksOk("Ключ працює й модель підключена"))
+        assertTrue(ownKeyCheckLooksOk("✦ Вітаємо! Доступ до Solver отримано."))
+        assertTrue(ownKeyCheckLooksOk("✦ Вітаємо! Доступ до Solver уже активовано."))
         assertFalse(ownKeyCheckLooksOk("Ключ працює, але модель не підходить"))
         assertFalse(ownKeyCheckLooksOk("Не вдалося перевірити ключ"))
-        assertFalse(ownKeyCheckLooksOk("Цей код уже використано."))
+        assertFalse(ownKeyCheckLooksOk("Це вже використано."))
         assertFalse(ownKeyCheckLooksOk("Додано ключів: 1"))
     }
 }
