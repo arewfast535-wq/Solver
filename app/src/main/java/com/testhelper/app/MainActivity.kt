@@ -1667,6 +1667,7 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
     var exaInput by remember { mutableStateOf("") }
     var showExaKey by remember { mutableStateOf(false) }
     var exaMessage by remember { mutableStateOf("") }
+    var exaBusy by remember { mutableStateOf(false) }
     var exaAuto by remember { mutableStateOf(SettingsStore.exaAutoVerify && SettingsStore.hasExaKey()) }
     var exaSaved by remember { mutableStateOf(SettingsStore.hasExaKey()) }
     var exaExpanded by remember { mutableStateOf(false) }
@@ -1725,6 +1726,69 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
         if (!PromoClient.isCompletePromoCode(raw)) return
         if (checking || promoBusy) return
         redeemPromo(raw)
+    }
+
+    fun validateAndSaveKeys(raw: String) {
+        if (checking || promoBusy) return
+        val parts = raw.split('\n', ',', ';').map { it.trim() }.filter { it.isNotBlank() }
+        if (parts.isEmpty()) {
+            checkMessage = "Вставте API-ключ"
+            return
+        }
+        val formatError = parts.firstNotNullOfOrNull { OwnProviders.keyFormatError(provider, it) }
+        if (formatError != null) {
+            checkMessage = formatError
+            return
+        }
+        if (model.isBlank()) {
+            checkMessage = "Вкажіть ID моделі"
+            return
+        }
+        val baseUrl = if (OwnProviders.isCustom(provider)) {
+            OwnProviders.normalizeCustomBaseUrl(base)
+        } else {
+            preset.baseUrl
+        }
+        if (!baseUrl.startsWith("https://")) {
+            checkMessage = "Адреса API має починатися з https://"
+            return
+        }
+        checking = true
+        checkMessage = ""
+        quotaMessage = ""
+        scope.launch {
+            val results = withContext(Dispatchers.IO) {
+                parts.map { candidate ->
+                    val cfg = OwnProviderConfig(
+                        id = preset.id,
+                        label = preset.label,
+                        baseUrl = baseUrl,
+                        model = model.trim(),
+                        key = candidate,
+                        providerCode = preset.providerCode,
+                        keys = listOf(candidate)
+                    )
+                    candidate to AiClient.validateOwnKey(cfg)
+                }
+            }
+            val valid = results.filter { it.second.ok }.map { it.first }
+            val invalid = results.filter { !it.second.ok }.map { it.second.message }
+            if (valid.isNotEmpty()) {
+                val added = SettingsStore.addOwnKeys(provider, valid.joinToString("\n"))
+                keys = SettingsStore.ownKeys(provider)
+                newKey = ""
+                liveQuota = null
+                checkMessage = when {
+                    invalid.isNotEmpty() -> "Додано ключів: $added. Відхилено: ${invalid.first()}"
+                    added > 0 && valid.size > 1 -> "Ключ працює · модель доступна · додано ключів: $added"
+                    added > 0 -> "Ключ працює · модель доступна"
+                    else -> "Ключ працює · модель доступна · уже доданий"
+                }
+            } else {
+                checkMessage = invalid.firstOrNull() ?: "Ключ не підходить"
+            }
+            checking = false
+        }
     }
 
     ScreenColumn {
@@ -1925,20 +1989,15 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
                 Text("Зберігається автоматично", fontSize = 10.5.sp, color = p.faint)
             }
             PrimaryButton(
-                text = "Додати ключ",
+                text = if (checking) "Перевіряю…" else if (promoBusy) "Зберігаю…" else "Додати ключ",
                 onClick = {
                     if (PromoClient.looksLikePromoCode(newKey)) {
                         redeemPromo(newKey)
                     } else {
-                        val added = SettingsStore.addOwnKeys(provider, newKey)
-                        keys = SettingsStore.ownKeys(provider)
-                        newKey = ""
-                        checkMessage = if (added > 0) "Додано ключів: $added" else "Не додано: ключ уже є або закороткий (мінімум 8 символів)"
-                        quotaMessage = ""
-                        liveQuota = null
+                        validateAndSaveKeys(newKey)
                     }
                 },
-                enabled = newKey.isNotBlank() && !promoBusy
+                enabled = newKey.isNotBlank() && !promoBusy && !checking
             )
             SecondaryButton(
                 text = if (checking) "Перевіряю…" else if (keys.size > 1) "Перевірити ключі (${keys.size})" else "Перевірити ключ",
@@ -1948,10 +2007,10 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
                         return@SecondaryButton
                     }
                     if (newKey.isNotBlank()) {
-                        SettingsStore.addOwnKeys(provider, newKey)
-                        keys = SettingsStore.ownKeys(provider)
-                        newKey = ""
+                        validateAndSaveKeys(newKey)
+                        return@SecondaryButton
                     }
+                    if (checking || promoBusy) return@SecondaryButton
                     val cfg = SettingsStore.ownProviderConfig()
                     if (cfg == null) {
                         checkMessage = if (keys.isEmpty()) {
@@ -1973,7 +2032,7 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
                         checking = false
                     }
                 },
-                enabled = !checking
+                enabled = !checking && !promoBusy
             )
             if (checkMessage.isNotBlank()) {
                 val checkOk = ownKeyCheckLooksOk(checkMessage) || checkMessage.startsWith("Додано ключів")
@@ -2131,7 +2190,7 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
                 val atText = if (atMs > 0) OwnProviders.clockText(atMs) else ""
                 Text(
                     "OpenRouter зараз: залишилось ${quotaNow.remaining} із ${quotaNow.limit} безкоштовних запитів" +
-                        (if (keys.size > 1) " (на ${keys.size} ключі)" else "") +
+                        (if (keys.size > 1) " (ключів: ${keys.size}; ліміт спільний на акаунт)" else "") +
                         (if (atText.isNotBlank()) " · оновлено о $atText за київським часом" else ""),
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -2139,11 +2198,11 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
                 )
             }
             if (selectedModel != null && selectedModel.dailyLimit > 0 && keys.isNotEmpty()) {
-                val totalLimit = selectedModel.dailyLimit * keys.size
-                val approxLeft = (totalLimit - usedToday).coerceAtLeast(0)
+                val dailyLimit = selectedModel.dailyLimit
+                val approxLeft = (dailyLimit - usedToday).coerceAtLeast(0)
                 Text(
                     "Орієнтовно залишилось ~$approxLeft питань на сьогодні " +
-                        "(ліміт ~${selectedModel.dailyLimit}/день × ${keys.size} ключ. = ~$totalLimit; рахуються лише запити з цього телефону).",
+                        "(оцінка ~$dailyLimit/день на один акаунт/проєкт; ліміти провайдера зазвичай спільні для всіх ключів. Рахуються лише запити з цього телефону).",
                     fontSize = 11.5.sp,
                     lineHeight = 15.sp,
                     color = p.muted
@@ -2273,14 +2332,31 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 PrimaryButton(
-                    text = "Зберегти ключ",
+                    text = if (exaBusy) "Перевіряю…" else "Зберегти ключ",
                     onClick = {
-                        SettingsStore.exaKey = exaInput.trim()
-                        exaSaved = SettingsStore.hasExaKey()
-                        exaInput = ""
-                        exaMessage = "Ключ Exa збережено"
+                        if (exaBusy) return@PrimaryButton
+                        val key = exaInput.trim()
+                        val formatError = ExaClient.keyFormatError(key)
+                        if (formatError != null) {
+                            exaMessage = formatError
+                            return@PrimaryButton
+                        }
+                        exaBusy = true
+                        exaMessage = ""
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) { ExaClient.validateKey(key) }
+                            exaBusy = false
+                            if (res.ok) {
+                                SettingsStore.exaKey = key
+                                exaSaved = SettingsStore.hasExaKey()
+                                exaInput = ""
+                                exaMessage = "Ключ Exa збережено"
+                            } else {
+                                exaMessage = res.message
+                            }
+                        }
                     },
-                    enabled = exaInput.isNotBlank(),
+                    enabled = exaInput.isNotBlank() && !exaBusy,
                     modifier = Modifier.weight(1f)
                 )
                 if (exaSaved) {
@@ -2297,7 +2373,14 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
                     )
                 }
             }
-            if (exaMessage.isNotBlank()) {
+            if (exaBusy) {
+                Text(
+                    "Перевіряю ключ Exa…",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = p.muted
+                )
+            } else if (exaMessage.isNotBlank()) {
                 Text(
                     exaMessage,
                     fontSize = 12.sp,
@@ -2316,7 +2399,7 @@ private fun OwnKeyScreen(onBack: () -> Unit, onOpenGuide: () -> Unit = {}) {
                 enabled = exaSaved
             )
             Text(
-                "Exa Starter — безкоштовно \$10 на місяць (скидається 1-го числа, не накопичується); цього вистачає на сотні перевірок.",
+                "Exa Starter — \$10 кредитів щомісяця (не накопичуються): це ≈1 400 пошуків auto на місяць (≈45/день).",
                 fontSize = 11.sp,
                 lineHeight = 15.sp,
                 color = p.muted

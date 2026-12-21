@@ -410,24 +410,18 @@ object AiClient {
     }
 
     private fun refreshOpenRouterQuota(providerId: String, baseUrl: String, keys: List<String>) {
-        var used = 0
-        var limit = 0
-        var remaining = 0
-        var any = false
-        keys.forEach { k ->
-            val q = fetchOpenRouterQuota(baseUrl, k)
-            if (q != null) {
-                used += q.used
-                limit += q.limit
-                remaining += q.remaining
-                any = true
-            }
-        }
-        if (any && limit > 0) {
-            SettingsStore.setOwnLiveQuota(
-                providerId, keys.joinToString("|"),
-                OwnQuota(used = used, limit = limit, remaining = remaining)
+        // The free-model counter is shared per OpenRouter account, so identical
+        // counters from several keys of the same account are counted once.
+        val quotas = keys.mapNotNull { fetchOpenRouterQuota(baseUrl, it) }.distinct()
+        if (quotas.isNotEmpty()) {
+            val sum = OwnQuota(
+                used = quotas.sumOf { it.used },
+                limit = quotas.sumOf { it.limit },
+                remaining = quotas.sumOf { it.remaining }
             )
+            if (sum.limit > 0) {
+                SettingsStore.setOwnLiveQuota(providerId, keys.joinToString("|"), sum)
+            }
         }
     }
 
@@ -443,7 +437,7 @@ object AiClient {
             refreshOpenRouterQuota(cfg.id, cfg.baseUrl, keys)
             val q = SettingsStore.ownLiveQuota(cfg.id, keys.joinToString("|"))
             if (q != null) {
-                val keyWord = if (keys.size > 1) " (${keys.size} ключі)" else ""
+                val keyWord = if (keys.size > 1) " (ключів: ${keys.size}; ліміт спільний на акаунт)" else ""
                 return "OpenRouter$keyWord: залишилось ${q.remaining} із ${q.limit} безкоштовних запитів на сьогодні (використано ${q.used})."
             }
             return "Не вдалося отримати залишок від OpenRouter. Перевірте ключі та інтернет."
@@ -454,31 +448,44 @@ object AiClient {
 
     /**
      * "Перевірити ключі" in settings: checks every key added for the selected
-     * provider. First tries the free /models endpoint; some custom APIs have
-     * no /models, so a tiny chat request is sent instead. Never throws.
+     * provider with a format check and a real authenticated API probe. Never throws.
      */
     fun testOwnProvider(cfg: OwnProviderConfig): String {
         if (cfg.model.isBlank()) return "Вкажіть ID моделі"
         val keys = if (cfg.keys.isNotEmpty()) cfg.keys else listOf(cfg.key)
-        val usable = keys.filter { it.isNotBlank() }
-        if (usable.isEmpty()) return "Спочатку вставте API-ключ"
+        val usable = keys.map { it.trim() }.filter { it.isNotBlank() }
+        if (usable.isEmpty()) return "Вставте API-ключ"
         if (usable.size == 1) {
-            return testOwnKey(cfg.copy(key = usable.first(), keys = listOf(usable.first())))
+            return validateOwnKey(cfg.copy(key = usable.first(), keys = listOf(usable.first()))).message
         }
         return usable.mapIndexed { idx, k ->
-            val one = testOwnKey(cfg.copy(key = k, keys = listOf(k)))
-            "Ключ ${idx + 1}: $one"
+            val one = validateOwnKey(cfg.copy(key = k, keys = listOf(k)))
+            "Ключ ${idx + 1}: ${one.message}"
         }.joinToString("\n")
     }
 
-    private fun testOwnKey(cfg: OwnProviderConfig): String {
-        if (cfg.key.isBlank()) return "Спочатку вставте API-ключ"
-        if (cfg.model.isBlank()) return "Вкажіть ID моделі"
+    /**
+     * Real key validation: first checks the provider-specific key format, then
+     * makes an authenticated probe request to the provider API (and a tiny chat
+     * request for custom/unknown endpoints). An invalid key is rejected before
+     * it can be saved.
+     */
+    fun validateOwnKey(cfg: OwnProviderConfig): KeyCheckResult {
+        val key = cfg.key.trim()
+        OwnProviders.keyFormatError(cfg.id, key)?.let { return KeyCheckResult(false, it) }
+        if (cfg.model.isBlank()) return KeyCheckResult(false, "Вкажіть ID моделі")
+        val base = cfg.baseUrl.trim().trimEnd('/')
+        if (!base.startsWith("https://")) {
+            return KeyCheckResult(false, "Адреса API має починатися з https://")
+        }
+        val host = try { java.net.URI(base).host.orEmpty() } catch (_: Exception) { "" }
+        val openRouter = host.contains("openrouter.ai")
+        // OpenRouter's public /models ignores auth, so probe the authenticated /key endpoint.
+        val probeUrl = if (openRouter) "$base/key" else "$base/models"
         return try {
-            val url = cfg.baseUrl.trimEnd('/') + "/models"
             val request = Request.Builder()
-                .url(url)
-                .header("Authorization", "Bearer ${cfg.key}")
+                .url(probeUrl)
+                .header("Authorization", "Bearer $key")
                 .header("User-Agent", userAgent())
                 .get()
                 .build()
@@ -486,68 +493,112 @@ object AiClient {
                 val text = response.body?.string().orEmpty()
                 when {
                     response.isSuccessful -> {
-                        val ids = try {
-                            val data = JSONObject(text).optJSONArray("data")
-                            buildList {
-                                for (i in 0 until (data?.length() ?: 0)) {
-                                    val id = data?.optJSONObject(i)?.optString("id", "").orEmpty()
-                                    if (id.isNotBlank()) add(id.removePrefix("models/"))
-                                }
+                        if (openRouter) {
+                            checkOpenRouterModel(cfg, base)
+                        } else {
+                            val ids = parseModelIds(text)
+                            when {
+                                ids.isEmpty() -> pingOwnChat(cfg)
+                                ids.any { it == cfg.model || it.endsWith("/" + cfg.model) } ->
+                                    KeyCheckResult(true, "Ключ працює · модель доступна")
+                                OwnProviders.isCustom(cfg.id) -> pingOwnChat(cfg)
+                                else -> KeyCheckResult(
+                                    false,
+                                    "Модель «${cfg.model}» недоступна для цього ключа. Виберіть іншу модель або перевірте ID."
+                                )
                             }
-                        } catch (_: Exception) {
-                            emptyList()
-                        }
-                        when {
-                            ids.isEmpty() -> "Ключ працює"
-                            ids.any { it == cfg.model || it.endsWith("/" + cfg.model) } ->
-                                "Ключ працює · модель доступна"
-                            else -> "Ключ працює, але модель «${cfg.model}» не знайдена у списку"
                         }
                     }
                     response.code == 401 || response.code == 403 ->
-                        "Ключ не підходить (${response.code})"
+                        KeyCheckResult(false, "Ключ не підходить (${response.code}). Перевірте ключ і спробуйте ще раз.")
                     response.code == 400 ->
-                        "Ключ не підходить або запит відхилено (400)"
-                    response.code == 429 -> "Ключ працює, але ліміт зараз вичерпано"
+                        KeyCheckResult(false, "Ключ не підходить або запит відхилено (400). Перевірте ключ.")
+                    response.code == 429 ->
+                        KeyCheckResult(false, "Ліміт запитів провайдера вичерпано. Спробуйте перевірити ключ пізніше.")
                     response.code == 404 || response.code == 405 ->
-                        // Custom OpenAI-compatible APIs often have no /models.
-                        pingOwnChat(cfg)
-                    else -> "Провайдер відповів кодом ${response.code}"
+                        if (OwnProviders.isCustom(cfg.id)) {
+                            pingOwnChat(cfg)
+                        } else {
+                            KeyCheckResult(false, "Провайдер не знайшов API (${response.code}). Перевірте адресу API.")
+                        }
+                    else -> KeyCheckResult(
+                        false,
+                        "Провайдер відповів кодом ${response.code}. Перевірте ключ і спробуйте ще раз."
+                    )
                 }
             }
         } catch (_: Exception) {
-            "Немає з'єднання з провайдером. Перевірте інтернет і адресу API."
+            KeyCheckResult(false, "Немає з'єднання з провайдером. Перевірте інтернет і спробуйте ще раз.")
         }
     }
 
-    /** Tiny real request used only by "Перевірити ключ" when /models is absent. */
-    private fun pingOwnChat(cfg: OwnProviderConfig): String {
+    private fun parseModelIds(text: String): List<String> = try {
+        val data = JSONObject(text).optJSONArray("data")
+        buildList {
+            for (i in 0 until (data?.length() ?: 0)) {
+                val id = data?.optJSONObject(i)?.optString("id", "").orEmpty()
+                if (id.isNotBlank()) add(id.removePrefix("models/"))
+            }
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    private fun checkOpenRouterModel(cfg: OwnProviderConfig, base: String): KeyCheckResult {
+        return try {
+            val request = Request.Builder()
+                .url("$base/models")
+                .header("Authorization", "Bearer ${cfg.key.trim()}")
+                .header("User-Agent", userAgent())
+                .get()
+                .build()
+            ownHttp.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return KeyCheckResult(false, "Не вдалося перевірити модель OpenRouter (${response.code}). Спробуйте пізніше.")
+                }
+                val ids = parseModelIds(response.body?.string().orEmpty())
+                if (ids.any { it == cfg.model || it.endsWith("/" + cfg.model) }) {
+                    KeyCheckResult(true, "Ключ працює · модель доступна")
+                } else {
+                    KeyCheckResult(
+                        false,
+                        "Модель «${cfg.model}» недоступна для цього ключа. Виберіть іншу модель або перевірте ID."
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            KeyCheckResult(false, "Немає з'єднання з провайдером. Перевірте інтернет і спробуйте ще раз.")
+        }
+    }
+
+    /** Tiny real authenticated chat request for custom APIs / endpoints without a model list. */
+    private fun pingOwnChat(cfg: OwnProviderConfig): KeyCheckResult {
         return try {
             val body = JSONObject()
                 .put("model", cfg.model)
                 .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "ping")))
-                .put("max_tokens", 8)
+                .put("max_tokens", 16)
                 .put("stream", false)
             val request = Request.Builder()
                 .url(cfg.baseUrl.trimEnd('/') + "/chat/completions")
                 .header("Content-Type", "application/json")
-                .header("Authorization", "Bearer ${cfg.key}")
+                .header("Authorization", "Bearer ${cfg.key.trim()}")
                 .header("User-Agent", userAgent())
                 .post(body.toString().toRequestBody(jsonMedia))
                 .build()
             ownHttp.newCall(request).execute().use { response ->
                 response.body?.string()
                 when (response.code) {
-                    in 200..299 -> "Ключ працює · модель відповідає"
-                    401, 403 -> "Ключ не підходить (${response.code})"
-                    402 -> "Ключ прийнято, але на балансі немає коштів"
-                    404 -> "Модель не знайдена. Перевірте ID моделі."
-                    429 -> "Ключ працює, але ліміт зараз вичерпано"
-                    else -> "Провайдер відповів кодом ${response.code}"
+                    in 200..299 -> KeyCheckResult(true, "Ключ працює · модель відповідає")
+                    401, 403 -> KeyCheckResult(false, "Ключ не підходить (${response.code}). Перевірте ключ і спробуйте ще раз.")
+                    402 -> KeyCheckResult(false, "Ключ прийнято, але на балансі провайдера немає коштів.")
+                    404 -> KeyCheckResult(false, "Модель «${cfg.model}» не знайдена. Перевірте ID моделі.")
+                    429 -> KeyCheckResult(false, "Ліміт запитів провайдера вичерпано. Спробуйте перевірити ключ пізніше.")
+                    else -> KeyCheckResult(false, "Провайдер відхилив пробний запит (${response.code}). Перевірте ключ і модель.")
                 }
             }
         } catch (_: Exception) {
-            "Немає з'єднання з провайдером. Перевірте інтернет і адресу API."
+            KeyCheckResult(false, "Немає з'єднання з провайдером. Перевірте інтернет і спробуйте ще раз.")
         }
     }
 

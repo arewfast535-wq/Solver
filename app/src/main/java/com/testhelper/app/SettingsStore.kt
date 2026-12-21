@@ -99,7 +99,12 @@ object SettingsStore {
         // shows onboarding again.
         if (!prefsCache.contains(OnboardingState.PREF_KEY)) {
             val existingUser = OnboardingState.looksLikeExistingInstall(prefsCache.all.keys)
-            prefsCache.edit().putBoolean(OnboardingState.PREF_KEY, existingUser).apply()
+            val edit = prefsCache.edit().putBoolean(OnboardingState.PREF_KEY, existingUser)
+            if (!existingUser && !prefsCache.contains("theme_mode")) {
+                // New users start in the dark theme; existing installs keep their saved choice.
+                edit.putString("theme_mode", "dark").putBoolean("theme_dark", true)
+            }
+            edit.apply()
         }
         // The purple redesign keeps the classic light/dark/system themes;
         // map values from removed experimental theme options back safely.

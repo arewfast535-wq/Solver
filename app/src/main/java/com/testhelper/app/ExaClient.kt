@@ -30,6 +30,57 @@ object ExaClient {
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
+    private val uuidKeyRegex = Regex(
+        "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    )
+    private val tokenKeyRegex = Regex("^(exa_[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{32,})$")
+
+    /** Cheap client-side format check before making a real probe request. */
+    fun keyFormatError(raw: String): String? {
+        val k = raw.trim()
+        if (k.isEmpty()) return "Вставте ключ Exa"
+        if (k.any { it.isWhitespace() }) return "Ключ Exa не має містити пробілів або переносів."
+        if (!uuidKeyRegex.matches(k) && !tokenKeyRegex.matches(k)) {
+            return "Ключ Exa виглядає некоректно. Скопіюйте повний ключ із dashboard.exa.ai/api-keys."
+        }
+        return null
+    }
+
+    /** Real validation: format check + one tiny Search request to api.exa.ai. */
+    fun validateKey(rawKey: String): KeyCheckResult {
+        val k = rawKey.trim()
+        keyFormatError(k)?.let { return KeyCheckResult(false, it) }
+        return try {
+            val body = JSONObject()
+                .put("query", "Solver API key check")
+                .put("type", "auto")
+                .put("numResults", 1)
+            val request = Request.Builder()
+                .url(SEARCH_URL)
+                .header("x-api-key", k)
+                .header("Content-Type", "application/json")
+                .header("User-Agent", "Solver/${BuildConfig.VERSION_NAME} (Android)")
+                .post(body.toString().toRequestBody(jsonMedia))
+                .build()
+            http.newCall(request).execute().use { response ->
+                response.body?.string()
+                when (response.code) {
+                    in 200..299 -> KeyCheckResult(true, "Ключ Exa працює")
+                    401, 403 -> KeyCheckResult(
+                        false,
+                        "Ключ Exa не підходить (${response.code}). Перевірте, чи правильно скопійовано ключ."
+                    )
+                    402 -> KeyCheckResult(false, "Ключ Exa прийнято, але на балансі Exa немає коштів.")
+                    429 -> KeyCheckResult(false, "Ліміт Exa зараз вичерпано. Спробуйте перевірити ключ пізніше.")
+                    400 -> KeyCheckResult(false, "Ключ Exa не підходить або запит відхилено (400).")
+                    else -> KeyCheckResult(false, "Сервіс Exa відповів кодом ${response.code}. Спробуйте пізніше.")
+                }
+            }
+        } catch (_: Exception) {
+            KeyCheckResult(false, "Немає з'єднання з Exa. Перевірте інтернет і спробуйте ще раз.")
+        }
+    }
+
     /** Builds a self-contained search query from the recognised question and options. */
     fun buildQuery(question: String, options: List<String> = emptyList()): String {
         val q = question.replace(Regex("\\s+"), " ").trim()

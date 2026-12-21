@@ -243,6 +243,8 @@ internal fun OnboardingScreen(
     var exaInput by remember { mutableStateOf("") }
     var showExaKey by remember { mutableStateOf(false) }
     var exaSaved by remember { mutableStateOf(SettingsStore.hasExaKey()) }
+    var exaChecking by remember { mutableStateOf(false) }
+    var exaMessage by remember { mutableStateOf("") }
 
     val busy = checking || promoBusy
     val preset = OwnProviders.byId(provider)
@@ -320,30 +322,87 @@ internal fun OnboardingScreen(
             redeemPromo(newKey)
             return
         }
-        val added = SettingsStore.addOwnKeys(provider, newKey)
-        keys = SettingsStore.ownKeys(provider)
-        newKey = ""
-        checkMessage = if (added > 0) "Додано ключів: $added" else "Не додано: ключ уже є або закороткий (мінімум 8 символів)"
-        if (added > 0) {
-            val cfg = SettingsStore.ownProviderConfig()
-            if (cfg != null) {
-                checking = true
-                scope.launch {
-                    val result = withContext(Dispatchers.IO) { AiClient.testOwnProvider(cfg) }
-                    checkMessage = result
-                    checking = false
+        if (checking || promoBusy) return
+        val parts = newKey.split('\n', ',', ';').map { it.trim() }.filter { it.isNotBlank() }
+        if (parts.isEmpty()) {
+            checkMessage = "Вставте API-ключ"
+            return
+        }
+        val formatError = parts.firstNotNullOfOrNull { OwnProviders.keyFormatError(provider, it) }
+        if (formatError != null) {
+            checkMessage = formatError
+            return
+        }
+        if (model.isBlank()) {
+            checkMessage = "Вкажіть ID моделі"
+            return
+        }
+        val baseUrl = if (custom) OwnProviders.normalizeCustomBaseUrl(base) else preset.baseUrl
+        if (!baseUrl.startsWith("https://")) {
+            checkMessage = "Адреса API має починатися з https://"
+            return
+        }
+        checking = true
+        checkMessage = ""
+        scope.launch {
+            val results = withContext(Dispatchers.IO) {
+                parts.map { candidate ->
+                    val cfg = OwnProviderConfig(
+                        id = preset.id,
+                        label = preset.label,
+                        baseUrl = baseUrl,
+                        model = model.trim(),
+                        key = candidate,
+                        providerCode = preset.providerCode,
+                        keys = listOf(candidate)
+                    )
+                    candidate to AiClient.validateOwnKey(cfg)
                 }
+            }
+            checking = false
+            val valid = results.filter { it.second.ok }.map { it.first }
+            val invalid = results.filter { !it.second.ok }.map { it.second.message }
+            if (valid.isNotEmpty()) {
+                val added = SettingsStore.addOwnKeys(provider, valid.joinToString("\n"))
+                keys = SettingsStore.ownKeys(provider)
+                newKey = ""
+                lastAutoPromo = ""
+                checkMessage = when {
+                    invalid.isNotEmpty() -> "Додано ключів: $added. Відхилено: ${invalid.first()}"
+                    added > 0 && valid.size > 1 -> "Ключ працює · модель доступна · додано ключів: $added"
+                    added > 0 -> "Ключ працює · модель доступна"
+                    else -> "Ключ працює · модель доступна · уже доданий"
+                }
+            } else {
+                checkMessage = invalid.firstOrNull() ?: "Ключ не підходить"
             }
         }
     }
 
-    fun saveExa() {
+    fun submitExa(onSuccess: (() -> Unit)? = null) {
+        if (exaChecking) return
         val key = exaInput.trim()
-        if (key.isBlank()) return
-        SettingsStore.exaKey = key
-        SettingsStore.exaAutoVerify = true
-        exaSaved = SettingsStore.hasExaKey()
-        exaInput = ""
+        val formatError = ExaClient.keyFormatError(key)
+        if (formatError != null) {
+            exaMessage = formatError
+            return
+        }
+        exaChecking = true
+        exaMessage = ""
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { ExaClient.validateKey(key) }
+            exaChecking = false
+            if (res.ok) {
+                SettingsStore.exaKey = key
+                SettingsStore.exaAutoVerify = true
+                exaSaved = SettingsStore.hasExaKey()
+                exaInput = ""
+                exaMessage = ""
+                onSuccess?.invoke()
+            } else {
+                exaMessage = res.message
+            }
+        }
     }
 
     BackHandler(enabled = step > 0) {
@@ -622,7 +681,10 @@ internal fun OnboardingScreen(
                                 } else {
                                     AppTextField(
                                         value = exaInput,
-                                        onValueChange = { exaInput = it },
+                                        onValueChange = {
+                                            exaInput = it
+                                            exaMessage = ""
+                                        },
                                         label = "Ключ Exa",
                                         placeholder = "Вставте ключ Exa",
                                         visualTransformation = if (showExaKey) VisualTransformation.None else PasswordVisualTransformation(),
@@ -642,7 +704,16 @@ internal fun OnboardingScreen(
                                             }
                                         })
                                     }
-                                    PrimaryButton("Підключити Exa", onClick = { saveExa() }, enabled = exaInput.isNotBlank())
+                                    PrimaryButton(
+                                        text = if (exaChecking) "Перевіряю…" else "Підключити Exa",
+                                        onClick = { submitExa() },
+                                        enabled = exaInput.isNotBlank() && !exaChecking
+                                    )
+                                    if (exaChecking) {
+                                        OnboardingStatusText("Перевіряю ключ Exa…", ok = false, muted = true)
+                                    } else if (exaMessage.isNotBlank()) {
+                                        OnboardingStatusText(exaMessage, ok = false)
+                                    }
                                 }
                             }
                             Text("Можна пропустити й додати пізніше.", fontSize = 12.sp, color = p.muted)
@@ -744,10 +815,18 @@ internal fun OnboardingScreen(
             when (step) {
                 0 -> PrimaryButton("Продовжити", { step = 1 })
                 1, 2, 3, 4 -> PrimaryButton(
-                    text = if (stepHasInput) "Далі" else "Пропустити",
+                    text = when {
+                        step == 2 && exaChecking -> "Перевіряю…"
+                        stepHasInput -> "Далі"
+                        else -> "Пропустити"
+                    },
+                    enabled = !(step == 2 && exaChecking),
                     onClick = {
-                        if (step == 2 && !exaSaved && exaInput.isNotBlank()) saveExa()
-                        step += 1
+                        if (step == 2 && !exaSaved && exaInput.isNotBlank()) {
+                            submitExa { step += 1 }
+                        } else {
+                            step += 1
+                        }
                     }
                 )
                 else -> {
