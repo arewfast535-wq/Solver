@@ -127,7 +127,9 @@ fun UpdateDialog(
                 if (current is InstallState.NeedPermission &&
                     UpdateInstaller.canInstallPackages(context)
                 ) {
-                    state = InstallState.Ready(current.file)
+                    // The system Settings screen just granted "Install unknown
+                    // apps": continue straight to the system installer.
+                    startInstall(current.file)
                 }
             }
         }
@@ -211,8 +213,9 @@ fun UpdateDialog(
                     is InstallState.NeedPermission -> {
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            "Дозвольте встановлення з цього джерела в налаштуваннях, " +
-                                "поверніться й натисніть «Встановити».",
+                            "Увімкніть перемикач «Дозволити встановлення з цього джерела» " +
+                                "для Solver у Налаштуваннях. Після повернення встановлення " +
+                                "продовжиться автоматично.",
                             fontSize = 12.5.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -246,7 +249,9 @@ fun UpdateDialog(
                     TextButton(onClick = { startInstall(current.file) }) { Text("Встановити") }
                 }
                 is InstallState.NeedPermission -> {
-                    TextButton(onClick = { startInstall(current.file) }) { Text("Встановити") }
+                    TextButton(
+                        onClick = { UpdateInstaller.openInstallPermissionSettings(context) }
+                    ) { Text("Відкрити налаштування") }
                 }
                 is InstallState.Error -> {
                     val canRetryInstall = current.retry == UpdateInstaller.RetryAction.Install &&

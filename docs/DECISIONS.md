@@ -12,6 +12,13 @@
 - **Де:** `шлях/до/файлу` (коміт, якщо відомий)
 ```
 
+### 2026-12-21 — Зникнення іконки після оновлення з 2.1.4: стандартний launcher у MainActivity
+
+- **Що:** у `AndroidManifest.xml` прибрано всі `activity-alias` і зроблено `MainActivity` єдиною launcher-активністю (`exported="true"`, `MAIN`/`LAUNCHER`, іконка `ic_launcher_dark`) — як у звичайному Android-застосунку. У `UpdateDialog` після повернення з системних Налаштувань, коли дозвіл «Встановлення невідомих програм» увімкнено, системний інсталятор відкривається автоматично; кнопка в стані очікування дозволу тепер «Відкрити налаштування», а текст пояснює перемикач.
+- **Чому:** у 2.1.4 працював вибір іконки через `PackageManager.setComponentEnabledSetting` для `.IconDark/.IconCoral/.IconBlue/.IconGreen/.IconViolet/.IconWhite`: обраній іконці ставився `ENABLED`, а `.IconDark` — `DISABLED`. Цей стан зберігається в Android між оновленнями. У 2.2.0 після видалення пікера було прибрано 5 аліасів, залишивши лише `.IconDark`; у користувачів, які раніше вибирали іншу іконку, обраний аліас зникав, а `.IconDark` лишався вимкненим → іконка застосунку зникала з лаунчера («застосунок сам пропадає»), хоча дані й сам застосунок були на місці. `MainActivity` ніколи не вимикалась, тож launcher-фільтр на ній гарантує іконку після будь-якого оновлення. Додатковий фікс `UpdateDialog` прибирає потребу тиснути «Встановити» вдруге після дозволу.
+- **Де:** `app/src/main/AndroidManifest.xml`, `app/src/main/java/com/testhelper/app/UpdateDialog.kt`, `AGENTS.md`, `docs/STATE.md`.
+- **Перевірено:** `.\gradlew.bat assemblePublic testPublicUnitTest` — **BUILD SUCCESSFUL**; `aapt2` бачить `MainActivity` з `MAIN/LAUNCHER`, без жодного `activity-alias`; `Solver.apk` 2.2.0 (15) перезібрано, SHA-256 `af8c128c…36ac`, підпис legacy `bd2bc377…`; GitHub release `v2.2.0` оновлено тим самим APK (заголовок/ноти без змін). D1-частина деплою (normal `stats-worker`, `/admin` release) досі чекає 02:00 Київ.
+
 ### 2026-12-21 — Валідація ключів без клієнтської перевірки формату
 
 - **Що:** прибрано `OwnProviders.keyFormatError` і `ExaClient.keyFormatError` та всі передперевірки формату в `AiClient.validateOwnKey`, `Onboarding.kt` (крок ключа/Exa) і `MainActivity.kt` (`OwnKeyScreen`). Порожнє поле й далі відхиляється локально («Вставте API-ключ»/«Вставте ключ Exa»); для будь-якого непорожнього ключа одразу йде реальний автентифікований запит до API провайдера/Exa, і саме відповідь сервера вирішує, чи ключ робочий. `KeyValidationTest` оновлено (перевірка порожніх ключів + ліміти).

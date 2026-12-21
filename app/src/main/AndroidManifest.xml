@@ -20,30 +20,22 @@
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="false">
 
-        <!-- MainActivity is started through the launcher alias below or by
-             in-app intents (notification, quick-settings tile, etc.), never
-             directly by other apps. -->
+        <!-- Single standard launcher entry. Older versions switched between
+             launcher activity-aliases (IconDark/IconCoral/…) via PackageManager;
+             that persisted component state could hide the icon after an update
+             once those aliases were removed. MainActivity itself has no such
+             state, so the launcher icon is always present on update/install. -->
         <activity
             android:name=".MainActivity"
-            android:exported="false"
-            android:configChanges="orientation|screenSize|keyboardHidden" />
-
-        <!-- Single launcher entry (dark app icon). The old icon picker was
-             removed from the app, so the other five launcher aliases are gone;
-             keeping this alias preserves the existing launcher component. -->
-        <activity-alias
-            android:name=".IconDark"
-            android:enabled="true"
             android:exported="true"
             android:icon="@mipmap/ic_launcher_dark"
-            android:label="@string/app_name"
             android:roundIcon="@mipmap/ic_launcher_dark_round"
-            android:targetActivity=".MainActivity">
+            android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity-alias>
+        </activity>
 
         <!-- In-app updates: the downloaded APK lives in filesDir/updates and is
              shared with the system installer through this content URI. -->
