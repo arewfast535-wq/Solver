@@ -574,14 +574,14 @@ object SettingsStore {
             recordSettingChange("answer_hold_sec", value.toString())
         }
 
-    /** "light", "dark" or "system" (migrates from the old boolean toggle). */
+    /** "system", "light", "paper", "graphite", "dark" or "amoled" (migrates from the old boolean toggle). */
     var themeMode: String
         get() = prefsCache.getString("theme_mode", null)
             ?: if (prefsCache.getBoolean("theme_dark", false)) "dark" else "light"
         set(value) {
             prefsCache.edit()
                 .putString("theme_mode", value)
-                .putBoolean("theme_dark", value == "dark")
+                .putBoolean("theme_dark", value == "dark" || value == "amoled")
                 .apply()
             recordSettingChange("theme_mode", value)
         }

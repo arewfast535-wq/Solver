@@ -34,7 +34,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -114,35 +113,17 @@ private fun batteryExplanation(isXiaomi: Boolean, isSamsung: Boolean): String = 
 }
 
 @Composable
-private fun WelcomeFeature(icon: ImageVector, text: String) {
-    val p = LocalPalette.current
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(
-            Modifier
-                .size(34.dp)
-                .clip(RoundedCornerShape(11.dp))
-                .background(p.accentSoft),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(icon, contentDescription = null, tint = p.accent, modifier = Modifier.size(17.dp))
-        }
-        Spacer(Modifier.width(12.dp))
-        Text(text, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.ink)
-    }
-}
-
-@Composable
 private fun StepHeroIcon(icon: ImageVector) {
     val p = LocalPalette.current
     Box(
         Modifier
-            .size(68.dp)
-            .clip(RoundedCornerShape(22.dp))
-            .background(Brush.linearGradient(listOf(p.accentSoft2, p.accentSoft)))
-            .border(1.dp, p.stroke, RoundedCornerShape(22.dp)),
+            .size(64.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(p.accentSoft)
+            .border(1.dp, p.accent.copy(alpha = 0.16f), RoundedCornerShape(20.dp)),
         contentAlignment = Alignment.Center
     ) {
-        Icon(icon, contentDescription = null, tint = p.accent, modifier = Modifier.size(30.dp))
+        Icon(icon, contentDescription = null, tint = p.accent, modifier = Modifier.size(28.dp))
     }
 }
 
@@ -237,6 +218,7 @@ internal fun OnboardingScreen(
     isSamsung: Boolean,
     onOpenOverlay: () -> Unit,
     onBatteryClick: () -> Unit,
+    onOpenGuide: () -> Unit = {},
     onFinish: () -> Unit,
     onOpenKeySettings: () -> Unit,
     onStartAssistant: () -> Unit
@@ -441,18 +423,18 @@ internal fun OnboardingScreen(
                     when (currentStep) {
                         0 -> {
                             Column(
-                                Modifier.fillMaxWidth().padding(top = 42.dp),
+                                Modifier.fillMaxWidth().padding(top = 96.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                verticalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Box(
                                         Modifier
-                                            .size(132.dp)
+                                            .size(120.dp)
                                             .background(
                                                 Brush.radialGradient(
                                                     listOf(
-                                                        p.accent.copy(alpha = if (p.isDark) 0.32f else 0.22f),
+                                                        p.accent.copy(alpha = if (p.isDark) 0.16f else 0.10f),
                                                         Color.Transparent
                                                     )
                                                 ),
@@ -461,19 +443,15 @@ internal fun OnboardingScreen(
                                     )
                                     LogoBox(84)
                                 }
-                                Spacer(Modifier.height(4.dp))
+                                Spacer(Modifier.height(2.dp))
                                 Text("Solver", fontSize = 34.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
                                 Text(
-                                    "Відповіді на тести з екрана.",
+                                    "Зараз потрібно пройти\nшвидке налаштування.",
                                     fontSize = 15.sp,
+                                    lineHeight = 21.sp,
                                     color = p.muted,
                                     textAlign = TextAlign.Center
                                 )
-                            }
-                            AppCard(padding = 16.dp, spacing = 15.dp) {
-                                WelcomeFeature(Icons.Filled.PlayArrow, "Кнопка поверх тесту")
-                                WelcomeFeature(Icons.Filled.Star, "Відповідь за секунди")
-                                WelcomeFeature(Icons.Filled.CheckCircle, "Ключ лише на телефоні")
                             }
                         }
 
@@ -549,13 +527,10 @@ internal fun OnboardingScreen(
                                         if (rowItems.size == 1) Spacer(Modifier.weight(1f))
                                     }
                                 }
+                                Text(providerShortNote(preset.id), fontSize = 12.sp, color = p.muted)
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        providerShortNote(preset.id),
-                                        fontSize = 12.sp,
-                                        color = p.muted,
-                                        modifier = Modifier.weight(1f)
-                                    )
+                                    LinkButton("Як отримати ключ?", onClick = onOpenGuide)
+                                    Spacer(Modifier.weight(1f))
                                     if (preset.keyUrl.isNotBlank()) {
                                         LinkButton("Отримати ключ", onClick = {
                                             runCatching {
@@ -720,20 +695,13 @@ internal fun OnboardingScreen(
                             ) {
                                 Box(
                                     Modifier
-                                        .size(72.dp)
+                                        .size(68.dp)
                                         .clip(CircleShape)
-                                        .background(
-                                            Brush.linearGradient(
-                                                listOf(
-                                                    p.success.copy(alpha = 0.20f),
-                                                    p.accent.copy(alpha = 0.16f)
-                                                )
-                                            )
-                                        )
-                                        .border(1.dp, p.stroke, CircleShape),
+                                        .background(p.successSoft)
+                                        .border(1.dp, p.success.copy(alpha = 0.20f), CircleShape),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text("✓", fontSize = 30.sp, fontWeight = FontWeight.ExtraBold, color = p.success)
+                                    Text("✓", fontSize = 28.sp, fontWeight = FontWeight.ExtraBold, color = p.success)
                                 }
                                 Spacer(Modifier.height(4.dp))
                                 Text("Готово", fontSize = 26.sp, fontWeight = FontWeight.ExtraBold, color = p.ink)
@@ -781,7 +749,7 @@ internal fun OnboardingScreen(
             }
 
             when (step) {
-                0 -> PrimaryButton("Почати", { step = 1 })
+                0 -> PrimaryButton("Продовжити", { step = 1 })
                 1 -> {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         PrimaryButton("Далі", { step = 2 }, enabled = connected)
