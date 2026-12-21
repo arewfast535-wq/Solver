@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.9.2
+// @version      0.9.3
 // @description  Плаваюча кнопка на сторінці тесту: читає питання і варіанти зі сторінки та показує літеру правильної відповіді. Працює на вашому API-ключі.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -26,7 +26,7 @@
   var SOLVER_TOKEN = '';
   // Має збігатися з @version у шапці: сервер показує цю версію в адмінці й
   // може заблокувати старі скрипти, вимагаючи перевстановити актуальний.
-  var SCRIPT_VERSION = '0.9.2';
+  var SCRIPT_VERSION = '0.9.3';
 
   // Anonymous usage statistics (same dashboard as Android): a random install
   // id kept in localStorage, install/daily-open pings. No question contents
@@ -2563,11 +2563,8 @@
             confidence: typeof ans.confidence === 'number' ? ans.confidence : 0,
             searchUsed: exaUsed,
             keyIndex: lastAnswerViaPremium ? 75 : providerCode(selectedProvider()),
-            question: String(question || '').slice(0, 400),
-            answerText: String(ans.text || '').slice(0, 300),
             answerLetter: String(letter || '').slice(0, 40),
-            optionsCount: optionTexts.length,
-            options: optionTexts
+            optionsCount: optionTexts.length
           });
         } else {
           if (!ghostHideToast()) showToast('Не вдалося отримати відповідь', 4000, true);

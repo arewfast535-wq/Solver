@@ -20,13 +20,17 @@
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="false">
 
+        <!-- MainActivity is started through the launcher alias below or by
+             in-app intents (notification, quick-settings tile, etc.), never
+             directly by other apps. -->
         <activity
             android:name=".MainActivity"
-            android:exported="true"
+            android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden" />
 
-        <!-- Launcher icon variants: exactly one alias is enabled at a time.
-             The enabled alias decides which icon the launcher shows. -->
+        <!-- Single launcher entry (dark app icon). The old icon picker was
+             removed from the app, so the other five launcher aliases are gone;
+             keeping this alias preserves the existing launcher component. -->
         <activity-alias
             android:name=".IconDark"
             android:enabled="true"
@@ -34,71 +38,6 @@
             android:icon="@mipmap/ic_launcher_dark"
             android:label="@string/app_name"
             android:roundIcon="@mipmap/ic_launcher_dark_round"
-            android:targetActivity=".MainActivity">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity-alias>
-        <activity-alias
-            android:name=".IconCoral"
-            android:enabled="false"
-            android:exported="true"
-            android:icon="@mipmap/ic_launcher_coral"
-            android:label="@string/app_name"
-            android:roundIcon="@mipmap/ic_launcher_coral_round"
-            android:targetActivity=".MainActivity">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity-alias>
-        <activity-alias
-            android:name=".IconBlue"
-            android:enabled="false"
-            android:exported="true"
-            android:icon="@mipmap/ic_launcher_blue"
-            android:label="@string/app_name"
-            android:roundIcon="@mipmap/ic_launcher_blue_round"
-            android:targetActivity=".MainActivity">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity-alias>
-        <activity-alias
-            android:name=".IconGreen"
-            android:enabled="false"
-            android:exported="true"
-            android:icon="@mipmap/ic_launcher_green"
-            android:label="@string/app_name"
-            android:roundIcon="@mipmap/ic_launcher_green_round"
-            android:targetActivity=".MainActivity">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity-alias>
-        <activity-alias
-            android:name=".IconViolet"
-            android:enabled="false"
-            android:exported="true"
-            android:icon="@mipmap/ic_launcher_violet"
-            android:label="@string/app_name"
-            android:roundIcon="@mipmap/ic_launcher_violet_round"
-            android:targetActivity=".MainActivity">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity-alias>
-        <activity-alias
-            android:name=".IconWhite"
-            android:enabled="false"
-            android:exported="true"
-            android:icon="@mipmap/ic_launcher_white"
-            android:label="@string/app_name"
-            android:roundIcon="@mipmap/ic_launcher_white_round"
             android:targetActivity=".MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

@@ -25,6 +25,19 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') {
     throw "Version must look like 2.1.1"
 }
 
+$keystoreProps = Join-Path $PSScriptRoot "keystore.properties"
+if (-not (Test-Path -LiteralPath $keystoreProps)) {
+    throw "keystore.properties not found: public APK must be signed with the configured keystore"
+}
+$keystoreText = [System.IO.File]::ReadAllText($keystoreProps)
+if ($keystoreText -notmatch '(?m)^storeFile=(.+)$') {
+    throw "storeFile is missing in keystore.properties"
+}
+$releaseStoreFile = Join-Path $PSScriptRoot $Matches[1].Trim()
+if (-not (Test-Path -LiteralPath $releaseStoreFile)) {
+    throw "Signing keystore not found: $releaseStoreFile"
+}
+
 $gradleFile = Join-Path $PSScriptRoot "app\build.gradle.kts"
 $content = [System.IO.File]::ReadAllText($gradleFile)
 

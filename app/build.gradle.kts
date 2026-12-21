@@ -21,6 +21,33 @@ fun loadEnvFile(): Map<String, String> {
 
 val env = loadEnvFile()
 
+// Sideload signing credentials live in a local, gitignored keystore.properties:
+//   storeFile=keystore/solver-legacy.jks
+//   storePassword=...
+//   keyAlias=androiddebugkey
+//   keyPassword=...
+// Public and release builds use the exact legacy certificate of the already
+// shipped 2.1.4 APK so existing installs can update in place (and because that
+// certificate already passed Play Protect checks that flagged a brand-new
+// release key). Without the file APKs stay unsigned instead of silently
+// falling back to Gradle's per-machine debug keystore.
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { load(it) }
+}
+val releaseStoreFile = keystoreProps.getProperty("storeFile")?.trim().orEmpty()
+val releaseStorePassword = keystoreProps.getProperty("storePassword")?.trim().orEmpty()
+val releaseKeyAlias = keystoreProps.getProperty("keyAlias")?.trim().orEmpty()
+val releaseKeyPassword = keystoreProps.getProperty("keyPassword")?.trim().orEmpty()
+val hasReleaseSigning = releaseStoreFile.isNotBlank() &&
+    releaseStorePassword.isNotBlank() &&
+    releaseKeyAlias.isNotBlank() &&
+    releaseKeyPassword.isNotBlank() &&
+    rootProject.file(releaseStoreFile).isFile
+if (!hasReleaseSigning) {
+    logger.warn("keystore.properties is missing or incomplete: public/release APKs will be unsigned (never debug-signed).")
+}
+
 fun String.asBuildConfigString(): String = "\"" + replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
 android {
@@ -31,8 +58,8 @@ android {
         applicationId = "com.testhelper.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 14
-        versionName = "2.1.4"
+        versionCode = 15
+        versionName = "2.2.0"
 
         buildConfigField("boolean", "VIDEO_SECTION", "true")
         buildConfigField(
@@ -57,16 +84,35 @@ android {
         )
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = rootProject.file(releaseStoreFile)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
+        // Source for the distributed public build. Signed with the configured
+        // legacy/sideload certificate when keystore.properties is present.
+        release {
+            signingConfig = signingConfigs.findByName("release")
+            isMinifyEnabled = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
         // Public download build: no filming section / scripted presets,
-        // signed with the debug key so existing installs can update in place.
-        // R8 + resource shrinking remove dead filming code/presets and make the
-        // APK look like a normal optimized release build, which reduces
-        // heuristic antivirus false positives. Keep resource names/shrinking
-        // tested on an emulator after changing these flags.
+        // signed with the stable sideload certificate, R8 minified +
+        // resource-shrunk like a standard optimized Android release (no custom
+        // obfuscator). Keep the resulting APK smoke-tested after changing these
+        // flags.
         create("public") {
             initWith(getByName("release"))
-            signingConfig = signingConfigs.getByName("debug")
             isDebuggable = false
             isMinifyEnabled = true
             isShrinkResources = true
@@ -75,13 +121,6 @@ android {
                 "proguard-rules.pro"
             )
             buildConfigField("boolean", "VIDEO_SECTION", "false")
-        }
-        release {
-            isMinifyEnabled = false
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
         }
     }
     compileOptions {

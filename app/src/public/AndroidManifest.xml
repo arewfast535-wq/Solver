@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Public builds hide the filming mode, so every service session starts
+         with MediaProjection consent. Drop the specialUse foreground-service
+         permission, type and subtype text that filming mode needs. -->
+    <uses-permission
+        android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"
+        tools:node="remove" />
+
+    <application>
+        <service
+            android:name=".AssistantService"
+            android:foregroundServiceType="mediaProjection"
+            tools:replace="android:foregroundServiceType">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                tools:node="remove" />
+        </service>
+    </application>
+</manifest>

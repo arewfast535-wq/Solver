@@ -9,7 +9,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.text.SimpleDateFormat
@@ -148,17 +147,15 @@ object Telemetry {
         confidence: Double = 0.0,
         searchUsed: Boolean = false,
         scripted: Boolean = false,
-        question: String = "",
-        answerText: String = "",
         tokens: Int = 0,
         promptTokens: Int = 0,
         completionTokens: Int = 0,
         optionsCount: Int = 0,
-        answerLetter: String = "",
-        options: List<String> = emptyList(),
-        explanation: String = ""
+        answerLetter: String = ""
     ) {
         // Backend event for every answer (dashboard aggregates these).
+        // Only counters/metadata are sent: question, option, answer and
+        // explanation texts stay on the device and are never uploaded.
         trackEvent(
             context, "answer_success",
             JSONObject()
@@ -168,11 +165,7 @@ object Telemetry {
                 .put("confidence", confidence)
                 .put("searchUsed", searchUsed)
                 .put("scripted", scripted)
-                .put("question", question.take(400))
-                .put("answerText", answerText.take(300))
                 .put("answerLetter", answerLetter.take(40))
-                .put("options", JSONArray(options.take(12).map { it.take(160) }))
-                .put("explanation", explanation.take(240))
                 .put("tokens", tokens)
                 .put("promptTokens", promptTokens)
                 .put("completionTokens", completionTokens)

@@ -113,6 +113,10 @@ class AssistantService : Service() {
     private var fgType: Int = 0
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         val earlyResultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
         val earlyResultData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
             intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -120,20 +124,22 @@ class AssistantService : Service() {
             @Suppress("DEPRECATION")
             intent?.getParcelableExtra(EXTRA_RESULT_DATA) as? Intent
         }
-        startForegroundWithType(earlyResultData != null && earlyResultCode != 0)
+        val hasProjectionRequest = earlyResultData != null && earlyResultCode != 0
+        if (!BuildConfig.VIDEO_SECTION && capturer == null && !hasProjectionRequest) {
+            // Public builds have no filming mode, so a session without a live
+            // MediaProjection consent (for example a sticky restart) has
+            // nothing to capture. Stop instead of starting a specialUse FGS.
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        startForegroundWithType(hasProjectionRequest)
 
-        when (intent?.action) {
-            ACTION_STOP -> {
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            ACTION_UPDATE_BUBBLE -> {
-                ensureBubble()
-                applyBubbleSize(effectiveBubbleSizeDp())
-                bubbleView?.applyBaseAlpha(effectiveBubbleAlpha())
-                applyBubbleStyle()
-                return START_STICKY
-            }
+        if (intent?.action == ACTION_UPDATE_BUBBLE) {
+            ensureBubble()
+            applyBubbleSize(effectiveBubbleSizeDp())
+            bubbleView?.applyBaseAlpha(effectiveBubbleAlpha())
+            applyBubbleStyle()
+            return if (BuildConfig.VIDEO_SECTION) START_STICKY else START_NOT_STICKY
         }
 
         if (GateChecker.cachedBlocked(this)) {
@@ -178,7 +184,7 @@ class AssistantService : Service() {
         }
 
         ensureBubble()
-        return START_STICKY
+        return if (BuildConfig.VIDEO_SECTION) START_STICKY else START_NOT_STICKY
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -255,12 +261,13 @@ class AssistantService : Service() {
         if (Build.VERSION.SDK_INT >= 29) {
             // Android 14+ validates the mediaProjection FGS type: without an
             // active screen-capture consent it throws SecurityException
-            // (filming mode starts with no capture intent at all). Filming
-            // therefore uses the specialUse type; a session that already
-            // holds a projection keeps mediaProjection for its lifetime.
+            // (filming mode in video builds starts with no capture intent at
+            // all). Filming therefore uses the specialUse type; a session that
+            // already holds a projection keeps mediaProjection for its lifetime.
             val desiredType = when {
                 fgType != 0 -> fgType
-                !hasProjection && capturer == null && Build.VERSION.SDK_INT >= 34 ->
+                BuildConfig.VIDEO_SECTION && !hasProjection && capturer == null &&
+                    Build.VERSION.SDK_INT >= 34 ->
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
                 else -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             }
@@ -638,8 +645,6 @@ class AssistantService : Service() {
                     mode = "VIDEO",
                     durationMs = System.currentTimeMillis() - startedMs,
                     confidence = vRes.confidence,
-                    question = vRes.question,
-                    answerText = display,
                     optionsCount = 1,
                     answerLetter = vRes.letter
                 )
@@ -668,15 +673,11 @@ class AssistantService : Service() {
                         mode = "FAST",
                         durationMs = System.currentTimeMillis() - startedMs,
                         confidence = fb.confidence,
-                        question = fb.question,
-                        answerText = disp,
                         tokens = AiClient.lastTotalTokens,
                         promptTokens = AiClient.lastPromptTokens,
                         completionTokens = AiClient.lastCompletionTokens,
                         optionsCount = if (fb.options.isNotEmpty()) fb.options.size else fb.answers.size,
-                        answerLetter = fb.answers.joinToString(", ") { it.letter },
-                        options = fb.options,
-                        explanation = fb.explanation
+                        answerLetter = fb.answers.joinToString(", ") { it.letter }
                     )
                     if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(35)
                 } else {
@@ -728,7 +729,7 @@ class AssistantService : Service() {
                         Telemetry.trackAnswer(
                             this@AssistantService, -1,
                             mode = "VIDEO_SCRIPT", scripted = true,
-                            answerText = preset?.text ?: letter
+                            answerLetter = letter
                         )
                         if (SettingsStore.vibration && !SettingsStore.stealthMode) vibrate(35)
                     } else {
@@ -961,15 +962,11 @@ class AssistantService : Service() {
                         durationMs = System.currentTimeMillis() - startedMs,
                         confidence = result.confidence,
                         searchUsed = exaVerified,
-                        question = result.question,
-                        answerText = result.answers.joinToString(" • ") { it.text },
                         tokens = AiClient.lastTotalTokens,
                         promptTokens = AiClient.lastPromptTokens,
                         completionTokens = AiClient.lastCompletionTokens,
                         optionsCount = if (result.options.isNotEmpty()) result.options.size else result.answers.size,
-                        answerLetter = result.answers.joinToString(", ") { it.letter },
-                        options = result.options,
-                        explanation = result.explanation
+                        answerLetter = result.answers.joinToString(", ") { it.letter }
                     )
                 }
                 showResultCard(result, verified = exaVerified)

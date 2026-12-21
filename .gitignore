@@ -1,4 +1,9 @@
 .env
+# Release signing credentials and keystore (local only, never commit)
+keystore.properties
+keystore/
+*.jks
+*.keystore
 API.txt
 API Key.txt
 For models.txt

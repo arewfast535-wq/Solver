@@ -75,6 +75,9 @@ object UpdateInstaller {
         if (url.isBlank()) {
             return Result.Failed("Немає посилання на APK. Відкрийте Telegram-канал.")
         }
+        if (!url.trim().startsWith("https://", ignoreCase = true)) {
+            return Result.Failed("Посилання на оновлення має бути HTTPS. Відкрийте Telegram-канал.")
+        }
         val dir = File(context.filesDir, UPDATE_DIR).apply { mkdirs() }
         dir.listFiles()?.forEach { runCatching { it.delete() } }
         val part = File(dir, "solver-update.apk.part")
@@ -84,7 +87,7 @@ object UpdateInstaller {
         var call: Call? = null
         return try {
             val request = Request.Builder()
-                .url(url)
+                .url(url.trim())
                 .header("User-Agent", "Solver/${BuildConfig.VERSION_NAME} (Android)")
                 .build()
             call = http.newCall(request)

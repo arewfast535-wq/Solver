@@ -173,6 +173,21 @@ function eventBaseBinds(e) {
     e.completion_tokens || 0, e.options_count || 0
   ];
 }
+function eventDedupeKey(e) {
+  return [e.install_id, e.event, e.ts, e.question || '', e.answer_text || '',
+    e.setting_key || '', e.setting_value || '', e.duration_ms || 0, e.tokens || 0].join('\u0001');
+}
+function dedupeEventBatch(items) {
+  const seen = new Set();
+  const out = [];
+  for (const e of items) {
+    const k = eventDedupeKey(e);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(e);
+  }
+  return out;
+}
 function eventStatements(env, items, legacy) {
   const marks = legacy ? '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)' : '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)';
   const colList = legacy ? EVENT_LEGACY_COLUMNS : EVENT_COLUMNS;
@@ -227,7 +242,9 @@ function flushEventQueue(env) {
     while (eventQueue.length || eventFlushState.dirty) {
       eventFlushState.dirty = false;
       if (!eventQueue.length) break;
-      const items = eventQueue.splice(0, Math.min(eventQueue.length, EVENT_BATCH_MAX));
+      const rawItems = eventQueue.splice(0, Math.min(eventQueue.length, EVENT_BATCH_MAX));
+      const items = dedupeEventBatch(rawItems);
+      if (!items.length) continue;
       let ok = false;
       try {
         const stmts = eventStatements(env, items, false);
@@ -1931,16 +1948,29 @@ const INTERNAL_LIKE_PATTERNS = [
 function isInternalDevice(manufacturer, model) {
   return INTERNAL_DEVICE_RE.test(String(manufacturer || '') + ' ' + String(model || ''));
 }
+// Placeholder ids are not real devices: the iOS userscript falls back to
+// 'ios-unknown' when localStorage is unavailable, and a few clients send an
+// empty/undefined id. Counting them as one user inflates every user metric.
+const PLACEHOLDER_INSTALL_IDS = ['ios-unknown', 'unknown', 'null', 'undefined', 'ios-null', 'ios-undefined'];
+function isPlaceholderInstallId(id) {
+  const s = String(id == null ? '' : id).trim().toLowerCase();
+  return !s || PLACEHOLDER_INSTALL_IDS.includes(s);
+}
+function sqlPlaceholderInstallIds() {
+  return PLACEHOLDER_INSTALL_IDS.map(v => sqlQuote(v)).join(',');
+}
 function internalInstallIds(events) {
   const ids = new Set();
   for (const e of events || []) {
-    if (e.install_id && isInternalDevice(e.manufacturer, e.model)) ids.add(e.install_id);
+    if (!e.install_id) continue;
+    if (isPlaceholderInstallId(e.install_id) || isInternalDevice(e.manufacturer, e.model)) ids.add(e.install_id);
   }
   return ids;
 }
 function sqlNotInternal(alias) {
   const expr = "LOWER(COALESCE(" + alias + ".manufacturer,'') || ' ' || COALESCE(" + alias + ".model,''))";
-  return INTERNAL_LIKE_PATTERNS.map(p => " AND " + expr + " NOT LIKE '" + p + "'").join('');
+  return INTERNAL_LIKE_PATTERNS.map(p => " AND " + expr + " NOT LIKE '" + p + "'").join('') +
+    " AND LOWER(COALESCE(" + alias + ".install_id,'')) NOT IN (" + sqlPlaceholderInstallIds() + ")";
 }
 
 const KYIV_TZ = 'Europe/Kyiv';
@@ -4970,7 +5000,8 @@ function parseSqlJson(text, fallback) {
 }
 function sqlInternalCondition(alias) {
   const expr = "LOWER(COALESCE(" + alias + ".manufacturer,'') || ' ' || COALESCE(" + alias + ".model,''))";
-  return INTERNAL_LIKE_PATTERNS.map(p => expr + " LIKE '" + p + "'").join(' OR ');
+  return INTERNAL_LIKE_PATTERNS.map(p => expr + " LIKE '" + p + "'").join(' OR ') +
+    " OR LOWER(COALESCE(" + alias + ".install_id,'')) IN (" + sqlPlaceholderInstallIds() + ")";
 }
 // Europe/Kyiv local time: UTC+2 in winter, UTC+3 during DST (last Sunday of
 // March 01:00 UTC .. last Sunday of October 01:00 UTC). SQLite on D1 has no tz
@@ -6676,7 +6707,407 @@ async function loadUserDetail(env, installId, accessControl) {
     return base;
   }).filter(Boolean);
   const access = ((accessControl && accessControl.bans) || []).find(b => b.installId === installId) || null;
-  return { user, timeline, eventsTotal, access };
+  const lifecycle = userLifecycle(rows, user);
+  return { user, timeline, eventsTotal, access, lifecycle };
+}
+
+// Per-user lifecycle derived from that user's own rows: active days, longest
+// streak, days since last activity, days from first event to first answer.
+function userLifecycle(rows, user) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (!list.length || !user) return null;
+  const days = Array.from(new Set(list.map(e => kyivDayKey(e.ts)))).sort();
+  let best = 0, cur = 0, prev = '';
+  for (const d of days) {
+    cur = (prev && dayKeyNumber(d) - dayKeyNumber(prev) === 1) ? cur + 1 : 1;
+    if (cur > best) best = cur;
+    prev = d;
+  }
+  const firstDay = kyivDayKey(user.firstTs);
+  const lastDay = kyivDayKey(user.lastTs);
+  const todayNum = dayKeyNumber(kyivDayKey(Date.now()));
+  const answerDays = list.filter(e => e.event === 'answer_success').map(e => kyivDayKey(e.ts)).sort();
+  const firstAnswerDay = answerDays.length ? answerDays[0] : '';
+  const weekendDays = days.filter(d => { const wd = new Date(d + 'T00:00:00Z').getUTCDay(); return wd === 0 || wd === 6; }).length;
+  return {
+    activeDays: days.length,
+    maxStreak: best,
+    daysSince: Math.max(0, todayNum - dayKeyNumber(lastDay)),
+    daysToFirstAnswer: firstAnswerDay ? dayKeyNumber(firstAnswerDay) - dayKeyNumber(firstDay) : -1,
+    weekendDays,
+    avgAnswersPerDay: days.length ? Math.round(user.answers / days.length * 10) / 10 : 0,
+    firstDay, lastDay
+  };
+}
+
+// ---------- activity analytics (per-user lifecycle, frequency, streaks, cohorts) ----------
+// One SQL pass over install_days/install_stats returns a compact per-user row;
+// the Worker only buckets small arrays (no raw events are loaded).
+function sqlActivityUsers(fromDay, toDay, today) {
+  const valid = sqlValidInstallCte('_v2');
+  const q = sqlQuote;
+  return `WITH
+${valid},
+_days AS MATERIALIZED (
+  SELECT d.install_id, d.day, d.answers, d.errors, d.launches, d.tokens
+  FROM install_days d JOIN _v2 v ON v.install_id = d.install_id
+  WHERE d.day >= ${q(fromDay)} AND d.day <= ${q(toDay)}
+),
+_uday AS MATERIALIZED (
+  SELECT install_id, COUNT(*) AS days,
+    SUM(answers) AS answers, SUM(errors) AS errors, SUM(launches) AS launches, SUM(tokens) AS tokens,
+    SUM(CASE WHEN strftime('%w', day) IN ('0','6') THEN 1 ELSE 0 END) AS weekend_days,
+    MIN(CASE WHEN answers > 0 THEN day END) AS first_answer_day
+  FROM _days GROUP BY install_id
+),
+_streak_raw AS (
+  SELECT install_id, COUNT(*) AS len FROM (
+    SELECT install_id, CAST(julianday(day) AS INTEGER) - ROW_NUMBER() OVER (PARTITION BY install_id ORDER BY day) AS grp
+    FROM _days
+  ) GROUP BY install_id, grp
+),
+_streaks AS MATERIALIZED (SELECT install_id, MAX(len) AS max_streak FROM _streak_raw GROUP BY install_id),
+_coh AS MATERIALIZED (
+  SELECT v.install_id,
+    date(v.first_day,'weekday 0','-6 days') AS cohort,
+    CASE WHEN date(v.first_day,'+13 days') <= ${q(today)} THEN
+      MAX(CASE WHEN d.day BETWEEN date(v.first_day,'+7 days') AND date(v.first_day,'+13 days') THEN 1 ELSE 0 END) END AS w1,
+    CASE WHEN date(v.first_day,'+20 days') <= ${q(today)} THEN
+      MAX(CASE WHEN d.day BETWEEN date(v.first_day,'+14 days') AND date(v.first_day,'+20 days') THEN 1 ELSE 0 END) END AS w2,
+    CASE WHEN date(v.first_day,'+34 days') <= ${q(today)} THEN
+      MAX(CASE WHEN d.day BETWEEN date(v.first_day,'+28 days') AND date(v.first_day,'+34 days') THEN 1 ELSE 0 END) END AS w4
+  FROM _v2 v LEFT JOIN install_days d ON d.install_id = v.install_id
+    AND d.day BETWEEN v.first_day AND date(v.first_day,'+34 days')
+  GROUP BY v.install_id
+)
+SELECT COALESCE(json_group_array(json_array(
+  v.install_id, v.first_day, v.last_day, ud.days, ud.answers, ud.errors, ud.launches, ud.tokens,
+  COALESCE(st.max_streak,0),
+  CAST(julianday(${q(today)}) - julianday(v.last_day) AS INTEGER),
+  CASE WHEN ud.first_answer_day IS NULL THEN -1 ELSE CAST(julianday(ud.first_answer_day) - julianday(v.first_day) AS INTEGER) END,
+  ud.weekend_days, v.has_overlay, v.has_started, v.has_answer, v.is_ios,
+  v.latest_country, v.latest_manufacturer, v.latest_model, v.latest_app_version, v.answers,
+  COALESCE(c.cohort,''), c.w1, c.w2, c.w4
+)), '[]') AS users_json
+FROM _v2 v JOIN _uday ud ON ud.install_id = v.install_id
+LEFT JOIN _streaks st ON st.install_id = v.install_id
+LEFT JOIN _coh c ON c.install_id = v.install_id`;
+}
+
+function activityBuckets(list, total, defs) {
+  return defs.map(d => {
+    const count = list.filter(d.test).length;
+    return { label: d.label, count, pct: total ? pct(count, total) : 0 };
+  });
+}
+
+function assembleActivity(rows, range, today) {
+  const list = (rows || []).map(r => ({
+    id: String(r[0] || ''), firstDay: r[1] || '', lastDay: r[2] || '',
+    activeDays: num(r[3]), answers: num(r[4]), errors: num(r[5]),
+    launches: num(r[6]), tokens: num(r[7]), maxStreak: num(r[8]),
+    daysSince: num(r[9]), daysToFirstAnswer: num(r[10]), weekendDays: num(r[11]),
+    hasOverlay: !!num(r[12]), hasStarted: !!num(r[13]), hasAnswer: !!num(r[14]), isIos: !!num(r[15]),
+    country: r[16] || '', manufacturer: r[17] || '', model: r[18] || '', appVersion: r[19] || '',
+    lifeAnswers: num(r[20]), cohort: r[21] || '',
+    w1: r[22] == null ? null : num(r[22]), w2: r[23] == null ? null : num(r[23]), w4: r[24] == null ? null : num(r[24])
+  }));
+  const total = list.length;
+  const sum = f => list.reduce((a, u) => a + f(u), 0);
+  const answers = sum(u => u.answers), errors = sum(u => u.errors);
+  const requests = answers + errors;
+  const activeDaysSum = sum(u => u.activeDays);
+  const newUsers = list.filter(u => u.firstDay >= range.fromDay).length;
+  const noAnswerUsers = list.filter(u => u.answers === 0).length;
+  const oneDayUsers = list.filter(u => u.activeDays === 1).length;
+  const coreUsers = list.filter(u => u.activeDays >= 10).length;
+  const regularUsers = list.filter(u => u.activeDays >= 4 && u.activeDays <= 9).length;
+  const episodicUsers = list.filter(u => u.activeDays >= 2 && u.activeDays <= 3).length;
+  const active7 = list.filter(u => u.daysSince <= 6).length;
+  const atRisk = list.filter(u => u.daysSince >= 7 && u.daysSince <= 29).length;
+  const dormant = list.filter(u => u.daysSince >= 30).length;
+  const stuckOverlay = list.filter(u => u.hasOverlay && !u.hasStarted);
+  const startedNoAnswer = list.filter(u => u.hasStarted && u.answers === 0);
+  const highError = list.filter(u => (u.answers + u.errors) >= 10 && u.errors * 4 >= (u.answers + u.errors));
+  const churnedPower = list.filter(u => u.lifeAnswers >= 20 && u.daysSince >= 14);
+  const weekendUsers = list.filter(u => u.weekendDays * 2 > u.activeDays).length;
+  const streak7Users = list.filter(u => u.maxStreak >= 7).length;
+  const streak30Users = list.filter(u => u.maxStreak >= 30).length;
+  const rateOf = u => u.activeDays > 0 ? u.answers / u.activeDays : 0;
+  const sortedByAnswers = list.slice().sort((a, b) => b.answers - a.answers || b.activeDays - a.activeDays);
+  const top10Count = Math.max(1, Math.ceil(total / 10));
+  const top10Answers = sortedByAnswers.slice(0, top10Count).reduce((a, u) => a + u.answers, 0);
+
+  const brief = u => ({
+    installId: u.id, idShort: u.id.slice(0, 8),
+    device: friendlyDeviceName(u.manufacturer, u.model),
+    country: u.country, appVersion: u.appVersion, platform: u.isIos ? 'ios' : 'android',
+    activeDays: u.activeDays, answers: u.answers, errors: u.errors,
+    errorRatePct: (u.answers + u.errors) > 0 ? pct(u.errors, u.answers + u.errors) : 0,
+    avgPerDay: Math.round(rateOf(u) * 10) / 10,
+    maxStreak: u.maxStreak, daysSince: u.daysSince, daysToFirstAnswer: u.daysToFirstAnswer,
+    lifeAnswers: u.lifeAnswers, launches: u.launches, tokens: u.tokens,
+    firstDay: u.firstDay, lastDay: u.lastDay
+  });
+
+  const topDays = list.slice().sort((a, b) => b.activeDays - a.activeDays || b.answers - a.answers || (a.id < b.id ? -1 : 1)).slice(0, 10).map(brief);
+  const topStreak = list.slice().sort((a, b) => b.maxStreak - a.maxStreak || b.activeDays - a.activeDays || (a.id < b.id ? -1 : 1)).slice(0, 10).map(brief);
+  const topRate = list.filter(u => u.activeDays >= 2 && u.answers > 0)
+    .sort((a, b) => rateOf(b) - rateOf(a) || b.answers - a.answers || (a.id < b.id ? -1 : 1)).slice(0, 10).map(brief);
+
+  const cohortMap = new Map();
+  for (const u of list) {
+    if (!u.cohort) continue;
+    let c = cohortMap.get(u.cohort);
+    if (!c) { c = { cohort: u.cohort, size: 0, w1: 0, w1n: 0, w2: 0, w2n: 0, w4: 0, w4n: 0 }; cohortMap.set(u.cohort, c); }
+    c.size++;
+    if (u.w1 != null) { c.w1n++; c.w1 += u.w1; }
+    if (u.w2 != null) { c.w2n++; c.w2 += u.w2; }
+    if (u.w4 != null) { c.w4n++; c.w4 += u.w4; }
+  }
+  const cohorts = Array.from(cohortMap.values())
+    .sort((a, b) => (a.cohort < b.cohort ? 1 : a.cohort > b.cohort ? -1 : 0))
+    .slice(0, 14)
+    .map(c => ({
+      cohort: c.cohort, size: c.size,
+      w1Pct: c.w1n ? pct(c.w1, c.w1n) : null, w1Base: c.w1n,
+      w2Pct: c.w2n ? pct(c.w2, c.w2n) : null, w2Base: c.w2n,
+      w4Pct: c.w4n ? pct(c.w4, c.w4n) : null, w4Base: c.w4n
+    }));
+
+  return {
+    generatedAt: new Date().toISOString(),
+    range: { fromDay: range.fromDay, toDay: range.toDay, label: range.label },
+    totals: {
+      users: total, newUsers, answers, errors, requests,
+      errorRatePct: requests > 0 ? pct(errors, requests) : 0,
+      launches: sum(u => u.launches), tokens: sum(u => u.tokens),
+      activeDaysSum,
+      avgAnswersPerUser: total ? Math.round(answers / total * 10) / 10 : 0,
+      avgActiveDaysPerUser: total ? Math.round(activeDaysSum / total * 10) / 10 : 0,
+      avgAnswersPerActiveDay: activeDaysSum ? Math.round(answers / activeDaysSum * 10) / 10 : 0,
+      avgLaunchesPerActiveDay: activeDaysSum ? Math.round(sum(u => u.launches) / activeDaysSum * 10) / 10 : 0,
+      noAnswerUsers, noAnswerPct: total ? pct(noAnswerUsers, total) : 0,
+      oneDayUsers, oneDayPct: total ? pct(oneDayUsers, total) : 0,
+      coreUsers, corePct: total ? pct(coreUsers, total) : 0,
+      regularUsers, episodicUsers,
+      active7, atRisk, dormant,
+      stuckOverlay: stuckOverlay.length, startedNoAnswer: startedNoAnswer.length,
+      highErrorUsers: highError.length, churnedPower: churnedPower.length,
+      weekendUsers, streak7Users, streak30Users,
+      top10SharePct: answers > 0 ? pct(top10Answers, answers) : 0,
+      top10Users: top10Count
+    },
+    segments: [
+      { key: 'core', label: 'Ядро (10+ днів)', count: coreUsers, pct: total ? pct(coreUsers, total) : 0 },
+      { key: 'regular', label: 'Регулярні (4–9 днів)', count: regularUsers, pct: total ? pct(regularUsers, total) : 0 },
+      { key: 'episodic', label: 'Епізодичні (2–3 дні)', count: episodicUsers, pct: total ? pct(episodicUsers, total) : 0 },
+      { key: 'single', label: 'Одноденні (1 день)', count: oneDayUsers, pct: total ? pct(oneDayUsers, total) : 0 }
+    ],
+    recencyBuckets: activityBuckets(list, total, [
+      { label: '0 (сьогодні)', test: u => u.daysSince <= 0 },
+      { label: '1 день', test: u => u.daysSince === 1 },
+      { label: '2–3 дні', test: u => u.daysSince >= 2 && u.daysSince <= 3 },
+      { label: '4–7 днів', test: u => u.daysSince >= 4 && u.daysSince <= 7 },
+      { label: '8–14 днів', test: u => u.daysSince >= 8 && u.daysSince <= 14 },
+      { label: '15–30 днів', test: u => u.daysSince >= 15 && u.daysSince <= 30 },
+      { label: '31–60 днів', test: u => u.daysSince >= 31 && u.daysSince <= 60 },
+      { label: '60+ днів', test: u => u.daysSince > 60 }
+    ]),
+    rateBuckets: activityBuckets(list, total, [
+      { label: '0 (без відповідей)', test: u => u.answers === 0 },
+      { label: '< 2', test: u => u.answers > 0 && rateOf(u) < 2 },
+      { label: '2–5', test: u => rateOf(u) >= 2 && rateOf(u) < 6 },
+      { label: '6–15', test: u => rateOf(u) >= 6 && rateOf(u) < 16 },
+      { label: '16–40', test: u => rateOf(u) >= 16 && rateOf(u) < 41 },
+      { label: '40+', test: u => rateOf(u) >= 41 }
+    ]),
+    streakBuckets: activityBuckets(list, total, [
+      { label: '1 день', test: u => u.maxStreak <= 1 },
+      { label: '2–3 дні', test: u => u.maxStreak >= 2 && u.maxStreak <= 3 },
+      { label: '4–6 днів', test: u => u.maxStreak >= 4 && u.maxStreak <= 6 },
+      { label: '7–13 днів', test: u => u.maxStreak >= 7 && u.maxStreak <= 13 },
+      { label: '14–29 днів', test: u => u.maxStreak >= 14 && u.maxStreak <= 29 },
+      { label: '30+ днів', test: u => u.maxStreak >= 30 }
+    ]),
+    activeDaysBuckets: activityBuckets(list, total, [
+      { label: '1', test: u => u.activeDays <= 1 },
+      { label: '2–3', test: u => u.activeDays >= 2 && u.activeDays <= 3 },
+      { label: '4–9', test: u => u.activeDays >= 4 && u.activeDays <= 9 },
+      { label: '10–29', test: u => u.activeDays >= 10 && u.activeDays <= 29 },
+      { label: '30+', test: u => u.activeDays >= 30 }
+    ]),
+    firstAnswerBuckets: activityBuckets(list, total, [
+      { label: 'Того ж дня', test: u => u.daysToFirstAnswer === 0 },
+      { label: '1 день', test: u => u.daysToFirstAnswer === 1 },
+      { label: '2–3 дні', test: u => u.daysToFirstAnswer >= 2 && u.daysToFirstAnswer <= 3 },
+      { label: '4–7 днів', test: u => u.daysToFirstAnswer >= 4 && u.daysToFirstAnswer <= 7 },
+      { label: '8+ днів', test: u => u.daysToFirstAnswer >= 8 },
+      { label: 'Ще не відповідали', test: u => u.daysToFirstAnswer < 0 }
+    ]),
+    cohorts,
+    topDays, topStreak, topRate,
+    risks: {
+      highError: highError.slice().sort((a, b) => (b.errors / (b.answers + b.errors)) - (a.errors / (a.answers + a.errors)) || b.errors - a.errors).slice(0, 10).map(brief),
+      churnedPower: churnedPower.slice().sort((a, b) => b.lifeAnswers - a.lifeAnswers || b.daysSince - a.daysSince).slice(0, 10).map(brief),
+      stuckOverlay: stuckOverlay.slice().sort((a, b) => b.daysSince - a.daysSince).slice(0, 10).map(brief),
+      startedNoAnswer: startedNoAnswer.slice().sort((a, b) => b.daysSince - a.daysSince).slice(0, 10).map(brief)
+    }
+  };
+}
+
+async function buildActivitySql(env, url) {
+  await flushPendingEvents(env);
+  const now = Date.now();
+  const today = kyivDayKey(now);
+  let minTs = now, maxTs = 0;
+  try {
+    const r = await env.DB.prepare('SELECT MIN(first_ts) AS mn, MAX(last_ts) AS mx FROM install_stats WHERE meaningful = 1 AND internal = 0').first();
+    if (r && r.mn != null) minTs = num(r.mn);
+    if (r && r.mx != null) maxTs = num(r.mx);
+  } catch { /* ignore */ }
+  const range = resolveRange(parseRangeFromUrl(url), minTs, now);
+  const fromDay = kyivDayKey(range.fromMs), toDay = kyivDayKey(range.toMs);
+  const row = (await env.DB.prepare(sqlActivityUsers(fromDay, toDay, today)).first()) || {};
+  const users = parseSqlJson(row.users_json, []);
+  return assembleActivity(users, { fromDay, toDay, label: range.label }, today);
+}
+
+// DB-less fallback: derive the same per-user rows from raw events in memory.
+function buildActivityMemory(events, url) {
+  const now = Date.now();
+  const today = kyivDayKey(now);
+  const analyzed = analyzeEvents(events || []);
+  const minTs = analyzed.users.length ? Math.min(...analyzed.users.map(u => u.firstTs)) : now;
+  const range = resolveRange(parseRangeFromUrl(url), minTs, now);
+  const fromDay = kyivDayKey(range.fromMs), toDay = kyivDayKey(range.toMs);
+  const byUser = new Map();
+  for (const e of analyzed.events) {
+    const day = kyivDayKey(e.ts);
+    if (day < fromDay || day > toDay) continue;
+    let u = byUser.get(e.install_id);
+    if (!u) { u = { days: new Set(), answers: 0, errors: 0, launches: 0, tokens: 0, weekend: 0, firstAnswerDay: '' }; byUser.set(e.install_id, u); }
+    if (!u.days.has(day)) { u.days.add(day); const wd = new Date(day + 'T00:00:00Z').getUTCDay(); if (wd === 0 || wd === 6) u.weekend++; }
+    if (e.event === 'answer_success') { u.answers++; u.tokens += num(e.tokens) || (num(e.prompt_tokens) + num(e.completion_tokens)); if (!u.firstAnswerDay || day < u.firstAnswerDay) u.firstAnswerDay = day; }
+    if (e.event === 'answer_error') u.errors++;
+    if (e.event === 'app_open' || e.event === 'install') u.launches++;
+  }
+  const allDays = new Map();
+  for (const e of analyzed.events) {
+    const id = e.install_id;
+    let s = allDays.get(id); if (!s) { s = new Set(); allDays.set(id, s); }
+    s.add(kyivDayKey(e.ts));
+  }
+  const rows = [];
+  for (const u of analyzed.users) {
+    const agg = byUser.get(u.id);
+    if (!agg) continue;
+    const days = Array.from(allDays.get(u.id) || []).sort();
+    let best = 0, cur = 0, prev = '';
+    for (const d of days) {
+      cur = (prev && dayKeyNumber(d) - dayKeyNumber(prev) === 1) ? cur + 1 : 1;
+      if (cur > best) best = cur;
+      prev = d;
+    }
+    const firstDay = kyivDayKey(u.firstTs), lastDay = kyivDayKey(u.lastTs);
+    const daysSince = dayKeyNumber(today) - dayKeyNumber(lastDay);
+    const tfa = agg.firstAnswerDay ? dayKeyNumber(agg.firstAnswerDay) - dayKeyNumber(firstDay) : -1;
+    const cohort = addDayKey(firstDay, -((new Date(firstDay + 'T00:00:00Z').getUTCDay() + 6) % 7));
+    const has = d => (allDays.get(u.id) || new Set()).has(d);
+    const inWin = (a, b) => { for (let i = a; i <= b; i++) if (has(addDayKey(firstDay, i))) return 1; return 0; };
+    const mature = n => dayKeyNumber(today) - dayKeyNumber(firstDay) >= n;
+    rows.push([
+      u.id, firstDay, lastDay, agg.days.size, agg.answers, agg.errors, agg.launches, agg.tokens,
+      best, daysSince, tfa, agg.weekend, u.hasOverlay ? 1 : 0, u.hasStarted ? 1 : 0, u.hasAnswer ? 1 : 0,
+      platformOfUser(u) === 'ios' ? 1 : 0, u.country, u.manufacturer, u.model, u.appVersion, u.answers,
+      cohort, mature(13) ? inWin(7, 13) : null, mature(20) ? inWin(14, 20) : null, mature(34) ? inWin(28, 34) : null
+    ]);
+  }
+  return assembleActivity(rows, { fromDay, toDay, label: range.label }, today);
+}
+
+// ---------- data quality: duplicate events, placeholder ids, repeated answers ----------
+// Read-only report over the aggregates + a narrow cleanup that only removes
+// exact duplicate rows (same install, event, ts, payload) and flags placeholder
+// install ids as internal so they stop counting as users.
+async function buildDataQualitySql(env) {
+  await flushPendingEvents(env);
+  const one = async (sql) => (await env.DB.prepare(sql).first()) || {};
+  const exactDupes = await one(`SELECT COUNT(*) AS groups, COALESCE(SUM(n-1),0) AS extra FROM (
+    SELECT install_id, event, ts, question, answer_text, setting_key, setting_value, duration_ms, tokens, COUNT(*) AS n
+    FROM events GROUP BY 1,2,3,4,5,6,7,8,9 HAVING n > 1
+  )`);
+  const dupByEvent = (await env.DB.prepare(`SELECT event, COUNT(*) AS groups, COALESCE(SUM(n-1),0) AS extra FROM (
+    SELECT install_id, event, ts, question, answer_text, setting_key, setting_value, duration_ms, tokens, COUNT(*) AS n
+    FROM events GROUP BY 1,2,3,4,5,6,7,8,9 HAVING n > 1
+  ) GROUP BY event ORDER BY extra DESC`).all()).results || [];
+  const repeatedAnswers = await one(`SELECT COUNT(*) AS groups, COUNT(*) AS extra FROM (
+    SELECT ts, LAG(ts) OVER (PARTITION BY install_id, question, answer_text ORDER BY ts) AS prev_ts
+    FROM events WHERE event = 'answer_success' AND question != ''
+  ) WHERE prev_ts IS NOT NULL AND ts - prev_ts < 120000`);
+  const placeholderRows = await one(`SELECT COUNT(*) AS rows, COUNT(DISTINCT install_id) AS ids FROM events
+    WHERE LOWER(COALESCE(install_id,'')) IN (${sqlPlaceholderInstallIds()})`);
+  const placeholderUsers = await one(`SELECT COUNT(*) AS users FROM install_stats
+    WHERE LOWER(COALESCE(install_id,'')) IN (${sqlPlaceholderInstallIds()}) AND internal = 0`);
+  const internalRows = await one(`SELECT COUNT(*) AS rows, COUNT(DISTINCT install_id) AS ids FROM events
+    WHERE ${sqlInternalCondition('events')}`);
+  const nonUuid = await one(`SELECT COUNT(*) AS ids FROM install_stats WHERE length(install_id) != 36 AND internal = 0`);
+  const dupUsers = (await env.DB.prepare(`SELECT install_id, SUM(n-1) AS extra FROM (
+    SELECT install_id, event, ts, question, answer_text, setting_key, setting_value, duration_ms, tokens, COUNT(*) AS n
+    FROM events GROUP BY 1,2,3,4,5,6,7,8,9 HAVING n > 1
+  ) GROUP BY install_id ORDER BY extra DESC LIMIT 10`).all()).results || [];
+  return {
+    generatedAt: new Date().toISOString(),
+    exactDuplicates: { groups: num(exactDupes.groups), extraRows: num(exactDupes.extra), byEvent: dupByEvent.map(r => ({ event: r.event, groups: num(r.groups), extra: num(r.extra) })), topUsers: dupUsers.map(r => ({ installId: r.install_id, extra: num(r.extra) })) },
+    repeatedAnswers: { groups: num(repeatedAnswers.groups), extra: num(repeatedAnswers.extra) },
+    placeholderIds: { rows: num(placeholderRows.rows), ids: num(placeholderRows.ids), countedAsUsers: num(placeholderUsers.users), list: PLACEHOLDER_INSTALL_IDS },
+    internalTraffic: { rows: num(internalRows.rows), ids: num(internalRows.ids) },
+    nonUuidUsers: num(nonUuid.ids)
+  };
+}
+
+function buildDataQualityMemory(events) {
+  const list = events || [];
+  const key = e => [e.install_id, e.event, e.ts, e.question || '', e.answer_text || '', e.setting_key || '', e.setting_value || '', e.duration_ms || 0, e.tokens || 0].join('\u0001');
+  const counts = new Map();
+  for (const e of list) { const k = key(e); counts.set(k, (counts.get(k) || 0) + 1); }
+  let groups = 0, extra = 0;
+  const byEvent = {};
+  for (const e of list) {
+    const c = counts.get(key(e));
+    if (c > 1) { groups++; extra += c - 1; byEvent[e.event] = (byEvent[e.event] || 0) + (c - 1); }
+  }
+  const placeholder = list.filter(e => isPlaceholderInstallId(e.install_id));
+  return {
+    generatedAt: new Date().toISOString(),
+    exactDuplicates: { groups, extraRows: extra, byEvent: Object.entries(byEvent).map(([event, x]) => ({ event, groups: 0, extra: x })), topUsers: [] },
+    repeatedAnswers: { groups: 0, extra: 0 },
+    placeholderIds: { rows: placeholder.length, ids: new Set(placeholder.map(e => e.install_id)).size, countedAsUsers: 0, list: PLACEHOLDER_INSTALL_IDS },
+    internalTraffic: { rows: list.filter(e => isInternalDevice(e.manufacturer, e.model)).length, ids: 0 },
+    nonUuidUsers: 0
+  };
+}
+
+async function cleanDataQuality(env) {
+  if (!env.DB) return { removedDuplicates: 0, flaggedPlaceholders: 0, rebuiltUsers: 0 };
+  await flushPendingEvents(env);
+  // Only the users that actually own duplicate rows need their aggregates rebuilt.
+  const affected = (await env.DB.prepare(`SELECT DISTINCT install_id FROM (
+    SELECT install_id FROM events GROUP BY install_id, event, ts, question, answer_text, setting_key, setting_value, duration_ms, tokens
+    HAVING COUNT(*) > 1
+  )`).all()).results || [];
+  const res = await env.DB.prepare(`DELETE FROM events WHERE id NOT IN (
+    SELECT MIN(id) FROM events GROUP BY install_id, event, ts, question, answer_text, setting_key, setting_value, duration_ms, tokens
+  )`).run();
+  const removed = num(res && res.meta && res.meta.changes != null ? res.meta.changes : (res && res.changes));
+  const ph = await env.DB.prepare(`UPDATE install_stats SET internal = 1
+    WHERE LOWER(COALESCE(install_id,'')) IN (${sqlPlaceholderInstallIds()}) AND internal = 0`).run();
+  const flagged = num(ph && ph.meta && ph.meta.changes != null ? ph.meta.changes : (ph && ph.changes));
+  const ids = affected.map(r => r.install_id).filter(Boolean);
+  for (let i = 0; i < ids.length; i += 25) {
+    try { await rebuildInstallAggregates(env, ids.slice(i, i + 25)); } catch { /* best effort */ }
+  }
+  return { removedDuplicates: removed, flaggedPlaceholders: flagged, rebuiltUsers: ids.length };
 }
 
 // ---------- export ----------
@@ -7078,6 +7509,7 @@ hr.sep{border:0;border-top:1px solid var(--stroke);margin:14px 0}
     <nav class="nav" id="nav">
       <button data-tab="overview" class="active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 11.5 12 4l9 7.5"/><path d="M5 10v10h14V10"/></svg><span class="nav-text">Огляд</span></button>
       <button data-tab="users"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="8" r="3"/><path d="M3 20c0-3.2 2.7-5 6-5s6 1.8 6 5"/><path d="M16 7.5a3 3 0 0 1 0 5.8M17 20c0-2.2-.8-3.8-2-4.8"/></svg><span class="nav-text">Користувачі</span></button>
+      <button data-tab="activity"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 17l4-6 4 3 4-8 6 11"/><path d="M3 21h18"/></svg><span class="nav-text">Активність</span></button>
       <button data-tab="answers"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v11H8l-4 4z"/><path d="M8 9h8M8 12.5h5"/></svg><span class="nav-text">Відповіді</span></button>
       <button data-tab="releases"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 17v3h16v-3"/></svg><span class="nav-text">Оновлення</span><span class="nav-badge" id="navRelease"></span></button>
       <button data-tab="restrictions"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3 4 6.5v5.2c0 4.6 3.2 7.6 8 9.3 4.8-1.7 8-4.7 8-9.3V6.5z"/><path d="M9 12.2l2.1 2.1L15.4 10"/></svg><span class="nav-text">Версії й обмеження</span></button>
@@ -7107,6 +7539,9 @@ var state = {
   tab: 'overview',
   token: new URLSearchParams(location.search).get('token') || '',
   overviewRange: { key: '14d', fromMs: null, toMs: null },
+  activityRange: { key: '30d', fromMs: null, toMs: null },
+  activity: null,
+  duplicates: null,
   answersRange: { key: '30d', fromMs: null, toMs: null },
   chartMetric: 'success',
   overview: null,
@@ -7120,10 +7555,11 @@ var state = {
   modalSeq: 0
 };
 var LOAD_SEQ = {};
-var TITLES = { overview: 'Огляд', users: 'Користувачі', answers: 'Відповіді', releases: 'Оновлення', restrictions: 'Версії й обмеження', promos: 'Промокоди', archive: 'Архів і дані' };
+var TITLES = { overview: 'Огляд', users: 'Користувачі', activity: 'Активність', answers: 'Відповіді', releases: 'Оновлення', restrictions: 'Версії й обмеження', promos: 'Промокоди', archive: 'Архів і дані' };
 var SUBS = {
   overview: 'Живі метрики, воронка, пристрої й історія',
   users: 'Пошук, фільтри, блокування та ліміти',
+  activity: 'Життєвий цикл користувачів, частота, повернення, ризики',
   answers: 'Журнал відповідей і подій',
   releases: 'Завантаження APK і роздача оновлень у застосунку',
   restrictions: 'Блокування версій, тексти й загальні обмеження',
@@ -7389,6 +7825,7 @@ function setTab(tab, skipHash){
 function loadTab(){
   if(state.tab === 'overview') return loadOverview();
   if(state.tab === 'users') return loadUsers();
+  if(state.tab === 'activity') return loadActivity();
   if(state.tab === 'answers') return loadAnswers();
   if(state.tab === 'releases') return loadReleases();
   if(state.tab === 'restrictions') return loadRestrictions();
@@ -7740,6 +8177,16 @@ function paintUserModal(d){
     kpi('Активність', numFmt(x.activeDays || 0) + ' дн.', 'запусків: ' + numFmt(x.launches || 0)) +
     kpi('Перший візит', fmtShort(x.firstTs), 'останній: ' + fmtShort(x.lastTs)) +
   '</div>';
+  var lc = d.lifecycle;
+  if(lc){
+    html += '<div class="pills" style="margin-bottom:12px">' +
+      '<div class="pill"><b>' + numFmt(lc.maxStreak) + ' дн.</b><span>макс. стрік</span></div>' +
+      '<div class="pill"><b>' + numFmt(lc.daysSince) + ' дн.</b><span>з останньої активності</span></div>' +
+      '<div class="pill"><b>' + (lc.daysToFirstAnswer < 0 ? '—' : numFmt(lc.daysToFirstAnswer) + ' дн.') + '</b><span>до першої відповіді</span></div>' +
+      '<div class="pill"><b>' + dec1(lc.avgAnswersPerDay) + '</b><span>відповідей/акт. день</span></div>' +
+      '<div class="pill"><b>' + numFmt(lc.weekendDays) + '</b><span>днів у вихідні</span></div>' +
+    '</div>';
+  }
   html += '<div class="row" style="margin-bottom:12px"><button class="btn sm danger" id="umBan"' + (x.banned ? ' disabled' : '') + '>Заблокувати</button><button class="btn sm" id="umUnban"' + (!x.banned ? ' disabled' : '') + '>Розблокувати</button><button class="btn sm" id="umLimit">Ліміт на день</button><button class="btn sm ghost" id="umClear">Скинути доступ</button></div>';
   html += '<div id="userActionPanel"></div>';
   html += '<div class="grid g3" style="margin-top:12px">';
@@ -7822,6 +8269,174 @@ function showUserActionPanel(kind, d){
       api('/api/admin/control', { json: { action: 'set_limit', installId: d.id, dailyLimit: lim } }).then(function(){ toast('Ліміт оновлено', 'ok'); openUser(d.id); if(state.users.data) loadUsers(); }).catch(function(e){ if(btn){ btn.disabled = false; btn.textContent = 'Застосувати'; } toast(e.message, 'err'); });
     });
   }
+}
+
+/* ================= ACTIVITY ================= */
+function loadActivity(){
+  var seq = beginLoad('activity');
+  return Promise.all([
+    api('/api/admin/activity' + rangeQuery(state.activityRange)),
+    api('/api/admin/duplicates').catch(function(){ return null; })
+  ]).then(function(res){
+    if(!isCurrentLoad('activity', seq)) return;
+    state.activity = res[0];
+    state.duplicates = res[1];
+    paintActivity();
+  }).catch(function(e){ failLoad('activity', seq, e); });
+}
+function dataQualityHtml(dq){
+  if(!dq) return '<h2>Якість даних</h2><div class="empty sm">Звіт недоступний</div>';
+  var dup = dq.exactDuplicates || {}, rep = dq.repeatedAnswers || {}, ph = dq.placeholderIds || {}, it = dq.internalTraffic || {};
+  var html = '<div class="section-head"><div><h2>Якість даних</h2><div class="hint">перевірка на дублікати й фальш-статистику</div></div>' +
+    ((dup.extraRows || ph.countedAsUsers) ? '<button class="btn sm danger" id="dqClean">Очистити дублікати</button>' : '') + '</div>';
+  html += '<div class="grid g4">' +
+    kpi('Точні дублікати подій', numFmt(dup.extraRows || 0), numFmt(dup.groups || 0) + ' груп · однакові install+event+ts+дані') +
+    kpi('Повторні відповіді', numFmt(rep.extra || 0), 'та сама відповідь на те саме питання в межах 2 хв') +
+    kpi('Псевдо-id', numFmt(ph.countedAsUsers || 0), 'рахувались як користувачі · рядків: ' + numFmt(ph.rows || 0)) +
+    kpi('Внутрішній трафік', numFmt(it.rows || 0), 'рядків з ' + numFmt(it.ids || 0) + ' тестових пристроїв · приховані') +
+  '</div>';
+  if(dup.byEvent && dup.byEvent.length){
+    html += '<div class="small muted" style="margin-top:10px">Дублікати за типами: ' + dup.byEvent.map(function(x){ return esc(x.event) + ' — ' + numFmt(x.extra); }).join(' · ') + '</div>';
+  }
+  if(dup.topUsers && dup.topUsers.length){
+    html += '<div class="small muted" style="margin-top:6px">Найбільше дублікатів: ' + dup.topUsers.slice(0, 5).map(function(u){ return '<span class="mono">' + esc(String(u.installId).slice(0, 8)) + '…</span> — ' + numFmt(u.extra); }).join(' · ') + '</div>';
+  }
+  html += '<div class="small muted" style="margin-top:8px">Очищення видаляє лише повністю ідентичні рядки подій і позначає псевдо-id як внутрішні; повторні відповіді не чіпає.</div>';
+  return html;
+}
+function activityBucketsHtml(list, hint){
+  if(!list || !list.length) return '<div class="empty sm">Немає даних</div>';
+  var max = Math.max.apply(null, list.map(function(x){ return x.count || 0; }).concat([1]));
+  return list.map(function(x){
+    var w = Math.max(2, Math.round((x.count || 0) * 100 / max));
+    return '<div class="bar-row" title="' + esc(x.label + ': ' + numFmt(x.count) + ' · ' + pctText(x.pct)) + '"><div class="bar-label">' + esc(x.label) + '</div><div class="bar-track"><div class="bar-fill" style="width:' + w + '%"></div></div><div class="bar-val">' + numFmt(x.count) + ' · ' + pctText(x.pct) + '</div></div>';
+  }).join('') + (hint ? '<div class="small muted" style="margin-top:6px">' + esc(hint) + '</div>' : '');
+}
+function activityUserTable(list, cols, emptyText){
+  if(!list || !list.length) return '<div class="empty sm">' + esc(emptyText || 'Немає даних') + '</div>';
+  var html = '<div class="table-wrap"><table class="table-compact"><thead><tr><th>Користувач</th>';
+  cols.forEach(function(c){ html += '<th class="' + (c.num ? 'num' : '') + '">' + esc(c.label) + '</th>'; });
+  html += '</tr></thead><tbody>';
+  list.forEach(function(u){
+    html += '<tr class="clickable" data-act-user="' + esc(u.installId) + '"><td><div>' + esc(u.device || u.idShort) + '</div><div class="small muted mono">' + esc(u.idShort) + '… ' + (u.appVersion ? '· v' + esc(u.appVersion) : '') + (u.country ? ' · ' + esc(u.country) : '') + '</div></td>';
+    cols.forEach(function(c){ html += '<td class="' + (c.num ? 'num' : '') + ' nowrap">' + c.render(u) + '</td>'; });
+    html += '</tr>';
+  });
+  html += '</tbody></table></div>';
+  return html;
+}
+function paintActivity(){
+  var d = state.activity; if(!d) return;
+  var t = d.totals || {};
+  var html = '<div class="stack">';
+  html += '<div class="card"><div class="row between" style="align-items:flex-start"><div><h2>Активність користувачів</h2><div class="hint">' + esc((d.range && d.range.label) || '') + ' · метрики періоду — за вибраний діапазон, давність і «втрачені» — за весь час</div></div>' + rangeBarHtml('actrange', state.activityRange) + '</div></div>';
+
+  html += '<div class="grid g5">' +
+    kpi('Активні за період', numFmt(t.users), 'нових: ' + numFmt(t.newUsers) + ' · сегмент ядра: ' + pctText(t.corePct)) +
+    kpi('Відповідей на користувача', dec1(t.avgAnswersPerUser), 'на активний день: ' + dec1(t.avgAnswersPerActiveDay) + ' · запусків/день: ' + dec1(t.avgLaunchesPerActiveDay)) +
+    kpi('Днів активності', dec1(t.avgActiveDaysPerUser), 'усього днів: ' + numFmt(t.activeDaysSum) + ' · ядро (10+): ' + numFmt(t.coreUsers)) +
+    kpi('Одноденні', pctText(t.oneDayPct), numFmt(t.oneDayUsers) + ' користувачів з 1 днем активності') +
+    kpi('Без відповідей', pctText(t.noAnswerPct), numFmt(t.noAnswerUsers) + ' активних, але 0 відповідей') +
+  '</div>';
+
+  html += '<div class="grid g4">' +
+    kpi('Повернулися (≤7 дн)', numFmt(t.active7), 'остання активність за тиждень') +
+    kpi('Під ризиком (7–29 дн)', numFmt(t.atRisk), 'не заходили 1–4 тижні') +
+    kpi('Сплячі (30+ дн)', numFmt(t.dormant), 'остання активність місяць+ тому') +
+    kpi('Концентрація', pctText(t.top10SharePct), 'частка відповідей топ-10% активних (' + numFmt(t.top10Users) + ' кор.)') +
+  '</div>';
+
+  html += '<div class="grid g3">';
+  html += '<div class="card"><h2>Сегменти за днями активності</h2><div class="hint" style="margin-bottom:10px">скільки днів з активністю має користувач</div>' + activityBucketsHtml(d.segments) + '</div>';
+  html += '<div class="card"><h2>Скільки днів тому були</h2><div class="hint" style="margin-bottom:10px">давність останньої активності</div>' + activityBucketsHtml(d.recencyBuckets) + '</div>';
+  html += '<div class="card"><h2>Стріки</h2><div class="hint" style="margin-bottom:10px">найдовша серія днів підряд у періоді · 7+ днів: ' + numFmt(t.streak7Users) + ' · 30+ днів: ' + numFmt(t.streak30Users) + '</div>' + activityBucketsHtml(d.streakBuckets) + '</div>';
+  html += '</div>';
+
+  html += '<div class="grid g3">';
+  html += '<div class="card"><h2>Відповідей на активний день</h2><div class="hint" style="margin-bottom:10px">інтенсивність використання</div>' + activityBucketsHtml(d.rateBuckets) + '</div>';
+  html += '<div class="card"><h2>Днів активності за період</h2><div class="hint" style="margin-bottom:10px">розподіл глибини використання</div>' + activityBucketsHtml(d.activeDaysBuckets) + '</div>';
+  html += '<div class="card"><h2>Час до першої відповіді</h2><div class="hint" style="margin-bottom:10px">від першої події до першої відповіді</div>' + activityBucketsHtml(d.firstAnswerBuckets) + '</div>';
+  html += '</div>';
+
+  html += '<div class="card"><div class="section-head"><div><h2>Когорти за тижнями</h2><div class="hint">частка користувачів тижня, що повернулися на 2-й, 3-й та 5-й тиждень після першої появи</div></div></div>';
+  if(!d.cohorts || !d.cohorts.length) html += '<div class="empty sm">Немає даних</div>';
+  else {
+    html += '<div class="table-wrap"><table class="table-compact"><thead><tr><th>Тиждень появи</th><th class="num">Нових</th><th class="num">Тиждень 2</th><th class="num">Тиждень 3</th><th class="num">Тиждень 5</th></tr></thead><tbody>';
+    d.cohorts.forEach(function(c){
+      function cell(p, base){ return p == null ? '<span class="muted">—</span>' : pctText(p) + ' <span class="muted small">(' + numFmt(base) + ')</span>'; }
+      html += '<tr><td>' + esc(c.cohort) + '</td><td class="num">' + numFmt(c.size) + '</td><td class="num">' + cell(c.w1Pct, c.w1Base) + '</td><td class="num">' + cell(c.w2Pct, c.w2Base) + '</td><td class="num">' + cell(c.w4Pct, c.w4Base) + '</td></tr>';
+    });
+    html += '</tbody></table></div>';
+  }
+  html += '</div>';
+
+  html += '<div class="grid g2">';
+  html += '<div class="card"><h2>Найактивніші за днями</h2><div class="hint" style="margin-bottom:10px">більше днів з активністю</div>' +
+    activityUserTable(d.topDays, [
+      { label: 'Днів', num: true, render: function(u){ return numFmt(u.activeDays); } },
+      { label: 'Відповіді', num: true, render: function(u){ return numFmt(u.answers); } },
+      { label: 'Стрік', num: true, render: function(u){ return numFmt(u.maxStreak); } },
+      { label: 'Давність', num: true, render: function(u){ return u.daysSince + ' дн'; } }
+    ]) + '</div>';
+  html += '<div class="card"><h2>Найдовші стріки</h2><div class="hint" style="margin-bottom:10px">серія днів підряд</div>' +
+    activityUserTable(d.topStreak, [
+      { label: 'Стрік', num: true, render: function(u){ return numFmt(u.maxStreak); } },
+      { label: 'Днів', num: true, render: function(u){ return numFmt(u.activeDays); } },
+      { label: 'Відповіді', num: true, render: function(u){ return numFmt(u.answers); } },
+      { label: 'Давність', num: true, render: function(u){ return u.daysSince + ' дн'; } }
+    ]) + '</div>';
+  html += '</div>';
+
+  html += '<div class="grid g2">';
+  html += '<div class="card"><h2>Найвища інтенсивність</h2><div class="hint" style="margin-bottom:10px">відповідей на активний день (2+ дні)</div>' +
+    activityUserTable(d.topRate, [
+      { label: 'Відп./день', num: true, render: function(u){ return dec1(u.avgPerDay); } },
+      { label: 'Відповіді', num: true, render: function(u){ return numFmt(u.answers); } },
+      { label: 'Днів', num: true, render: function(u){ return numFmt(u.activeDays); } },
+      { label: 'Помилки', num: true, render: function(u){ return pctText(u.errorRatePct); } }
+    ]) + '</div>';
+  html += '<div class="card"><h2>Високий рівень помилок</h2><div class="hint" style="margin-bottom:10px">10+ запитів і ≥25% помилок</div>' +
+    activityUserTable((d.risks && d.risks.highError) || [], [
+      { label: 'Помилки', num: true, render: function(u){ return pctText(u.errorRatePct); } },
+      { label: 'Запити', num: true, render: function(u){ return numFmt(u.answers + u.errors); } },
+      { label: 'Днів', num: true, render: function(u){ return numFmt(u.activeDays); } },
+      { label: 'Давність', num: true, render: function(u){ return u.daysSince + ' дн'; } }
+    ], 'Немає користувачів з високим рівнем помилок') + '</div>';
+  html += '</div>';
+
+  html += '<div class="grid g3">';
+  html += '<div class="card"><h2>Застрягли на дозволі</h2><div class="hint" style="margin-bottom:10px">дозвіл поверх вікон є, помічник не запускався</div>' +
+    activityUserTable((d.risks && d.risks.stuckOverlay) || [], [
+      { label: 'Давність', num: true, render: function(u){ return u.daysSince + ' дн'; } },
+      { label: 'Днів', num: true, render: function(u){ return numFmt(u.activeDays); } }
+    ], 'Немає таких користувачів') + '</div>';
+  html += '<div class="card"><h2>Запускали без відповідей</h2><div class="hint" style="margin-bottom:10px">помічник запускався, але жодної відповіді</div>' +
+    activityUserTable((d.risks && d.risks.startedNoAnswer) || [], [
+      { label: 'Давність', num: true, render: function(u){ return u.daysSince + ' дн'; } },
+      { label: 'Запуски', num: true, render: function(u){ return numFmt(u.launches); } }
+    ], 'Немає таких користувачів') + '</div>';
+  html += '<div class="card"><h2>Втрачені активні</h2><div class="hint" style="margin-bottom:10px">20+ відповідей за весь час, не заходили 14+ днів</div>' +
+    activityUserTable((d.risks && d.risks.churnedPower) || [], [
+      { label: 'Всього відп.', num: true, render: function(u){ return numFmt(u.lifeAnswers); } },
+      { label: 'Давність', num: true, render: function(u){ return u.daysSince + ' дн'; } }
+    ], 'Немає таких користувачів') + '</div>';
+  html += '</div>';
+
+  html += '<div class="card" id="dqCard">' + dataQualityHtml(state.duplicates) + '</div>';
+
+  html += '</div>';
+  $('#view').innerHTML = html;
+  bindRangeBar('actrange', state.activityRange, loadActivity);
+  var dqBtn = $('#dqClean');
+  if(dqBtn) dqBtn.addEventListener('click', function(){
+    if(!confirm('Видалити точні дублікати подій і прибрати псевдо-id зі статистики? Це змінює дані в базі.')) return;
+    dqBtn.disabled = true; dqBtn.textContent = 'Очищаю…';
+    api('/api/admin/duplicates/clean', { json: {} }).then(function(res){
+      toast('Видалено дублікатів: ' + numFmt(res.removedDuplicates) + ' · позначено псевдо-id: ' + numFmt(res.flaggedPlaceholders), 'ok');
+      loadActivity();
+    }).catch(function(e){ dqBtn.disabled = false; dqBtn.textContent = 'Очистити дублікати'; toast(e.message, 'err'); });
+  });
+  $$('[data-act-user]').forEach(function(tr){ tr.addEventListener('click', function(){ openUser(tr.getAttribute('data-act-user')); }); });
 }
 
 /* ================= ANSWERS / EVENTS ================= */
@@ -9270,6 +9885,7 @@ export default {
         completion_tokens: num(data.completionTokens), options_count: num(data.optionsCount)
       };
       if (isInternalDevice(entry.manufacturer, entry.model)) return json({ ok: true, ignored: 'internal' });
+      if (isPlaceholderInstallId(entry.install_id)) return json({ ok: true, ignored: 'placeholder_id' });
       {
         const access = await loadAccessControl(env);
         const evVer = String(entry.app_version || '').trim().toLowerCase();
@@ -9593,6 +10209,22 @@ export default {
         const events = await loadSummaryEvents(env);
         const users = buildUserList(events, accessControl);
         return json(queryUsersList(users, params));
+      }
+
+      if (path === '/api/admin/activity') {
+        if (env.DB) return json(await buildActivitySql(env, url));
+        return json(buildActivityMemory(await loadSummaryEvents(env), url));
+      }
+
+      if (path === '/api/admin/duplicates') {
+        if (env.DB) return json(await buildDataQualitySql(env));
+        return json(buildDataQualityMemory(await loadSummaryEvents(env)));
+      }
+
+      if (path === '/api/admin/duplicates/clean' && request.method === 'POST') {
+        const res = await cleanDataQuality(env);
+        await logAction(env, 'clean_duplicates', 'events', 'removed ' + res.removedDuplicates + ' duplicate rows, flagged ' + res.flaggedPlaceholders + ' placeholder ids');
+        return json({ ok: true, ...res });
       }
 
       if (path === '/api/admin/user') {
