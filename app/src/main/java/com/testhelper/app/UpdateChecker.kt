@@ -9,12 +9,17 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Checks for app updates every 2h on app entry/resume and reports whether a
- * newer build should be offered. The owner's stats backend is asked first
- * (`/api/update`) so releases uploaded from the dashboard reach users directly;
- * the public GitHub release endpoint remains as a fallback when the backend is
- * unreachable or STATS_URL is not configured. Results are cached for 2h, failed
- * attempts retry after 10 min, a dismissed version is snoozed for 48h.
+ * Update checks: the app checks silently while it is in the foreground every
+ * 5 minutes (see UpdatePolicy), never waking the device in background. Successful
+ * results are valid for 5 minutes; failed/offline attempts back off exponentially
+ * (2 → 5 → 15 min, reset on success) and only one request may be in flight.
+ * The owner's stats backend is asked first (`/api/update`), the GitHub fallback
+ * is additionally rate-limited to one call per 5 minutes.
+ *
+ * A release the user closed (dialog "Пізніше" or banner "×") stays quiet for
+ * that exact version; only a newer release may prompt again automatically.
+ * Manual checks from Settings bypass the schedule (with a 30 s tap cooldown)
+ * and report failures separately instead of pretending the app is up to date.
  *
  * The server can also control the dialog: title, notes, APK link, whether the
  * "Пізніше" button is shown, whether the Telegram button is shown (and which
@@ -36,20 +41,27 @@ object UpdateChecker {
         val showBanner: Boolean = true
     )
 
+    enum class Status { UPDATE_AVAILABLE, UP_TO_DATE, FAILED, THROTTLED }
+
+    data class CheckResult(
+        val info: Info?,
+        val status: Status,
+        val fromCache: Boolean = false
+    )
+
     private const val LATEST_RELEASE_URL =
         "https://api.github.com/repos/arewfast535-wq/Solver/releases/latest"
     private const val PREFS = "update_checker"
-    private const val CHECK_INTERVAL_MS = 2 * 60 * 60 * 1000L
-    private const val FAIL_RETRY_MS = 10 * 60 * 1000L
-    private const val SNOOZE_MS = 48 * 60 * 60 * 1000L
-    private const val MANUAL_COOLDOWN_MS = 30_000L
     private const val KEY_LAST_CHECK = "last_check_ms"
+    private const val KEY_LAST_ATTEMPT = "last_attempt_ms"
     private const val KEY_LAST_FAIL = "last_fail_ms"
+    private const val KEY_FAIL_COUNT = "fail_count"
     private const val KEY_LAST_MANUAL = "last_manual_check_ms"
+    private const val KEY_LAST_GITHUB = "last_github_attempt_ms"
 
     // The banner is a quiet reminder after "Пізніше": it stays on the home
     // screen while the installed build is outdated. Closing the banner hides
-    // it for the same 48h window as the dialog; a newer release brings it back.
+    // it for that version; a newer release brings it back.
     private const val KEY_BANNER_HIDDEN_VERSION = "banner_hidden_version"
     private const val KEY_BANNER_HIDDEN_AT = "banner_hidden_at_ms"
 
@@ -98,16 +110,15 @@ object UpdateChecker {
         return isNewer(info.version)
     }
 
-    private fun snoozed(prefs: android.content.SharedPreferences, version: String): Boolean {
-        if (prefs.getString("snoozed_version", "") != version) return false
-        return System.currentTimeMillis() - prefs.getLong("snoozed_at_ms", 0L) < SNOOZE_MS
-    }
+    private fun snoozed(prefs: android.content.SharedPreferences, version: String): Boolean =
+        UpdatePolicy.isVersionDismissed(prefs.getString("snoozed_version", ""), version)
 
     fun isSnoozed(context: Context, version: String): Boolean {
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         return snoozed(prefs, version)
     }
 
+    /** The user closed the update dialog for this version: don't auto-open it again. */
     fun snooze(context: Context, version: String) {
         try {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -118,16 +129,14 @@ object UpdateChecker {
         }
     }
 
-    private fun bannerHidden(prefs: android.content.SharedPreferences, version: String): Boolean {
-        if (prefs.getString(KEY_BANNER_HIDDEN_VERSION, "") != version) return false
-        return System.currentTimeMillis() - prefs.getLong(KEY_BANNER_HIDDEN_AT, 0L) < SNOOZE_MS
-    }
+    private fun bannerHidden(prefs: android.content.SharedPreferences, version: String): Boolean =
+        UpdatePolicy.isVersionDismissed(prefs.getString(KEY_BANNER_HIDDEN_VERSION, ""), version)
 
     /**
      * Newer release that should stay visible as an in-app banner. Unlike the
-     * dialog this ignores the 48h snooze, so after "Пізніше" the user still has
-     * a quiet way back to the update. Only an explicit banner close hides it;
-     * the owner can also disable the banner for a release.
+     * dialog this ignores the dialog dismissal, so after "Пізніше" the user
+     * still has a quiet way back to the update. Only an explicit banner close
+     * hides it for this version; the owner can also disable the banner.
      */
     fun bannerInfo(context: Context): Info? {
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -146,6 +155,19 @@ object UpdateChecker {
                 .apply()
         } catch (_: Exception) {
         }
+    }
+
+    /** Milliseconds until the next automatic network attempt (0 = due now). */
+    fun msUntilNextCheckMs(context: Context): Long {
+        if (checking.get()) return UpdatePolicy.INTERRUPTED_ATTEMPT_MS
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return UpdatePolicy.msUntilNextCheck(
+            nowMs = System.currentTimeMillis(),
+            lastSuccessMs = prefs.getLong(KEY_LAST_CHECK, 0L),
+            lastFailMs = prefs.getLong(KEY_LAST_FAIL, 0L),
+            lastAttemptMs = prefs.getLong(KEY_LAST_ATTEMPT, 0L),
+            failCount = prefs.getInt(KEY_FAIL_COUNT, 0)
+        )
     }
 
     private fun parseServerRelease(body: String): Info? {
@@ -236,52 +258,57 @@ object UpdateChecker {
     }
 
     /**
-     * [onResult] is called on a background thread (cached hit may fire
-     * immediately). Passes null when no newer version should be shown.
+     * Silent/scheduled check (force = false) or explicit manual check (force = true).
+     * [onResult] is called on a background thread. A cached newer release may be
+     * reported immediately; automatic callers should respect isSnoozed() so a
+     * dismissed version never re-opens its dialog, while manual checks report
+     * the update regardless (the user asked explicitly).
      */
-    fun check(context: Context, force: Boolean = false, onResult: (Info?) -> Unit) {
+    fun check(context: Context, force: Boolean = false, onResult: (CheckResult) -> Unit) {
         val appContext = context.applicationContext
         val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
         // Instant path: a previously fetched newer release.
         val cachedVersion = prefs.getString("cached_version", "") ?: ""
         val cachedCandidate = if (cachedVersion.isNotBlank()) cachedInfo(prefs, cachedVersion) else null
-        val cached = if (cachedCandidate != null && isNewer(cachedCandidate) &&
-            !snoozed(prefs, cachedVersion)
-        ) {
-            cachedCandidate
-        } else {
-            null
+        val cachedNewer = cachedCandidate?.takeIf { isNewer(it) }
+        val cachedVisible = cachedNewer?.takeIf { force || !snoozed(prefs, it.version) }
+        if (cachedVisible != null) {
+            onResult(CheckResult(cachedVisible, Status.UPDATE_AVAILABLE, fromCache = true))
         }
-        cached?.let(onResult)
 
         val now = System.currentTimeMillis()
-        val lastCheck = prefs.getLong(KEY_LAST_CHECK, 0L)
+        val lastAttempt = prefs.getLong(KEY_LAST_ATTEMPT, 0L)
+        val lastSuccess = prefs.getLong(KEY_LAST_CHECK, 0L)
         val lastFail = prefs.getLong(KEY_LAST_FAIL, 0L)
-        val lastAttempt = maxOf(lastCheck, lastFail)
-        val waitMs = if (lastFail > lastCheck) FAIL_RETRY_MS else CHECK_INTERVAL_MS
+        val failCount = prefs.getInt(KEY_FAIL_COUNT, 0)
+
         if (force) {
-            // A manual check bypasses the 2h/10min window, but a short cooldown
-            // still protects the GitHub API from repeated taps.
+            // A manual check bypasses the 5 min schedule, but protects against
+            // double taps and repeated GitHub fallback calls.
             val lastManual = prefs.getLong(KEY_LAST_MANUAL, 0L)
-            if (lastManual > 0 && now - lastManual < MANUAL_COOLDOWN_MS) {
-                if (cached == null) onResult(null)
+            if (lastManual > 0 && now - lastManual < UpdatePolicy.MANUAL_COOLDOWN_MS) {
+                if (cachedVisible == null) onResult(CheckResult(null, Status.THROTTLED))
                 return
             }
             prefs.edit().putLong(KEY_LAST_MANUAL, now).apply()
-        } else if (now - lastAttempt < waitMs) {
-            // Do not follow a cached hit with null: that would reset the UI.
-            if (cached == null) onResult(null)
-            return
+        } else {
+            val wait = UpdatePolicy.msUntilNextCheck(now, lastSuccess, lastFail, lastAttempt, failCount)
+            if (wait > 0L) {
+                // Not due yet; the cached update (if any) was already emitted above.
+                return
+            }
         }
-        // Resumes can happen in quick succession while a request is in flight.
+        // Resumes/polling can trigger checking while a request is in flight.
         if (!checking.compareAndSet(false, true)) {
-            if (cached == null) onResult(null)
+            if (cachedVisible == null) onResult(CheckResult(null, Status.THROTTLED))
             return
         }
+        // Mark the attempt immediately so parallel loops see it as in-flight.
+        prefs.edit().putLong(KEY_LAST_ATTEMPT, now).apply()
 
         Thread {
-            var fresh: Info? = null
+            var result: CheckResult
             try {
                 var info: Info? = null
                 var ok = false
@@ -290,17 +317,25 @@ object UpdateChecker {
                     info = backend.first
                     ok = true
                 } else {
-                    val gh = fetchFromGithub()
-                    if (gh != null) {
-                        info = gh
-                        ok = true
+                    val startedAt = System.currentTimeMillis()
+                    val lastGithub = prefs.getLong(KEY_LAST_GITHUB, 0L)
+                    val githubAllowed = startedAt - lastGithub >= UpdatePolicy.GITHUB_MIN_INTERVAL_MS
+                    if (githubAllowed) {
+                        prefs.edit().putLong(KEY_LAST_GITHUB, startedAt).apply()
+                        val gh = fetchFromGithub()
+                        if (gh != null) {
+                            info = gh
+                            ok = true
+                        }
                     }
                 }
+                val finishedAt = System.currentTimeMillis()
                 try {
                     if (ok) {
                         val editor = prefs.edit()
-                            .putLong(KEY_LAST_CHECK, System.currentTimeMillis())
+                            .putLong(KEY_LAST_CHECK, finishedAt)
                             .remove(KEY_LAST_FAIL)
+                            .putInt(KEY_FAIL_COUNT, 0)
                         if (info != null) {
                             val parsed = info
                             editor
@@ -334,18 +369,24 @@ object UpdateChecker {
                         editor.apply()
                     } else {
                         prefs.edit()
-                            .putLong(KEY_LAST_FAIL, System.currentTimeMillis())
+                            .putLong(KEY_LAST_FAIL, finishedAt)
+                            .putInt(KEY_FAIL_COUNT, (failCount + 1).coerceAtMost(10))
                             .apply()
                     }
                 } catch (_: Exception) {
                 }
-                fresh = info?.takeIf { isNewer(it) && !snoozed(prefs, it.version) }
+                val fresh = info?.takeIf { isNewer(it) }
+                result = when {
+                    !ok -> CheckResult(null, Status.FAILED)
+                    fresh != null -> CheckResult(fresh, Status.UPDATE_AVAILABLE)
+                    else -> CheckResult(null, Status.UP_TO_DATE)
+                }
+            } catch (_: Exception) {
+                result = CheckResult(null, Status.FAILED)
             } finally {
                 checking.set(false)
             }
-            // If the cached release was already reported, a failed/quiet
-            // refresh must not send a second null result.
-            if (fresh != null || cached == null) onResult(fresh)
+            onResult(result)
         }.start()
     }
 }

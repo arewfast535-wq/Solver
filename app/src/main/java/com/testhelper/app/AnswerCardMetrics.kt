@@ -14,7 +14,7 @@ data class AnswerCardMetrics(
     val headerGapDp: Float,
     /** Subtle circular close button at the right of the header. */
     val closeSizeDp: Float,
-    /** Small coral star brand mark at the left of the header. */
+    /** Small accent star brand mark at the left of the header. */
     val brandSizeDp: Float,
     /** Big answer letter(s) in «Літера» / «Разом» modes. */
     val letterTextSp: Float,

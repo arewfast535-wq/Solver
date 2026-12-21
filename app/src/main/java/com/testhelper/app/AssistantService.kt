@@ -1,5 +1,6 @@
 package com.testhelper.app
 
+import android.animation.ValueAnimator
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,12 +9,13 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.PorterDuff
-import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.RippleDrawable
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -29,6 +31,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -70,8 +74,10 @@ class AssistantService : Service() {
 
     private var bubbleView: BubbleView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
+    private var bubbleResizeAnimator: ValueAnimator? = null
 
     private var answerView: View? = null
+    private val exitingAnswerViews = mutableListOf<View>()
     private var answerJob: Job? = null
     private var answerBubbleJob: Job? = null
 
@@ -119,7 +125,7 @@ class AssistantService : Service() {
                 ensureBubble()
                 applyBubbleSize(effectiveBubbleSizeDp())
                 bubbleView?.applyBaseAlpha(effectiveBubbleAlpha())
-                bubbleView?.setColorScheme(SettingsStore.bubbleColor)
+                applyBubbleStyle()
                 return START_STICKY
             }
         }
@@ -169,6 +175,13 @@ class AssistantService : Service() {
         return START_STICKY
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // "Системна" theme can flip while the overlay is running.
+        applyBubbleStyle()
+        bubbleView?.applyBaseAlpha(effectiveBubbleAlpha())
+    }
+
     override fun onDestroy() {
         fgType = 0
         isRunning = false
@@ -177,7 +190,8 @@ class AssistantService : Service() {
         // destroyed service cannot touch removed overlay views.
         scope.cancel()
         mainHandler.removeCallbacksAndMessages(null)
-        removeAnswerCard()
+        removeAnswerCard(animated = false)
+        removeExitingAnswerViews()
         removeBubble()
         try {
             capturer?.release()
@@ -275,13 +289,18 @@ class AssistantService : Service() {
             SettingsStore.bubbleAlpha
         }
 
+    private fun applyBubbleStyle() {
+        val bv = bubbleView ?: return
+        bv.applyStyle(resolveOverlayPalette(this), SettingsStore.bubbleColor)
+    }
+
     private fun ensureBubble() {
         if (bubbleView != null) return
         val metrics = capturer?.realMetrics() ?: screenMetrics()
         val size = dp(effectiveBubbleSizeDp().toFloat())
 
         val view = BubbleView(this)
-        view.setColorScheme(SettingsStore.bubbleColor)
+        view.applyStyle(resolveOverlayPalette(this), SettingsStore.bubbleColor)
         view.applyBaseAlpha(effectiveBubbleAlpha())
         val params = WindowManager.LayoutParams(
             size, size,
@@ -312,9 +331,11 @@ class AssistantService : Service() {
                     startY = params.y
                     moved = false
                     longPressFired = false
+                    view.setPressedFeedback(true)
                     val r = Runnable {
                         if (!moved) {
                             longPressFired = true
+                            view.setPressedFeedback(false)
                             openApp()
                         }
                     }
@@ -327,6 +348,7 @@ class AssistantService : Service() {
                     val dy = event.rawY - downY
                     if (!moved && (kotlin.math.abs(dx) > dp(8f) || kotlin.math.abs(dy) > dp(8f))) {
                         moved = true
+                        view.setPressedFeedback(false)
                         longPressRunnable?.let { mainHandler.removeCallbacks(it) }
                     }
                     if (moved) {
@@ -343,6 +365,7 @@ class AssistantService : Service() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     longPressRunnable?.let { mainHandler.removeCallbacks(it) }
+                    view.setPressedFeedback(false)
                     if (!moved && !longPressFired) {
                         // Tapping the pill just re-runs the analysis right away.
                         revertBubbleAnswer()
@@ -358,6 +381,7 @@ class AssistantService : Service() {
         bubbleParams = params
         try {
             windowManager.addView(view, params)
+            view.playAppear()
         } catch (e: Exception) {
             bubbleView = null
             bubbleParams = null
@@ -368,6 +392,8 @@ class AssistantService : Service() {
         val bv = bubbleView ?: return
         val prm = bubbleParams ?: return
         if (bv.answerText != null) return // pill width is managed separately
+        bubbleResizeAnimator?.cancel()
+        bubbleResizeAnimator = null
         val sz = dp(sizeDp.toFloat())
         prm.width = sz
         prm.height = sz
@@ -379,30 +405,48 @@ class AssistantService : Service() {
         }
     }
 
-    private fun showAnswerInBubble(text: String) {
+    /** Smoothly morphs the bubble window between the round button and the answer pill. */
+    private fun animateBubbleResize(targetW: Int, targetH: Int) {
         val bv = bubbleView ?: return
-        removeAnswerCard()
-        bv.answerText = text
-        val paint = android.graphics.Paint().apply {
-            textSize = dp(13f).toFloat()
-            typeface = android.graphics.Typeface.create(
-                "sans-serif-medium", android.graphics.Typeface.BOLD
-            )
-        }
-        val targetW = (paint.measureText(text) + dp(52f))
-            .toInt()
-            .coerceIn(dp(110f), dp(240f))
-        val targetH = dp(effectiveBubbleSizeDp().coerceAtLeast(44).toFloat())
-        bubbleParams?.let { prm ->
-            prm.width = targetW
-            prm.height = targetH
-            prm.x = prm.x.coerceIn(0, (metricsWidth() - targetW).coerceAtLeast(0))
-            prm.y = prm.y.coerceIn(0, (metricsHeight() - targetH).coerceAtLeast(0))
+        val prm = bubbleParams ?: return
+        bubbleResizeAnimator?.cancel()
+        val startW = if (prm.width > 0) prm.width else targetW
+        val startH = if (prm.height > 0) prm.height else targetH
+        if (startW == targetW && startH == targetH) return
+        val anim = ValueAnimator.ofFloat(0f, 1f)
+        anim.duration = 190L
+        anim.interpolator = DecelerateInterpolator()
+        anim.addUpdateListener { va ->
+            val f = va.animatedValue as Float
+            val w = (startW + (targetW - startW) * f).toInt()
+            val h = (startH + (targetH - startH) * f).toInt()
+            prm.width = w
+            prm.height = h
+            prm.x = prm.x.coerceIn(0, (metricsWidth() - w).coerceAtLeast(0))
+            prm.y = prm.y.coerceIn(0, (metricsHeight() - h).coerceAtLeast(0))
             try {
                 windowManager.updateViewLayout(bv, prm)
             } catch (_: Exception) {
             }
         }
+        anim.start()
+        bubbleResizeAnimator = anim
+    }
+
+    private fun showAnswerInBubble(text: String) {
+        val bv = bubbleView ?: return
+        removeAnswerCard(animated = true)
+        bv.answerText = text
+        val paint = android.graphics.Paint().apply {
+            textSize = 13f * resources.displayMetrics.scaledDensity
+            typeface = ResourcesCompat.getFont(this@AssistantService, R.font.inter_semibold)
+                ?: android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+        }
+        val targetW = (paint.measureText(text) + dp(58f))
+            .toInt()
+            .coerceIn(dp(104f), dp(250f))
+        val targetH = dp(effectiveBubbleSizeDp().coerceAtLeast(44).toFloat())
+        animateBubbleResize(targetW, targetH)
         answerBubbleJob?.cancel()
         val holdSec = SettingsStore.answerHoldSec
         answerBubbleJob = if (holdSec > 0) {
@@ -419,18 +463,9 @@ class AssistantService : Service() {
         answerBubbleJob?.cancel()
         answerBubbleJob = null
         val bv = bubbleView ?: return
-        bv.answerText = null
+        if (bv.answerText != null) bv.answerText = null
         val sz = dp(effectiveBubbleSizeDp().toFloat())
-        bubbleParams?.let { prm ->
-            prm.width = sz
-            prm.height = sz
-            prm.x = prm.x.coerceIn(0, (metricsWidth() - sz).coerceAtLeast(0))
-            prm.y = prm.y.coerceIn(0, (metricsHeight() - sz).coerceAtLeast(0))
-            try {
-                windowManager.updateViewLayout(bv, prm)
-            } catch (_: Exception) {
-            }
-        }
+        animateBubbleResize(sz, sz)
     }
 
     private fun screenMetrics() = capturer?.realMetrics() ?: run {
@@ -441,10 +476,14 @@ class AssistantService : Service() {
     }
 
     private fun metricsWidth(): Int = screenMetrics().widthPixels
+
     private fun metricsHeight(): Int = screenMetrics().heightPixels
 
     private fun removeBubble() {
+        bubbleResizeAnimator?.cancel()
+        bubbleResizeAnimator = null
         bubbleView?.let {
+            it.animate().cancel()
             try {
                 windowManager.removeView(it)
             } catch (_: Exception) {
@@ -634,7 +673,7 @@ class AssistantService : Service() {
             var bitmap: android.graphics.Bitmap? = null
             val startedMs = System.currentTimeMillis()
             try {
-                removeAnswerCard()
+                removeAnswerCard(animated = false)
                 revertBubbleAnswer()
                 delay(160)
 
@@ -945,7 +984,7 @@ class AssistantService : Service() {
                 return
             }
         }
-        removeAnswerCard()
+        removeAnswerCard(animated = false)
         val answerText = if (result.answers.isEmpty()) {
             "Питання на екрані не знайдено"
         } else {
@@ -1010,15 +1049,15 @@ class AssistantService : Service() {
         letterText: String = "",
         verifyLabel: String = ""
     ) {
-        removeAnswerCard()
+        removeAnswerCard(animated = false)
 
         val density = resources.displayMetrics.density
         fun pd(v: Float) = (v * density).toInt()
+        val op = resolveOverlayPalette(this)
 
         val fontBold = ResourcesCompat.getFont(this, R.font.inter_bold)
         val fontSemi = ResourcesCompat.getFont(this, R.font.inter_semibold)
         val fontRegular = ResourcesCompat.getFont(this, R.font.inter_regular)
-        val fontMedium = ResourcesCompat.getFont(this, R.font.inter_medium)
         val m = AnswerCardMetrics.forSize(SettingsStore.answerCardSize)
 
         val card = LinearLayout(this).apply {
@@ -1027,75 +1066,70 @@ class AssistantService : Service() {
             // to the test underneath); the close button and header still
             // receive their own touches.
             isClickable = true
+            contentDescription = title
             setPadding(
                 pd(m.horizontalPaddingDp),
                 pd(m.topPaddingDp),
                 pd(m.horizontalPaddingDp),
                 pd(m.bottomPaddingDp)
             )
-            // Stealth: dim translucent card with no colored rim.
-            if (SettingsStore.stealthMode && !isError) {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = pd(m.cornerRadiusDp).toFloat()
-                    setColor(0xD91A1A1E.toInt())
-                    setStroke(pd(1f), Color.parseColor("#3A3A42"))
-                }
-            } else {
-                val rim = if (isError) Color.parseColor("#F59E0B") else Color.parseColor("#FF5A2E")
-                val base = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = pd(m.cornerRadiusDp).toFloat()
-                    gradientType = GradientDrawable.LINEAR_GRADIENT
-                    orientation = GradientDrawable.Orientation.TOP_BOTTOM
-                    colors = intArrayOf(
-                        Color.parseColor("#2C2C3C"),
-                        Color.parseColor("#121218")
-                    )
-                    setStroke(pd(1.25f), rim)
-                }
-                // Soft top gloss inside the rim, like the floating bubble.
-                val gloss = GradientDrawable(
-                    GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(0x1FFFFFFF, 0x00FFFFFF)
-                ).apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = pd(m.cornerRadiusDp - 1.5f).toFloat()
-                }
-                val inset = pd(1.5f)
-                background = LayerDrawable(arrayOf<Drawable>(base, gloss)).apply {
-                    setLayerInset(1, inset, inset, inset, inset)
-                }
+            val rimColor = when {
+                isError -> op.danger
+                verifyLabel.isNotBlank() -> op.success
+                else -> op.cardBorder
             }
-            elevation = pd(m.elevationDp).toFloat()
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = pd(m.cornerRadiusDp).toFloat()
+                gradientType = GradientDrawable.LINEAR_GRADIENT
+                orientation = GradientDrawable.Orientation.TOP_BOTTOM
+                colors = intArrayOf(op.cardTop, op.cardBottom)
+                setStroke(
+                    pd(if (isError || verifyLabel.isNotBlank()) 1.25f else 1f),
+                    rimColor
+                )
+            }
+            elevation = pd(if (op.isDark) 4f else m.elevationDp).toFloat()
         }
 
-        // Header row: a small coral star brand mark on the left and a subtle
-        // close button on the right (the whole row drags the card). There is
-        // no gray handle bar — the star replaces it and keeps the card clean.
+        // Header: brand star mark + subtle close button (the whole row drags).
         val header = FrameLayout(this)
         val brand = ImageView(this).apply {
             setImageResource(R.drawable.ic_star_white)
-            setColorFilter(Color.parseColor("#FF7A4A"), PorterDuff.Mode.SRC_IN)
+            setColorFilter(
+                when {
+                    isError -> op.danger
+                    verifyLabel.isNotBlank() -> op.success
+                    else -> op.accent
+                },
+                PorterDuff.Mode.SRC_IN
+            )
             layoutParams = FrameLayout.LayoutParams(
                 pd(m.brandSizeDp), pd(m.brandSizeDp), Gravity.START or Gravity.CENTER_VERTICAL
             )
         }
         val closeView = TextView(this).apply {
             text = "✕"
-            textSize = m.closeSizeDp * 0.48f
+            textSize = m.closeSizeDp * 0.46f
             typeface = fontBold
-            setTextColor(Color.parseColor("#C4C4CF"))
+            setTextColor(op.muted)
             gravity = Gravity.CENTER
             includeFontPadding = false
+            contentDescription = "Закрити"
             layoutParams = FrameLayout.LayoutParams(
                 pd(m.closeSizeDp), pd(m.closeSizeDp), Gravity.END or Gravity.CENTER_VERTICAL
             )
-            background = GradientDrawable().apply {
+            val closeShape = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#1FFFFFFF"))
+                setColor(op.soft)
+                setStroke(pd(1f), op.stroke)
             }
-            setOnClickListener { removeAnswerCard() }
+            background = RippleDrawable(
+                ColorStateList.valueOf(withAlphaArgb(op.accent, 0.22f)),
+                closeShape,
+                null
+            )
+            setOnClickListener { removeAnswerCard(animated = true) }
         }
         header.addView(brand)
         header.addView(closeView)
@@ -1109,10 +1143,8 @@ class AssistantService : Service() {
             } else {
                 fontBold
             }
-            setTextColor(Color.WHITE)
+            setTextColor(op.ink)
             setLineSpacing(0f, 1.12f)
-            // A single letter (or a few letters) reads better centered in the
-            // small card; longer answer texts stay left-aligned.
             gravity = if (letterText.isNotBlank()) Gravity.CENTER_HORIZONTAL else Gravity.START
             setPadding(0, pd(m.headerGapDp), 0, 0)
             maxLines = if (letterText.isNotBlank()) 3 else 6
@@ -1126,7 +1158,7 @@ class AssistantService : Service() {
                 text = body
                 textSize = m.secondaryTextSp
                 typeface = fontSemi
-                setTextColor(Color.parseColor("#ECECF3"))
+                setTextColor(op.body)
                 setLineSpacing(0f, 1.2f)
                 gravity = if (letterText.isNotBlank()) Gravity.CENTER_HORIZONTAL else Gravity.START
                 setPadding(0, pd(m.headerGapDp + 1f), 0, 0)
@@ -1142,7 +1174,7 @@ class AssistantService : Service() {
                 text = detail
                 textSize = m.detailTextSp
                 typeface = fontRegular
-                setTextColor(Color.parseColor("#A7A7B5"))
+                setTextColor(op.muted)
                 setLineSpacing(0f, 1.22f)
                 setPadding(0, pd(m.headerGapDp + 1f), 0, 0)
                 maxLines = 2
@@ -1158,7 +1190,7 @@ class AssistantService : Service() {
                 textSize = m.verifyTextSp
                 typeface = fontSemi
                 gravity = Gravity.CENTER
-                setTextColor(Color.parseColor("#6EE7A0"))
+                setTextColor(op.success)
                 setPadding(
                     pd(m.horizontalPaddingDp * 0.6f),
                     pd(m.headerGapDp * 1.5f),
@@ -1168,8 +1200,8 @@ class AssistantService : Service() {
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = pd(m.cornerRadiusDp * 0.5f).toFloat()
-                    setColor(Color.parseColor("#16281D"))
-                    setStroke(pd(1f), Color.parseColor("#2D6B42"))
+                    setColor(op.successSoft)
+                    setStroke(pd(1f), withAlphaArgb(op.success, 0.34f))
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1371,8 +1403,9 @@ class AssistantService : Service() {
 
         answerView = card
         card.alpha = 0f
-        card.scaleX = 0.94f
-        card.scaleY = 0.94f
+        card.scaleX = 0.95f
+        card.scaleY = 0.95f
+        card.translationY = pd(5f).toFloat()
         try {
             windowManager.addView(card, params)
         } catch (_: Exception) {
@@ -1381,28 +1414,62 @@ class AssistantService : Service() {
         }
         // Soft pop-in so the card does not just flash onto the test.
         card.animate()
-            .alpha(1f).scaleX(1f).scaleY(1f)
-            .setDuration(170L)
-            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .translationY(0f)
+            .setDuration(220L)
+            .setInterpolator(DecelerateInterpolator())
             .start()
 
         answerJob?.cancel()
         answerJob = scope.launch {
             delay(autoDismissMs)
-            removeAnswerCard()
+            removeAnswerCard(animated = true)
         }
     }
 
-    private fun removeAnswerCard() {
+    private fun removeAnswerCard(animated: Boolean = true) {
         answerJob?.cancel()
         answerJob = null
-        answerView?.let {
+        val view = answerView ?: return
+        answerView = null
+        if (!animated) {
+            view.animate().cancel()
+            try {
+                windowManager.removeView(view)
+            } catch (_: Exception) {
+            }
+            return
+        }
+        exitingAnswerViews.add(view)
+        view.animate().cancel()
+        view.animate()
+            .alpha(0f)
+            .scaleX(0.97f)
+            .scaleY(0.97f)
+            .setDuration(140L)
+            .setInterpolator(AccelerateInterpolator())
+            .withEndAction {
+                exitingAnswerViews.remove(view)
+                try {
+                    windowManager.removeView(view)
+                } catch (_: Exception) {
+                }
+            }
+            .start()
+    }
+
+    private fun removeExitingAnswerViews() {
+        val views = exitingAnswerViews.toList()
+        exitingAnswerViews.clear()
+        views.forEach {
+            it.animate().cancel()
             try {
                 windowManager.removeView(it)
             } catch (_: Exception) {
             }
         }
-        answerView = null
     }
 
     // ---------- misc ----------

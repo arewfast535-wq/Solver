@@ -110,6 +110,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -180,6 +181,7 @@ private fun HelperScreen() {
     var updateInfo by remember { mutableStateOf<UpdateChecker.Info?>(null) }
     var updateBanner by remember { mutableStateOf<UpdateChecker.Info?>(null) }
     var updateAutoStart by remember { mutableStateOf(false) }
+    var appForeground by remember { mutableStateOf(true) }
     var gateDecision by remember { mutableStateOf(GateChecker.cachedDecision(context)) }
     var autostartAllowed by remember { mutableStateOf(isAutostartAllowed(context)) }
 
@@ -210,32 +212,62 @@ private fun HelperScreen() {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                appForeground = true
                 refreshStatuses()
-                // Keep the update banner honest: it may reappear after the
-                // quiet window or disappear once the user actually updates.
+                // Keep the update banner honest: it may disappear once the
+                // release is withdrawn or the user updates the app.
                 updateBanner = UpdateChecker.bannerInfo(context)
-                UpdateChecker.check(context) { info ->
-                    if (info != null) {
-                        Handler(Looper.getMainLooper()).post {
-                            updateBanner = UpdateChecker.bannerInfo(context)
-                            // The user may have tapped "Пізніше" while the
-                            // check was in flight: never reopen the dialog.
-                            if (!UpdateChecker.isSnoozed(context, info.version)) {
-                                updateInfo = info
-                            }
-                        }
-                    }
-                }
                 // Re-check access on every return to the foreground: a ban or
                 // min-version rule applied while the app was in the background
                 // must take effect without a cold restart.
                 GateChecker.checkAsync(context, force = true) { decision ->
                     gateDecision = decision
                 }
+            } else if (event == Lifecycle.Event.ON_PAUSE) {
+                appForeground = false
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Foreground-only update polling. UpdateChecker itself enforces the
+    // 5-minute cadence, exponential failure backoff and single-flight guard;
+    // the loop below just wakes at the right time and stops when paused, so
+    // there are no background alarms/wakeups and no battery drain.
+    LaunchedEffect(appForeground) {
+        if (!appForeground) return@LaunchedEffect
+        fun handleSilentResult(result: UpdateChecker.CheckResult) {
+            Handler(Looper.getMainLooper()).post {
+                when (result.status) {
+                    UpdateChecker.Status.UPDATE_AVAILABLE -> {
+                        val info = result.info
+                        if (info != null) {
+                            updateBanner = UpdateChecker.bannerInfo(context)
+                            // A version the user already closed never reopens
+                            // automatically, even though checks keep running.
+                            if (!UpdateChecker.isSnoozed(context, info.version)) {
+                                updateInfo = info
+                            }
+                        }
+                    }
+                    UpdateChecker.Status.UP_TO_DATE -> {
+                        updateBanner = UpdateChecker.bannerInfo(context)
+                    }
+                    else -> Unit
+                }
+            }
+        }
+        UpdateChecker.check(context) { result -> handleSilentResult(result) }
+        while (isActive) {
+            val waitMs = UpdateChecker.msUntilNextCheckMs(context)
+            if (waitMs <= 0L) {
+                UpdateChecker.check(context) { result -> handleSilentResult(result) }
+                delay(15_000L)
+            } else {
+                delay(minOf(waitMs, 30_000L))
+            }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -345,9 +377,25 @@ private fun HelperScreen() {
         Toast.makeText(context, "Вимкнено", Toast.LENGTH_SHORT).show()
     }
 
+    fun sendBubbleUpdate() {
+        if (!AssistantService.isRunning) return
+        val intent = Intent(context, AssistantService::class.java)
+            .setAction(AssistantService.ACTION_UPDATE_BUBBLE)
+            .putExtra(AssistantService.EXTRA_BUBBLE_SIZE, SettingsStore.bubbleSizeDp)
+            .putExtra(AssistantService.EXTRA_BUBBLE_ALPHA, SettingsStore.bubbleAlpha)
+            .putExtra(AssistantService.EXTRA_BUBBLE_COLOR, SettingsStore.bubbleColor)
+            .putExtra(AssistantService.EXTRA_STEALTH, SettingsStore.stealthMode)
+        try {
+            ContextCompat.startForegroundService(context, intent)
+        } catch (_: Exception) {
+        }
+    }
+
     fun setThemeMode(value: String) {
         themeMode = value
         SettingsStore.themeMode = value
+        // Keep the floating button/card in sync with the selected theme.
+        sendBubbleUpdate()
     }
 
     fun openUpdateChannel(overrideUrl: String = "") {
@@ -370,20 +418,6 @@ private fun HelperScreen() {
         if (url.isBlank()) return
         try {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-        } catch (_: Exception) {
-        }
-    }
-
-    fun sendBubbleUpdate() {
-        if (!AssistantService.isRunning) return
-        val intent = Intent(context, AssistantService::class.java)
-            .setAction(AssistantService.ACTION_UPDATE_BUBBLE)
-            .putExtra(AssistantService.EXTRA_BUBBLE_SIZE, SettingsStore.bubbleSizeDp)
-            .putExtra(AssistantService.EXTRA_BUBBLE_ALPHA, SettingsStore.bubbleAlpha)
-            .putExtra(AssistantService.EXTRA_BUBBLE_COLOR, SettingsStore.bubbleColor)
-            .putExtra(AssistantService.EXTRA_STEALTH, SettingsStore.stealthMode)
-        try {
-            ContextCompat.startForegroundService(context, intent)
         } catch (_: Exception) {
         }
     }
@@ -1746,11 +1780,11 @@ private fun SettingsScreen(
             Text("Колір зірки", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = p.muted)
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 val schemeColors = listOf(
-                    Color(0xFF34343F) to "Корал",
-                    Color(0xFF3B82F6) to "Синя",
-                    Color(0xFF10B981) to "Зелена",
-                    Color(0xFF8B5CF6) to "Фіолет",
-                    Color(0xFFFFFFFF) to "Біла"
+                    p.accentFill to "Тема",
+                    Color(0xFF2F668A) to "Океан",
+                    Color(0xFF1C7A66) to "Смарагд",
+                    Color(0xFF343B44) to "Графіт",
+                    Color(0xFFFFFFFF) to "Світла"
                 )
                 schemeColors.forEachIndexed { idx, entry ->
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1772,7 +1806,11 @@ private fun SettingsScreen(
                                     "✓",
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (idx == 4) Color(0xFF141821) else Color.White
+                                    color = when (idx) {
+                                        0 -> p.onAccent
+                                        4 -> Color(0xFF141821)
+                                        else -> Color.White
+                                    }
                                 )
                             }
                         }
@@ -1807,16 +1845,25 @@ private fun SettingsScreen(
                     if (!updateChecking) {
                         updateChecking = true
                         updateCheckMessage = ""
-                        // Manual check: bypass the 2h automatic-check cache, but
-                        // keep the short cooldown inside UpdateChecker.
-                        UpdateChecker.check(context, force = true) { info ->
+                        // Manual check bypasses the foreground schedule (with a
+                        // short tap cooldown + GitHub fallback limit inside).
+                        UpdateChecker.check(context, force = true) { result ->
                             Handler(Looper.getMainLooper()).post {
                                 updateChecking = false
-                                if (info != null) {
-                                    updateCheckMessage = "Доступна версія ${info.version}"
-                                    onUpdateFound(info)
-                                } else {
-                                    updateCheckMessage = "У вас остання версія"
+                                when (result.status) {
+                                    UpdateChecker.Status.UPDATE_AVAILABLE -> {
+                                        val info = result.info
+                                        if (info != null) {
+                                            updateCheckMessage = "Доступна версія ${info.version}"
+                                            onUpdateFound(info)
+                                        }
+                                    }
+                                    UpdateChecker.Status.UP_TO_DATE ->
+                                        updateCheckMessage = "У вас остання версія"
+                                    UpdateChecker.Status.FAILED ->
+                                        updateCheckMessage = "Не вдалося перевірити. Перевірте інтернет."
+                                    UpdateChecker.Status.THROTTLED ->
+                                        updateCheckMessage = "Зачекайте кілька секунд і спробуйте ще раз."
                                 }
                             }
                         }

@@ -1,29 +1,35 @@
 package com.testhelper.app
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PathMeasure
-import android.graphics.PixelFormat
 import android.graphics.RectF
-import android.graphics.drawable.Drawable
+import android.graphics.Shader
+import android.graphics.Typeface
 import android.os.SystemClock
 import android.view.View
-import androidx.core.content.ContextCompat
-import kotlin.math.abs
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
+import androidx.core.content.res.ResourcesCompat
 import kotlin.math.sin
 
 /**
- * The floating circular button. Draws a gradient-like disc, a bolt glyph,
- * and (while busy) a rotating progress arc around it.
+ * Floating assistant button rendered in the same restrained visual language
+ * as the app: soft shadow, tonal disc/pill, crisp star mark, animated answer
+ * pill, tactile press feedback and a quiet loading arc while busy.
  */
 class BubbleView(context: Context) : View(context) {
 
     var busy: Boolean = false
         set(value) {
+            if (field == value) return
             field = value
+            if (value) startSpin() else stopSpin()
             invalidate()
         }
 
@@ -31,20 +37,52 @@ class BubbleView(context: Context) : View(context) {
     var answerText: String? = null
         set(value) {
             field = value
+            if (value != null) {
+                pillText = value
+                animatePill(1f)
+            } else {
+                animatePill(0f)
+            }
             invalidate()
         }
 
+    private var pillText: String? = null
+    private var pillProgress: Float = 0f
+    private var pillAnimator: ValueAnimator? = null
+
     private var baseAlpha: Float = 1f
     private var compact: Boolean = false
+    private var appearing: Boolean = false
+    private var pressScale: Float = 1f
+    private var pressAnimator: ValueAnimator? = null
+
+    private var colors: BubbleScheme = BubbleScheme(
+        top = Color.parseColor("#343B44"),
+        bottom = Color.parseColor("#20252B"),
+        mark = Color.parseColor("#F3F4F5"),
+        rim = Color.parseColor("#33FFFFFF"),
+        progress = Color.parseColor("#F3F4F5"),
+        answerTop = Color.parseColor("#343B44"),
+        answerBottom = Color.parseColor("#20252B"),
+        answerText = Color.parseColor("#F3F4F5"),
+        answerMark = Color.parseColor("#F3F4F5")
+    )
+
+    internal fun applyStyle(palette: OverlayPalette, schemeIndex: Int) {
+        colors = bubbleSchemeFor(palette, schemeIndex)
+        invalidate()
+    }
 
     fun applyBaseAlpha(value: Float) {
         baseAlpha = value.coerceIn(0.25f, 1f)
-        alpha = if (compact) baseAlpha * 0.55f else baseAlpha
+        if (!appearing) {
+            alpha = if (compact) baseAlpha * 0.55f else baseAlpha
+        }
     }
 
     /**
-     * Compact "working" look used while a screenshot is being taken:
-     * the button shrinks and fades a little instead of disappearing.
+     * Compact "working" look: the button scales down and fades a little.
+     * Kept for compatibility; the busy state itself now uses the loading arc.
      */
     fun setCompactMode(value: Boolean) {
         if (compact == value) return
@@ -52,7 +90,7 @@ class BubbleView(context: Context) : View(context) {
         animate().cancel()
         if (value) {
             animate()
-                .scaleX(0.48f).scaleY(0.48f).alpha(baseAlpha * 0.55f)
+                .scaleX(0.78f).scaleY(0.78f).alpha(baseAlpha * 0.60f)
                 .setDuration(160).start()
         } else {
             animate()
@@ -61,220 +99,262 @@ class BubbleView(context: Context) : View(context) {
         }
     }
 
-    private val starIcon: Drawable? = ContextCompat.getDrawable(context, R.drawable.ic_star_white)
-    private val starDarkIcon: Drawable? = ContextCompat.getDrawable(context, R.drawable.ic_star)
-
-    private var scheme: Int = 0
-    private var rimColorInt: Int = Color.parseColor("#FF4D2E")
-
-    fun setColorScheme(index: Int) {
-        val s = index.coerceIn(0, 4)
-        scheme = s
-        rimColorInt = Color.parseColor(
-            listOf("#FF4D2E", "#93C5FD", "#6EE7B7", "#C4B5FD", "#17171B")[s]
-        )
-        refreshShader()
-        invalidate()
+    fun playAppear() {
+        appearing = true
+        alpha = 0f
+        scaleX = 0.72f
+        scaleY = 0.72f
+        post {
+            animate()
+                .alpha(if (compact) baseAlpha * 0.55f else baseAlpha)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(260L)
+                .setInterpolator(DecelerateInterpolator())
+                .withEndAction { appearing = false }
+                .start()
+        }
     }
 
-    private fun refreshShader() {
-        if (width == 0 || height == 0) return
-        val pairs = listOf(
-            Color.parseColor("#34343F") to Color.parseColor("#131318"),
-            Color.parseColor("#3B82F6") to Color.parseColor("#1D4ED8"),
-            Color.parseColor("#10B981") to Color.parseColor("#065F46"),
-            Color.parseColor("#8B5CF6") to Color.parseColor("#5B21B6"),
-            Color.parseColor("#FFFFFF") to Color.parseColor("#D8D8DC")
-        )
-        val (c1, c2) = pairs[scheme]
-        val radius = minOf(width, height) / 2f
-        val cx = width / 2f
-        val cy = height / 2f
-        discPaint.shader = android.graphics.RadialGradient(
-            cx - radius * 0.35f, cy - radius * 0.45f, radius * 1.9f,
-            c1, c2,
-            android.graphics.Shader.TileMode.CLAMP
-        )
+    fun setPressedFeedback(pressed: Boolean) {
+        val target = if (pressed) 0.92f else 1f
+        if (pressAnimator?.isRunning != true && pressScale == target) return
+        pressAnimator?.cancel()
+        val anim = ValueAnimator.ofFloat(pressScale, target)
+        anim.duration = if (pressed) 90L else 190L
+        anim.interpolator = if (pressed) DecelerateInterpolator() else OvershootInterpolator(1.3f)
+        anim.addUpdateListener {
+            pressScale = it.animatedValue as Float
+            invalidate()
+        }
+        anim.start()
+        pressAnimator = anim
     }
+
+    private fun animatePill(target: Float) {
+        pillAnimator?.cancel()
+        val start = pillProgress
+        if (start == target) return
+        val anim = ValueAnimator.ofFloat(start, target)
+        anim.duration = if (target > start) 190L else 140L
+        anim.interpolator = if (target > start) DecelerateInterpolator() else DecelerateInterpolator(1.4f)
+        anim.addUpdateListener {
+            pillProgress = it.animatedValue as Float
+            invalidate()
+        }
+        anim.addListener(object : android.animation.AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: android.animation.Animator) {
+                if (target <= 0f && answerText == null) {
+                    pillText = null
+                    pillProgress = 0f
+                    invalidate()
+                }
+            }
+        })
+        anim.start()
+        pillAnimator = anim
+    }
+
     private val discPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        color = Color.parseColor("#FF4D2E")
-    }
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0x33000000
+        color = Color.BLACK
     }
-    private val glossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = 0x30FFFFFF
+    private val glossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
     }
+    private val progressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val markPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
         textAlign = Paint.Align.CENTER
-        typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+        typeface = ResourcesCompat.getFont(context, R.font.inter_semibold)
+            ?: Typeface.create("sans-serif-medium", Typeface.BOLD)
+    }
+
+    private val starPath = Path().apply {
+        moveTo(12f, 1f)
+        cubicTo(13.4f, 6.8f, 17.2f, 10.6f, 23f, 12f)
+        cubicTo(17.2f, 13.4f, 13.4f, 17.2f, 12f, 23f)
+        cubicTo(10.6f, 17.2f, 6.8f, 13.4f, 1f, 12f)
+        cubicTo(6.8f, 10.6f, 10.6f, 6.8f, 12f, 1f)
+        close()
+    }
+
+    private fun drawStar(canvas: Canvas, cx: Float, cy: Float, size: Float, color: Int, alpha: Float) {
+        if (alpha <= 0.002f || size <= 0f) return
+        markPaint.color = color
+        markPaint.alpha = (alpha.coerceIn(0f, 1f) * 255f).toInt()
+        canvas.save()
+        canvas.translate(cx - size / 2f, cy - size / 2f)
+        canvas.scale(size / 24f, size / 24f)
+        canvas.drawPath(starPath, markPaint)
+        canvas.restore()
     }
 
     private val animTick = object : Runnable {
         override fun run() {
             invalidate()
-            if (busy) postDelayed(this, 16)
+            if (busy) postOnAnimation(this)
         }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (busy) post(animTick)
+        if (busy) postOnAnimation(animTick)
     }
 
     override fun onDetachedFromWindow() {
         removeCallbacks(animTick)
+        pillAnimator?.cancel()
+        pressAnimator?.cancel()
+        animate().cancel()
         super.onDetachedFromWindow()
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        refreshShader()
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
         val cx = w / 2f
         val cy = h / 2f
         val density = resources.displayMetrics.density
-        val inset = if (busy) 8f else 4f
+        val uptime = SystemClock.uptimeMillis()
+
+        // Subtle press + busy breathing, kept inside the window bounds.
+        val breathing = if (busy) 1f + 0.018f * sin(uptime / 220.0).toFloat() else 1f
+        canvas.save()
+        canvas.scale(pressScale * breathing, pressScale * breathing, cx, cy)
+
+        val inset = 4f * density
         val rectW = w - inset * 2f
         val rectH = h - inset * 2f
-        val corner = if (answerText != null) {
-            rectH / 2f
-        } else {
-            minOf(rectW, rectH) * 0.32f
-        }
+        val showPill = pillText != null && pillProgress > 0.001f
+        val answerOrAnimating = answerText != null || (pillText != null && pillProgress > 0.01f)
+        val corner = if (answerOrAnimating) rectH / 2f else minOf(rectW, rectH) * 0.31f
         val outer = RectF(cx - rectW / 2f, cy - rectH / 2f, cx + rectW / 2f, cy + rectH / 2f)
+        val shapePath = Path().apply { addRoundRect(outer, corner, corner, Path.Direction.CW) }
 
-        // soft layered shadow below the shape
-        val shadowA = shadowPaint.alpha
-        listOf(9f to 26, 5f to 42, 2.5f to 64).forEach { (off, a) ->
-            shadowPaint.alpha = a
-            val shadowRect = RectF(outer.left, outer.top + off, outer.right, outer.bottom + off)
-            canvas.drawRoundRect(shadowRect, corner, corner, shadowPaint)
-        }
-        shadowPaint.alpha = shadowA
-
-        if (answerText != null && scheme != 4) {
-            // Answer pill: signature coral gradient instead of the scheme disc.
-            pillPaint.shader = android.graphics.LinearGradient(
-                outer.left, outer.top, outer.right, outer.bottom,
-                Color.parseColor("#FF5A2E"), Color.parseColor("#FF8A3D"),
-                android.graphics.Shader.TileMode.CLAMP
-            )
-            canvas.drawRoundRect(outer, corner, corner, pillPaint)
-        } else {
-            canvas.drawRoundRect(outer, corner, corner, discPaint)
+        // Soft layered shadow below the shape.
+        val baseShadowAlpha = if (showPill && pillProgress > 0.5f) 1f else 1f
+        listOf(3.2f * density to 34, 5.5f * density to 22, 1.5f * density to 46).forEach { (off, a) ->
+            shadowPaint.alpha = (a * baseShadowAlpha).toInt()
+            val sr = RectF(outer.left + density * 0.5f, outer.top + off, outer.right - density * 0.5f, outer.bottom + off)
+            canvas.drawRoundRect(sr, corner, corner, shadowPaint)
         }
 
-        // gloss highlight clipped to the shape
-        val clipPath = Path().apply { addRoundRect(outer, corner, corner, Path.Direction.CW) }
-        canvas.save()
-        canvas.clipPath(clipPath)
-        val gloss = RectF(
-            outer.left + rectW * 0.06f, outer.top + rectH * 0.02f,
-            outer.left + rectW * 0.62f, outer.top + rectH * 0.45f
+        // Tonal disc (or answer pill base when the pill is visible).
+        val discShader = LinearGradient(
+            outer.left, outer.top, outer.right, outer.bottom,
+            colors.top, colors.bottom, Shader.TileMode.CLAMP
         )
-        canvas.drawOval(gloss, glossPaint)
+        discPaint.shader = discShader
+        discPaint.alpha = 255
+        canvas.drawRoundRect(outer, corner, corner, discPaint)
+
+        // Very soft top highlight for depth (clipped to the shape).
+        canvas.save()
+        canvas.clipPath(shapePath)
+        glossPaint.shader = LinearGradient(
+            outer.left, outer.top, outer.left, outer.top + rectH * 0.62f,
+            Color.argb(26, 255, 255, 255), Color.TRANSPARENT, Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(outer.left, outer.top, outer.right, outer.top + rectH * 0.62f, glossPaint)
         canvas.restore()
 
-        // coral rim inside the edge
-        val rimInset = 1.6f * density
+        // Hairline rim.
+        borderPaint.color = colors.rim
+        borderPaint.alpha = 255
+        borderPaint.strokeWidth = 1f * density
+        val rimInset = 0.8f * density
         val rim = RectF(
             outer.left + rimInset, outer.top + rimInset,
             outer.right - rimInset, outer.bottom - rimInset
         )
         val rimCorner = (corner - rimInset).coerceAtLeast(2f)
-        ringPaint.alpha = 150
-        ringPaint.color = rimColorInt
-        ringPaint.strokeWidth = 1.5f * density
-        canvas.drawRoundRect(rim, rimCorner, rimCorner, ringPaint)
+        canvas.drawRoundRect(rim, rimCorner, rimCorner, borderPaint)
 
-        // Loading progress travels along the rounded-rect contour (the rim).
+        // Loading arc travels quietly around the rim while busy.
         if (busy) {
-            ringPaint.alpha = 255
-            ringPaint.strokeWidth = 3.2f * density
+            progressPaint.color = colors.progress
+            progressPaint.alpha = 235
+            progressPaint.strokeWidth = 2.5f * density
             val contour = Path().apply { addRoundRect(rim, rimCorner, rimCorner, Path.Direction.CW) }
             val measure = PathMeasure(contour, true)
             val len = measure.length
             if (len > 0f) {
-                val segLen = len * 0.24f
-                val start = (SystemClock.uptimeMillis() / 5f) % len
+                val segLen = len * 0.26f
+                val start = (uptime / 4.2f) % len
                 val seg = Path()
                 if (start + segLen <= len) {
                     measure.getSegment(start, start + segLen, seg, true)
-                    canvas.drawPath(seg, ringPaint)
+                    canvas.drawPath(seg, progressPaint)
                 } else {
-                    val first = Path()
-                    measure.getSegment(start, len, first, true)
-                    canvas.drawPath(first, ringPaint)
+                    measure.getSegment(start, len, seg, true)
+                    canvas.drawPath(seg, progressPaint)
                     val second = Path()
                     measure.getSegment(0f, segLen - (len - start), second, true)
-                    canvas.drawPath(second, ringPaint)
+                    canvas.drawPath(second, progressPaint)
                 }
             }
-            ringPaint.alpha = 120
         }
 
-        val txt = answerText
-        if (txt != null) {
-            // Pill mode: small star at the left, answer text centered.
-            val starSize = 15f * density
-            (if (scheme == 4) starDarkIcon else starIcon)?.let { d ->
-                d.setBounds(
-                    (outer.left + 11f * density).toInt(),
-                    (cy - starSize / 2f).toInt(),
-                    (outer.left + 11f * density + starSize).toInt(),
-                    (cy + starSize / 2f).toInt()
-                )
-                d.draw(canvas)
-            }
-            val baseSize = 13f * density
-            textPaint.color = if (scheme == 4) Color.parseColor("#17171B") else Color.WHITE
+        val txt = pillText
+        if (showPill && txt != null) {
+            val p = pillProgress.coerceIn(0f, 1f)
+            // Pill surface fades in above the disc while the window expands.
+            pillPaint.shader = LinearGradient(
+                outer.left, outer.top, outer.right, outer.bottom,
+                colors.answerTop, colors.answerBottom, Shader.TileMode.CLAMP
+            )
+            pillPaint.alpha = (p * 255f).toInt()
+            canvas.drawRoundRect(outer, corner, corner, pillPaint)
+
+            // Faint rim on the pill for crispness.
+            borderPaint.color = colors.answerMark
+            borderPaint.alpha = (p * 46f).toInt()
+            borderPaint.strokeWidth = 1f * density
+            canvas.drawRoundRect(rim, rimCorner, rimCorner, borderPaint)
+
+            val starSize = minOf(rectH * 0.36f, 17f * density)
+            val starCx = outer.left + 15f * density
+            drawStar(canvas, starCx, cy, starSize, colors.answerMark, p)
+
+            val baseSize = 13f * resources.displayMetrics.scaledDensity
+            textPaint.color = colors.answerText
+            textPaint.alpha = (p * 255f).toInt()
             textPaint.textSize = baseSize
             val measured = textPaint.measureText(txt)
-            val avail = rectW - 46f * density
-            val scale = if (measured > avail && measured > 0f) {
-                (avail / measured).coerceAtLeast(0.62f)
-            } else {
-                1f
-            }
-            textPaint.textSize = baseSize * scale
+            val textLeft = outer.left + 15f * density + starSize / 2f + 8f * density
+            val rightPad = 14f * density
+            val avail = (outer.right - rightPad - textLeft).coerceAtLeast(1f)
+            val fit = if (measured > avail && measured > 0f) (avail / measured).coerceAtLeast(0.62f) else 1f
+            textPaint.textSize = baseSize * fit
+            val textCx = textLeft + avail / 2f
             val textY = cy - (textPaint.descent() + textPaint.ascent()) / 2f
-            canvas.drawText(txt, cx + 9f * density, textY, textPaint)
-        } else {
-            // white star glyph (gently pulsing while busy)
-            (if (scheme == 4) starDarkIcon else starIcon)?.let { d ->
-                val pulse = if (busy) {
-                    1f + 0.10f * kotlin.math.sin(SystemClock.uptimeMillis() / 180.0).toFloat()
-                } else {
-                    1f
-                }
-                val size = minOf(rectW, rectH) * 0.52f * pulse
-                d.setBounds(
-                    (cx - size / 2).toInt(),
-                    (cy - size / 2).toInt(),
-                    (cx + size / 2).toInt(),
-                    (cy + size / 2).toInt()
-                )
-                d.draw(canvas)
-            }
+            canvas.drawText(txt, textCx, textY, textPaint)
         }
+
+        // Centered star mark (pulses gently while busy, fades under the pill).
+        val starAlphaBase = if (answerOrAnimating) (1f - pillProgress).coerceIn(0f, 1f) else 1f
+        if (starAlphaBase > 0.01f) {
+            val pulse = if (busy) 1f + 0.07f * sin(uptime / 180.0).toFloat() else 1f
+            val size = minOf(rectW, rectH) * 0.50f * pulse
+            drawStar(canvas, cx, cy, size, colors.mark, starAlphaBase)
+        }
+
+        canvas.restore()
     }
 
     fun startSpin() {
         removeCallbacks(animTick)
-        post(animTick)
+        if (busy) postOnAnimation(animTick)
     }
 
     fun stopSpin() {
