@@ -161,8 +161,9 @@ object AiClient {
             } else {
                 append("Analyze the test/question on this screenshot. Find the correct answer(s), give boxes for them, and a short explanation in $langName.")
                 if (!searchContext.isNullOrBlank()) {
-                    append("\n\nAdditional search results:\n")
+                    append("\n\nAdditional context and verification instructions:\n")
                     append(searchContext)
+                    append("\n\nSolve from scratch from this screenshot and the question text. Do not assume any earlier answer was correct: transcribe every option again, verify the calculation/rule, and check that the chosen visible label and option text point to the same option.")
                 }
             }
         }
@@ -1575,17 +1576,47 @@ object AiClient {
             )
         } else ""
 
+        val solutionText = obj.optString("solution", "").trim()
+        val explanationText = obj.optString("explanation", "").trim()
+        val allChoiceAnswers = dedupedAnswers.isNotEmpty() &&
+            dedupedAnswers.all { !it.isInput && it.text.isNotBlank() }
+        val pairAnswer = dedupedAnswers.any { a ->
+            Regex("^\\d+\\s*[-–—]\\s*.+$").matches(a.letter.trim()) ||
+                Regex("^\\s*\\d+\\s*[-–—]\\s*.+$").containsMatchIn(a.text.trim())
+        }
+        val selectionIssue = if (allOptions.size >= 2) {
+            OptionResolver.selectionIssue(
+                question = questionText,
+                answerCount = dedupedAnswers.size,
+                allChoiceAnswers = allChoiceAnswers,
+                matchingLike = pairAnswer
+            )
+        } else ""
+        val explanationIssue = if (allChoiceAnswers && allOptions.size >= 2) {
+            OptionResolver.explanationIssue(
+                solution = solutionText,
+                explanation = explanationText,
+                answerTexts = dedupedAnswers.map { it.text },
+                options = allOptions,
+                info = labelInfo,
+                cyrillicContext = cyrillicContext
+            )
+        } else ""
+        val combinedIssue = listOf(rawIssue, selectionIssue, explanationIssue)
+            .filter { it.isNotBlank() }
+            .joinToString(",")
+
         return AnalysisResult(
             question = questionText.trim(),
             questionBox = questionBox,
             answers = dedupedAnswers,
             options = allOptions,
             labelsVisible = labelInfo.hasVisibleLabels,
-            explanation = obj.optString("explanation", "").trim(),
+            explanation = explanationText,
             confidence = obj.optDouble("confidence", 0.0),
             needsSearch = obj.optBoolean("needs_search", false),
             searchQuery = obj.optString("search_query", "").trim(),
-            answerIssue = rawIssue
+            answerIssue = combinedIssue
         )
     }
 

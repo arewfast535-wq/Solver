@@ -841,9 +841,10 @@ class AssistantService : Service() {
                     }
                 }
 
-                // Fast first pass. Unsure answers get ONE careful second
-                // pass — merged with the web-search refinement when search
-                // is needed, so slow cases cost 2 requests instead of 3.
+                // Fast first pass. Unsure answers, deterministic contradictions
+                // and low-confidence replies get ONE independent second pass.
+                // It re-solves from the image without seeing the first answer
+                // (anchoring would make the model defend its earlier choice).
                 val escalateThreshold = when (mode) {
                     AssistMode.AUTO -> 0.75
                     AssistMode.BALANCED -> 0.88
@@ -854,12 +855,15 @@ class AssistantService : Service() {
                 // resolved by position; re-check it with the image even when
                 // the model claims high confidence.
                 val inferredFromOrder = result.answers.any { it.textInferred }
-                // The model's own letter and text disagree, or the answer text
-                // names no visible option: re-check even at confidence 1.0.
+                // The model's own letter/text disagree, the answer contradicts
+                // the question wording or its own solution: re-check even at
+                // confidence 1.0.
                 val inconsistent = result.answerIssue.isNotBlank()
+                val alwaysSecondPass = mode == AssistMode.MAX && result.answers.isNotEmpty()
                 val needsDeepCheck = !fromCache &&
                     (mode != AssistMode.FAST || inconsistent) &&
-                    (result.confidence < escalateThreshold ||
+                    (alwaysSecondPass ||
+                        result.confidence < escalateThreshold ||
                         (result.needsSearch && result.confidence < 0.92) ||
                         inferredFromOrder ||
                         inconsistent)
@@ -876,20 +880,19 @@ class AssistantService : Service() {
                                     else -> AssistMode.BALANCED
                                 },
                                 languageCode = language,
-                                searchContext = "Your first quick answer may be wrong " +
-                                    "(confidence ${result.confidence}). Re-evaluate carefully from the image." +
-                                    when (result.answerIssue) {
-                                        "letter_text_mismatch" ->
-                                            " In your previous reply the letter and the answer text pointed at DIFFERENT options — check the visible label of the chosen option and return the correct label and its exact text."
-                                        "text_no_option" ->
-                                            " In your previous reply the answer text did not match any of the listed options exactly — copy the chosen option text exactly as shown."
-                                        else -> ""
-                                    },
-                                previousJson = AiClient.resultToJson(result),
+                                searchContext = verificationContext(result),
+                                previousJson = null,
                                 includeImage = true
                             )
                         }
-                        if (r2.answers.isNotEmpty()) result = mergeInputFlags(r2, result)
+                        if (r2.answers.isNotEmpty()) {
+                            // Prefer a clean independent result; if it still
+                            // contradicts itself, keep the other consistent one.
+                            val preferSecond = r2.answerIssue.isBlank() ||
+                                result.answerIssue.isNotBlank() ||
+                                result.answers.isEmpty()
+                            if (preferSecond) result = mergeInputFlags(r2, result)
+                        }
                     } catch (_: Exception) {
                     }
                 }
@@ -920,8 +923,15 @@ class AssistantService : Service() {
                                 )
                             }
                             if (r2.answers.isNotEmpty()) {
-                                result = mergeInputFlags(r2, result)
-                                exaVerified = true
+                                // Keep the previous answer when the search pass
+                                // returns a self-contradictory result and the
+                                // previous one was consistent.
+                                val preferExa = r2.answerIssue.isBlank() ||
+                                    result.answerIssue.isNotBlank()
+                                if (preferExa) {
+                                    result = mergeInputFlags(r2, result)
+                                    exaVerified = true
+                                }
                             }
                         } catch (_: Exception) {
                         }
@@ -998,6 +1008,58 @@ class AssistantService : Service() {
         }
     }
 
+    /** Anti-anchoring instructions for the independent second pass. */
+    private fun verificationContext(result: AnalysisResult): String {
+        val issues = result.answerIssue.split(',')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .toSet()
+        val parts = mutableListOf(
+            "Independent verification pass: solve the question again from scratch from this screenshot. " +
+                "Do not assume any earlier answer was correct — re-read the question and EVERY option exactly, " +
+                "show your own calculation/rule check, and compare every option with the computed result.",
+            "Check that the chosen visible label and the chosen option text refer to the same option, " +
+                "and that the answer matches the question wording (one correct answer vs several correct answers)."
+        )
+        if ("letter_text_mismatch" in issues) {
+            parts.add(
+                "In an earlier attempt the letter and the answer text pointed at DIFFERENT options: " +
+                    "verify the visible label of the chosen option and return its correct label and exact text."
+            )
+        }
+        if ("text_no_option" in issues) {
+            parts.add(
+                "In an earlier attempt the answer text did not match any listed option exactly: " +
+                    "copy the chosen option text exactly as shown."
+            )
+        }
+        if ("single_answer_multiple" in issues) {
+            parts.add("The question asks for exactly ONE correct answer: return only the single best option.")
+        }
+        if ("answers_count_mismatch" in issues || "multi_answer_missing" in issues) {
+            parts.add(
+                "Check the question wording for the required number of correct options; " +
+                    "if it is multiple-select, return EVERY correct option as a separate answers entry."
+            )
+        }
+        if ("solution_letter_mismatch" in issues) {
+            parts.add(
+                "In an earlier attempt the solution concluded with a different option letter than the selected answer: " +
+                    "make sure the final answer follows from the solution and carries the correct visible label."
+            )
+        }
+        if ("solution_sign_mismatch" in issues) {
+            parts.add(
+                "In an earlier attempt the sign of the numeric answer disagreed with the calculation: " +
+                    "recompute the signs carefully and verify that the chosen option matches the computed value."
+            )
+        }
+        if (issues.isEmpty()) {
+            parts.add("If two options look plausible, re-check the exact wording (NOT/EXCEPT/only/at least) and every calculation step.")
+        }
+        return parts.joinToString(" ")
+    }
+
     /** Refinement passes may drop `input`/`letter` flags; restore them by matching answer text. */
     private fun mergeInputFlags(current: AnalysisResult, previous: AnalysisResult): AnalysisResult {
         val merged = current.answers.map { a ->
@@ -1008,8 +1070,10 @@ class AssistantService : Service() {
             )
         }
         return current.copy(
+            question = current.question.ifBlank { previous.question },
             questionBox = current.questionBox ?: previous.questionBox,
             answers = merged,
+            options = current.options.ifEmpty { previous.options },
             // A refinement pass without an options list must not make the UI
             // think the page suddenly has visible option labels.
             labelsVisible = if (current.options.isNotEmpty()) {

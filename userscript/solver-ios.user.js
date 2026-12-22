@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.10.2
+// @version      0.10.3
 // @description  Плаваюча кнопка та картка відповіді на сторінці тесту: читає питання і варіанти зі сторінки та показує правильну відповідь. Працює на вашому API-ключі.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -26,7 +26,7 @@
   var SOLVER_TOKEN = '';
   // Має збігатися з @version у шапці: сервер показує цю версію в адмінці й
   // може заблокувати старі скрипти, вимагаючи перевстановити актуальний.
-  var SCRIPT_VERSION = '0.10.2';
+  var SCRIPT_VERSION = '0.10.3';
 
   // Anonymous usage statistics (same dashboard as Android): a random install
   // id kept in localStorage, install/daily-open pings. No question contents
@@ -315,6 +315,7 @@
   function getCachedAnswer(sig) {
     var hit = cacheRead()[sig];
     if (!hit || !hit.ans) return null;
+    if (hit.ans.issue) return null;
     if (Date.now() - (hit.ts || 0) > CACHE_TTL) return null;
     return hit.ans;
   }
@@ -1956,6 +1957,277 @@
     return selectedIndexes;
   }
 
+  // --- Deterministic answer verification checks (mirrors Android OptionResolver) ---
+  function normalizeCuesJS(text) {
+    return String(text == null ? '' : text).toLowerCase()
+      .replace(/[’ʼ`]/g, "'")
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  function countFromWordJS(token) {
+    var t = String(token == null ? '' : token).toLowerCase();
+    if (t === 'одна' || t === 'один' || t === 'одну' || t === '1' || t === 'one') return 1;
+    if (t === 'дві' || t === 'два' || t === 'двох' || t === '2' || t === 'two') return 2;
+    if (t === 'три' || t === 'трьох' || t === '3' || t === 'three') return 3;
+    if (t === 'чотири' || t === 'чотирьох' || t === '4' || t === 'four') return 4;
+    if (t === "п'ять" || t === "п'яти" || t === '5' || t === 'five') return 5;
+    if (/^\d+$/.test(t)) {
+      var n = parseInt(t, 10);
+      if (n >= 1 && n <= 10) return n;
+    }
+    return null;
+  }
+  function isMatchingOrOrderingQuestionJS(question) {
+    var q = normalizeCuesJS(question);
+    if (!q) return false;
+    return /(?:відповідн(?:ість|ості|істю)|послідовність|розташуйте|установіть\s+порядок|встановіть\s+порядок|matching|match\s+the|put\s+in\s+order|ordering|соответстви|последовательн)/.test(q);
+  }
+  function requestedChoiceCountJS(question) {
+    var q = normalizeCuesJS(question);
+    if (!q) return null;
+    var patterns = [
+      /(?:^|\s)(дві|два|три|чотири|п'ять|2|3|4|5|two|three|four|five)\s+(?:правильн|вірн|correct)/,
+      /(?:^|\s)(?:оберіть|обери|виберіть|вибери|укажіть|укажи|позначте|познач|назвіть|назви|select|choose)\s+(?:рівно\s+)?(дві|два|три|чотири|п'ять|2|3|4|5)(?![\u0400-\u04FFa-z])/,
+      /\((\d+)\s*(?:правильн|вірн)/,
+      /(?:^|\s)(?:оберіть|виберіть|select|choose)\s+(\d+)\s+(?:варіант|відповід|твердженн|option|answer)/
+    ];
+    for (var i = 0; i < patterns.length; i++) {
+      var m = q.match(patterns[i]);
+      if (!m) continue;
+      var n = countFromWordJS(m[1]);
+      if (n != null && n >= 1) return n;
+    }
+    return null;
+  }
+  function hasMultiChoiceCueJS(question) {
+    var q = normalizeCuesJS(question);
+    if (!q) return false;
+    var expected = requestedChoiceCountJS(q);
+    if (expected != null && expected >= 2) return true;
+    if (/(?:оберіть|обери|виберіть|вибери|укажіть|укажи|позначте|познач|назвіть|назви)\s+(?:усі|всі|кілька|декілька)(?![\u0400-\u04FFa-z])(?!\s+(?:корен|розв'язк|значенн|можлив))/.test(q)) return true;
+    if (/(?:усі|всі|кілька|декілька)\s+правильн/.test(q)) return true;
+    if (/правильні\s+(?:відповіді|твердження|варіанти)/.test(q)) return true;
+    if (/правильних\s+(?:відповід|тверджень|варіантів)/.test(q)) return true;
+    if (/select\s+all|choose\s+all|all\s+that\s+apply|multiple\s+(?:answers?|choice)|more\s+than\s+one|several\s+(?:correct|answers)|checkbox/.test(q)) return true;
+    return false;
+  }
+  function hasSingleChoiceCueJS(question) {
+    var q = normalizeCuesJS(question);
+    if (!q) return false;
+    if (/одну\s+правильн|один\s+(?:варіант|правильн)|одна\s+правильн|єдин(?:у|ий|а)\s+правильн|лише\s+один|тільки\s+один|only\s+one|single\s+(?:answer|choice|option)|choose\s+one|select\s+one|one\s+correct/.test(q)) return true;
+    if (/(?:оберіть|обери|виберіть|вибери|укажіть|укажи|позначте|познач)\s+(?:одну\s+|1\s+)?правильну\s+(?:відповідь|літеру|букву)/.test(q)) return true;
+    if (/(?:оберіть|обери|виберіть|вибери)\s+(?:одну|1)(?![\u0400-\u04FFa-z])/.test(q)) return true;
+    return false;
+  }
+  function selectionIssueJS(question, answerCount, allChoiceAnswers, matchingLike) {
+    if (!allChoiceAnswers || answerCount <= 0) return '';
+    if (matchingLike || isMatchingOrOrderingQuestionJS(question)) return '';
+    var q = normalizeCuesJS(question);
+    var single = hasSingleChoiceCueJS(q);
+    var multi = hasMultiChoiceCueJS(q);
+    var expected = requestedChoiceCountJS(q);
+    if (single && answerCount > 1) return 'single_answer_multiple';
+    if (expected != null && expected >= 2 && answerCount !== expected) return 'answers_count_mismatch';
+    if (multi && answerCount < 2) return 'multi_answer_missing';
+    return '';
+  }
+  function indexFromOrderLetterJS(raw, optionCount) {
+    var s = String(raw == null ? '' : raw).trim();
+    if (s.length !== 1 || optionCount <= 0) return -1;
+    var ch = s.charAt(0);
+    if (ch >= '1' && ch <= '9') {
+      var num = ch.charCodeAt(0) - 48;
+      return num <= optionCount ? num - 1 : -1;
+    }
+    var upper = ch.toUpperCase();
+    var latin = LETTERS.indexOf(upper);
+    if (latin >= 0 && latin < optionCount) return latin;
+    var cyr = -1;
+    if (/[\u0400-\u04FF]/.test(upper)) {
+      cyr = CYRILLIC_LETTERS.indexOf(upper);
+      if (cyr < 0 && upper === 'Ґ') cyr = 4;
+    }
+    return (cyr >= 0 && cyr < optionCount) ? cyr : -1;
+  }
+  function strictOptionIndexJS(text, options) {
+    if (!options || !options.length) return -1;
+    var t = normalizeMatchText(text);
+    if (!t) return -1;
+    var ts = normalizeMatchText(stripLeadingLabel(text));
+    var i;
+    for (i = 0; i < options.length; i++) {
+      if (t === normalizeMatchText(options[i])) return i;
+    }
+    if (ts) {
+      for (i = 0; i < options.length; i++) {
+        if (ts === normalizeMatchText(stripLeadingLabel(options[i]))) return i;
+      }
+    }
+    var hits = [];
+    for (i = 0; i < options.length; i++) {
+      var os = normalizeMatchText(stripLeadingLabel(options[i]));
+      if (ts && os && ts.length >= 4 && os.length >= 4 && (ts.indexOf(os) >= 0 || os.indexOf(ts) >= 0)) hits.push(i);
+    }
+    return hits.length === 1 ? hits[0] : -1;
+  }
+  function consistencyIssueJS(text, letter, options, info) {
+    if (!options || options.length < 2) return '';
+    var t = String(text == null ? '' : text).trim();
+    if (!t) return '';
+    if (t.indexOf('•') >= 0 || t.indexOf(';') >= 0) return '';
+    if (/^\d+\s*[-–—]/.test(t)) return '';
+    var idx = strictOptionIndexJS(t, options);
+    if (idx < 0) return 'text_no_option';
+    var raw = String(letter == null ? '' : letter).trim()
+      .replace(/^[\s"'`(\[]+/, '').replace(/[\s"'`)\].:]+$/, '');
+    if (!raw || raw.length > 2) return '';
+    var byLabel = -1;
+    if (info && info.style && info.style !== 'none') {
+      var label = resolveLetterToLabelJS(raw, options, info, info.style === 'cyrillic');
+      for (var i = 0; i < info.labels.length; i++) {
+        if (String(info.labels[i]).toLowerCase() === String(label).toLowerCase()) { byLabel = i; break; }
+      }
+    } else {
+      byLabel = indexFromOrderLetterJS(raw, options.length);
+    }
+    if (byLabel >= 0 && byLabel < options.length && byLabel !== idx) return 'letter_text_mismatch';
+    return '';
+  }
+  function letterLabelToIndexJS(rawLetter, options, info, cyrillicContext) {
+    var token = String(rawLetter == null ? '' : rawLetter).trim();
+    if (!token) return -1;
+    var label = resolveLetterToLabelJS(token, options, info, cyrillicContext);
+    if (!label) return -1;
+    for (var i = 0; i < info.labels.length; i++) {
+      if (String(info.labels[i]).toLowerCase() === String(label).toLowerCase()) return i;
+    }
+    if (/^\d+$/.test(String(label))) {
+      var n = parseInt(label, 10);
+      if (n >= 1 && n <= options.length) return n - 1;
+    }
+    if (String(label).length === 1) {
+      var u = String(label).toUpperCase();
+      var li = LETTERS.indexOf(u);
+      if (li < 0) li = CYRILLIC_LETTERS.indexOf(u);
+      if (li < 0 && u === 'Ґ') li = 4;
+      if (li >= 0 && li < options.length) return li;
+    }
+    return -1;
+  }
+  function isNegatedPrefixJS(prefix) {
+    var tail = String(prefix || '').toLowerCase()
+      .replace(/[’ʼ`]/g, "'")
+      .replace(/[\s,:\-—–;]+$/, '');
+    if (/(?:^|[^a-zа-яіїєґ'])не$/.test(tail)) return true;
+    return /(?:неправильн[а-яіїєґ']*|помилков[а-яіїєґ']*|хибн[а-яіїєґ']*|невірн[а-яіїєґ']*|wrong|incorrect|distractor|not\s+the)\s*$/.test(tail);
+  }
+  function lastDeclaredTokenJS(raw, re) {
+    var lastToken = null;
+    var m;
+    re.lastIndex = 0;
+    while ((m = re.exec(raw)) !== null) {
+      if (m[0] === '') { re.lastIndex++; continue; }
+      var prefix = raw.slice(Math.max(0, m.index - 36), m.index);
+      if (isNegatedPrefixJS(prefix)) continue;
+      lastToken = m[1];
+    }
+    return lastToken;
+  }
+  function declaredLabelFromTextJS(raw, re, options, info, cyrillicContext, chosen) {
+    var lastToken = lastDeclaredTokenJS(raw, re);
+    if (lastToken == null) return '';
+    var label = resolveLetterToLabelJS(lastToken, options, info, cyrillicContext);
+    var declared = -1;
+    for (var i = 0; i < info.labels.length; i++) {
+      if (String(info.labels[i]).toLowerCase() === String(label).toLowerCase()) { declared = i; break; }
+    }
+    if (declared >= 0 && declared !== chosen) return 'solution_letter_mismatch';
+    return '';
+  }
+  function declaredAnswerIssueJS(solution, explanation, answerTexts, options, info, cyrillicContext) {
+    if (!answerTexts || answerTexts.length !== 1) return '';
+    if (!info || (info.style !== 'latin' && info.style !== 'cyrillic' && info.style !== 'numeric')) return '';
+    var chosen = strictOptionIndexJS(answerTexts[0], options);
+    if (chosen < 0) return '';
+    var raw = (String(solution || '') + ' ' + String(explanation || '')).toLowerCase()
+      .replace(/[’ʼ`]/g, "'");
+    var base = '(?:правильна\\s+відповідь|правильний\\s+варіант|відповідь|correct\\s+answer|answer)\\s*[:\\-—–]?\\s*(?:варіант|option|letter|буква|number|номер)?\\s*["\'«»(\\[]*';
+    if (info.style === 'latin' || info.style === 'cyrillic') {
+      var letterRe = new RegExp(base + '([a-zа-яіїєґ])(?![a-zа-яіїєґ])(?!\\s*[=≈<>≤≥])', 'g');
+      return declaredLabelFromTextJS(raw, letterRe, options, info, cyrillicContext, chosen);
+    }
+    var numRe = new RegExp(base + '(\\d{1,2})(?!\\d)(?!\\s*[a-zа-яіїєґ]{2,})', 'g');
+    // A number may be the option VALUE rather than its label (e.g. options
+    // "1) 3", "2) 4", "3) 5" and "Відповідь: 4"): only treat it as a label
+    // when it does not match any option's numeric value.
+    var numToken = lastDeclaredTokenJS(raw, numRe);
+    if (numToken == null) return '';
+    var tokenNorm = normalizeMatchText(numToken);
+    if (normalizeMatchText(stripLeadingLabel(answerTexts[0])) === tokenNorm) return '';
+    for (var oi = 0; oi < options.length; oi++) {
+      if (oi !== chosen && normalizeMatchText(stripLeadingLabel(options[oi])) === tokenNorm) return '';
+    }
+    var numLabel = resolveLetterToLabelJS(numToken, options, info, cyrillicContext);
+    var numDeclared = -1;
+    for (var ni = 0; ni < info.labels.length; ni++) {
+      if (String(info.labels[ni]).toLowerCase() === String(numLabel).toLowerCase()) { numDeclared = ni; break; }
+    }
+    if (numDeclared >= 0 && numDeclared !== chosen) return 'solution_letter_mismatch';
+    return '';
+  }
+  function numericSignIssueJS(solution, explanation, answerText, options) {
+    var chosenText = stripLeadingLabel(answerText).trim();
+    var m = chosenText.match(/^\s*([+\-−–—]?)\s*(\d+(?:[.,]\d+)?)\s*$/);
+    if (!m) return '';
+    var chosenNeg = /[-−–—]/.test(m[1]);
+    var numRaw = m[2].replace(',', '.');
+    var value = parseFloat(numRaw);
+    if (!isFinite(value) || value === 0) return '';
+    var oppositeOptionExists = false;
+    for (var i = 0; i < options.length; i++) {
+      var om = stripLeadingLabel(options[i]).trim().match(/^\s*([+\-−–—]?)\s*(\d+(?:[.,]\d+)?)\s*$/);
+      if (!om) continue;
+      var oneg = /[-−–—]/.test(om[1]);
+      var onum = parseFloat(om[2].replace(',', '.'));
+      if (!isFinite(onum)) continue;
+      if (oneg !== chosenNeg && Math.abs(onum - value) < 1e-9) { oppositeOptionExists = true; break; }
+    }
+    if (!oppositeOptionExists) return '';
+    var src = (String(solution || '') + ' ' + String(explanation || '')).replace(/[−–—]/g, '-');
+    var parts = numRaw.split('.');
+    var numPattern = parts.length === 2 ? (parts[0] + '[.,]' + parts[1]) : parts[0];
+    var re = new RegExp('([+\\-]?)\\s?' + numPattern, 'g');
+    var lastNeg = null;
+    var occ;
+    while ((occ = re.exec(src)) !== null) {
+      var start = occ.index;
+      var end = start + occ[0].length;
+      if (start > 0 && /[\d.,]/.test(src.charAt(start - 1))) continue;
+      if (end < src.length) {
+        var nc = src.charAt(end);
+        if (/[0-9]/.test(nc)) continue;
+        if ((nc === '.' || nc === ',') && /[0-9]/.test(src.charAt(end + 1))) continue;
+      }
+      var before = src.slice(Math.max(0, start - 18), start).toLowerCase();
+      if (before.indexOf('≠') >= 0 || before.indexOf('!=') >= 0) continue;
+      if (/(?:^|\s)(?:не|ні|а\s+не|а\s+ніж|ніж|not|rather\s+than|instead\s+of)\s*$/.test(before)) continue;
+      lastNeg = occ[1] === '-';
+    }
+    if (lastNeg === null || lastNeg === chosenNeg) return '';
+    return 'solution_sign_mismatch';
+  }
+  function explanationIssueJS(solution, explanation, answerTexts, options, info, cyrillicContext) {
+    if (!answerTexts || !answerTexts.length || !options || options.length < 2) return '';
+    var out = [];
+    var d = declaredAnswerIssueJS(solution, explanation, answerTexts, options, info, cyrillicContext);
+    if (d) out.push(d);
+    if (answerTexts.length === 1) {
+      var n = numericSignIssueJS(solution, explanation, answerTexts[0], options);
+      if (n) out.push(n);
+    }
+    return out.join(',');
+  }
+
   function normalizeAnswer(answer, optionTexts, questionText) {
     if (!answer) return null;
     if (typeof answer === 'string' || typeof answer === 'number') answer = { text: String(answer) };
@@ -2012,6 +2284,9 @@
       }
     }
 
+    var rawSolution = answer.solution != null ? String(answer.solution) : '';
+    var rawExplanation = answer.explanation != null ? String(answer.explanation) : '';
+
     if (Array.isArray(answer.indexes) && answer.indexes.length) {
       answer = Object.assign({}, answer, {
         indexes: answer.indexes.map(function (x) { return x; })
@@ -2061,12 +2336,18 @@
       });
     }
 
+    var explicitIndexes = indexes.slice();
+
     var rawText = answer.text !== undefined && answer.text !== null
       ? toJoinedText(answer.text)
       : (answer.answer_text !== undefined && answer.answer_text !== null ? toJoinedText(answer.answer_text) : '');
 
+    var strictTextIdx = -1;
+    var rawTextSingle = false;
     if (rawText) {
       var parts = rawText.split(/\s*(?:•|;|\n)\s*/).map(function (s) { return s.trim(); }).filter(Boolean);
+      rawTextSingle = parts.length <= 1 && !/^\s*\d+\s*[-–—]\s*.+$/.test(rawText.trim());
+      if (rawTextSingle) strictTextIdx = strictOptionIndexJS(rawText, options);
       if (parts.length > 1) {
         var matchedParts = parts.map(function (p) {
           var m = matchOptionIndexesJS(p, options);
@@ -2081,6 +2362,9 @@
         // Several packed option texts beat a model's stray single index.
         if (allMatched && indexes.length <= 1) indexes = matchedParts;
       }
+      // A single answer text that exactly names an option is more reliable
+      // than a conflicting position index (same text-first rule as Android).
+      if (strictTextIdx >= 0 && indexes.length <= 1) indexes = [strictTextIdx];
       if (!indexes.length) {
         var byText = matchOptionIndexesJS(rawText, options);
         if (byText.length) indexes = [byText[0]];
@@ -2113,6 +2397,34 @@
     }
     var rawLetterCombined = rawLetterSingle ||
       (rawLetters.length ? rawLetters.join(', ') : '');
+
+    var rawIssue = '';
+    function addIssue(code) {
+      if (!code) return;
+      String(code).split(',').forEach(function (c) {
+        var x = c.trim();
+        if (!x) return;
+        var existing = rawIssue ? rawIssue.split(',') : [];
+        if (existing.indexOf(x) < 0) rawIssue = rawIssue ? rawIssue + ',' + x : x;
+      });
+    }
+    var singleAnswerRaw = explicitIndexes.length <= 1 && rawLetters.length <= 1 &&
+      (!rawText || rawTextSingle);
+    if (singleAnswerRaw && options.length >= 2) {
+      var rawLetterForCheck = rawLetterSingle || (rawLetters.length === 1 ? rawLetters[0] : '');
+      addIssue(consistencyIssueJS(rawText, rawLetterForCheck, options, info));
+      if (explicitIndexes.length === 1) {
+        var exIdx = explicitIndexes[0];
+        if (strictTextIdx >= 0 && strictTextIdx !== exIdx) addIssue('letter_text_mismatch');
+        if (rawLetterForCheck) {
+          var exLetterIdx = letterLabelToIndexJS(rawLetterForCheck, options, info, cyrillicContext);
+          if (exLetterIdx >= 0 && exLetterIdx !== exIdx) addIssue('letter_text_mismatch');
+        }
+      } else if (strictTextIdx >= 0 && rawLetterForCheck) {
+        var ltrIdxCheck = letterLabelToIndexJS(rawLetterForCheck, options, info, cyrillicContext);
+        if (ltrIdxCheck >= 0 && ltrIdxCheck !== strictTextIdx) addIssue('letter_text_mismatch');
+      }
+    }
 
     if (!indexes.length && rawLetters.length) {
       var mappedIdx = [];
@@ -2187,13 +2499,23 @@
       }
       textOut = rawText;
     }
+    var allChoiceAnswers = indexes.length > 0;
+    var pairAnswer = /^\d+\s*[-–—]\s*.+$/.test(String(letterOut || '')) ||
+      /^\s*\d+\s*[-–—]\s*.+$/.test(String(textOut || ''));
+    addIssue(selectionIssueJS(questionText || '', indexes.length, allChoiceAnswers, pairAnswer));
+    var chosenTexts = indexes.length
+      ? indexes.map(function (i) { return options[i]; })
+      : (textOut ? [String(textOut)] : []);
+    addIssue(explanationIssueJS(rawSolution, rawExplanation, chosenTexts, options, info, cyrillicContext));
     return {
       index: indexes.length ? indexes[0] : -1,
       indexes: indexes,
       letter: letterOut,
       text: textOut,
       confidence: typeof answer.confidence === 'number' ? answer.confidence : (parseFloat(answer.confidence) || 0),
-      explanation: answer.explanation != null ? String(answer.explanation) : ''
+      explanation: rawExplanation,
+      issue: rawIssue,
+      needsSearch: answer.needs_search === true || answer.needsSearch === true
     };
   }
 
@@ -2614,6 +2936,35 @@
     });
   }
 
+  // ----- Second-pass verification helpers -----
+  function verificationContextJS(issue) {
+    var codes = String(issue || '').split(',').map(function (c) { return c.trim(); }).filter(Boolean);
+    var has = function (c) { return codes.indexOf(c) >= 0; };
+    var parts = [
+      'Independent verification pass: solve the question again from scratch from the page question and options. ' +
+        'Do not assume any earlier answer was correct — re-read the question and EVERY option carefully, solve step by step, and compare every option with your result.',
+      'Check that the chosen visible label, index and option text refer to the same option, and that the answer matches the question wording (one correct answer vs several correct answers).'
+    ];
+    if (has('letter_text_mismatch')) parts.push('In an earlier attempt the chosen index/letter and the answer text pointed at DIFFERENT options: verify the visible label of the chosen option and return the matching index, label and exact option text.');
+    if (has('text_no_option')) parts.push('In an earlier attempt the answer text did not match any listed option exactly: copy the chosen option text exactly as shown.');
+    if (has('single_answer_multiple')) parts.push('The question asks for exactly ONE correct answer: return only the single best option.');
+    if (has('answers_count_mismatch') || has('multi_answer_missing')) parts.push('Check the question wording for the required number of correct options; if it is multiple-select, return EVERY correct option.');
+    if (has('solution_letter_mismatch')) parts.push('In an earlier attempt the solution concluded with a different option letter than the selected answer: make sure the final answer follows from the solution and carries the correct visible label.');
+    if (has('solution_sign_mismatch')) parts.push('In an earlier attempt the sign of the numeric answer disagreed with the calculation: recompute the signs carefully and verify that the chosen option matches the computed value.');
+    if (!codes.length) parts.push('If two options look plausible, re-check the exact wording (NOT/EXCEPT/only/at least) and every calculation step.');
+    return parts.join(' ');
+  }
+  function needsSecondPassJS(ans, level) {
+    if (!ans || (!answerLetterOf(ans) && !ans.text)) return false;
+    var issue = ans.issue ? String(ans.issue) : '';
+    var conf = typeof ans.confidence === 'number' ? ans.confidence : 0;
+    if (level === 'deep') return true;
+    if (issue) return true;
+    if (ans.needsSearch && conf < 0.92) return true;
+    if (level === 'fast') return conf < 0.7;
+    return conf < 0.85;
+  }
+
   function solveNow() {
     if (busy) return;
     if (!useDirectProvider() && !premiumActive()) {
@@ -2674,7 +3025,30 @@
         }).catch(function () { return null; })
       : Promise.resolve(null);
     promise = promise.then(function (searchContext) {
-      return solveViaProvider(question, optionTexts, page, searchContext);
+      return solveViaProvider(question, optionTexts, page, searchContext).then(function (firstAns) {
+        var lvl = thinkingLevel();
+        if (!needsSecondPassJS(firstAns, lvl)) return firstAns;
+        var firstViaPremium = lastAnswerViaPremium;
+        var secondContext = (searchContext ? String(searchContext) + '\n\n' : '') +
+          verificationContextJS(firstAns && firstAns.issue ? firstAns.issue : '');
+        lastAnswerViaPremium = false;
+        return solveViaProvider(question, optionTexts, page, secondContext).then(function (secondAns) {
+          var secondUsable = secondAns && (answerLetterOf(secondAns) || secondAns.text);
+          if (!secondUsable) {
+            lastAnswerViaPremium = firstViaPremium;
+            return firstAns;
+          }
+          var firstUsable = firstAns && (answerLetterOf(firstAns) || firstAns.text);
+          var preferSecond = !secondAns.issue || !!(firstAns && firstAns.issue) || !firstUsable;
+          if (preferSecond) return secondAns;
+          lastAnswerViaPremium = firstViaPremium;
+          return firstAns;
+        }, function () {
+          // A failed verification pass keeps the first answer as is.
+          lastAnswerViaPremium = firstViaPremium;
+          return firstAns;
+        });
+      });
     });
 
     promise
@@ -2682,6 +3056,7 @@
         var letter = answerLetterOf(ans);
         var text = ans && ans.text ? normalize(ans.text) : '';
         if (letter || text) {
+          var ansConf = typeof ans.confidence === 'number' ? ans.confidence : 0;
           rememberAnswerText(ans, letter);
           showAnswerCard({
             letter: letter,
@@ -2690,12 +3065,12 @@
             verified: exaUsed,
             copyText: lastAnswerText
           });
-          setCachedAnswer(sig, ans);
+          if (!ans.issue && ansConf >= 0.7) setCachedAnswer(sig, ans);
           markOption(options, ans);
           statsAnswer('answer_success', {
             mode: 'IOS',
             durationMs: Date.now() - solveStartedMs,
-            confidence: typeof ans.confidence === 'number' ? ans.confidence : 0,
+            confidence: ansConf,
             searchUsed: exaUsed,
             keyIndex: lastAnswerViaPremium ? 75 : providerCode(selectedProvider()),
             answerLetter: String(letter || '').slice(0, 40),

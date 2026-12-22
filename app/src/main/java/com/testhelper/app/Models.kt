@@ -55,10 +55,15 @@ data class AnalysisResult(
     val needsSearch: Boolean = false,
     val searchQuery: String = "",
     /**
-     * Deterministic self-check of the parsed answer (empty when consistent):
-     * "text_no_option" — the answer text names no option; "letter_text_mismatch"
-     * — the letter points at a different option than the text. Such an answer
-     * is worth a careful second pass even when the model claims confidence 1.0.
+     * Deterministic self-check of the parsed answer (empty when consistent,
+     * comma-separated otherwise): "text_no_option" — the answer text names no
+     * option; "letter_text_mismatch" — the letter points at a different option
+     * than the text; "single_answer_multiple" / "multi_answer_missing" /
+     * "answers_count_mismatch" — the number of chosen options contradicts the
+     * question wording; "solution_letter_mismatch" / "solution_sign_mismatch"
+     * — the solution/explanation contradicts the chosen answer. Such an answer
+     * is worth an independent second pass even when the model claims
+     * confidence 1.0 and is never cached.
      */
     val answerIssue: String = ""
 )

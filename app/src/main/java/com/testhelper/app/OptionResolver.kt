@@ -515,4 +515,264 @@ object OptionResolver {
         }
         return -1 to ""
     }
+
+    // ---------- Deterministic verification helpers ----------
+
+    private fun normalizeCues(text: String): String =
+        text.lowercase()
+            .replace(Regex("[’ʼ`]"), "'")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    private fun countFromWord(token: String): Int? = when (val t = token.lowercase()) {
+        "одна", "один", "одну", "1", "one" -> 1
+        "дві", "два", "двох", "2", "two" -> 2
+        "три", "трьох", "3", "three" -> 3
+        "чотири", "чотирьох", "4", "four" -> 4
+        "п'ять", "п'яти", "5", "five" -> 5
+        else -> t.toIntOrNull()?.takeIf { it in 1..10 }
+    }
+
+    /** Matching/ordering tasks have one entry per pair/position, not a fixed answer count. */
+    fun isMatchingOrOrderingQuestion(question: String): Boolean {
+        val q = normalizeCues(question)
+        if (q.isBlank()) return false
+        return Regex(
+            """(?:відповідн(?:ість|ості|істю)|послідовність|розташуйте|установіть\s+порядок|встановіть\s+порядок|matching|match\s+the|put\s+in\s+order|ordering|соответстви|последовательн)"""
+        ).containsMatchIn(q)
+    }
+
+    /**
+     * Number of correct options explicitly requested by the question wording
+     * (e.g. "дві правильні відповіді", "(3 правильні відповіді)",
+     * "оберіть 2 варіанти", "select two answers"). Null when unspecified.
+     */
+    fun requestedChoiceCount(question: String): Int? {
+        val q = normalizeCues(question)
+        if (q.isBlank()) return null
+        val patterns = listOf(
+            Regex("""(?:^|\s)(дві|два|три|чотири|п'ять|2|3|4|5|two|three|four|five)\s+(?:правильн|вірн|correct)"""),
+            Regex("""(?:^|\s)(?:оберіть|обери|виберіть|вибери|укажіть|укажи|позначте|познач|назвіть|назви|select|choose)\s+(?:рівно\s+)?(дві|два|три|чотири|п'ять|2|3|4|5)\b"""),
+            Regex("""\((\d+)\s*(?:правильн|вірн)"""),
+            Regex("""(?:^|\s)(?:оберіть|виберіть|select|choose)\s+(\d+)\s+(?:варіант|відповід|твердженн|option|answer)""")
+        )
+        for (re in patterns) {
+            val m = re.find(q) ?: continue
+            val n = countFromWord(m.groupValues[1])
+            if (n != null && n >= 1) return n
+        }
+        return null
+    }
+
+    /**
+     * True when the question clearly asks for several correct options.
+     * "усі корені"/"усі значення" are excluded because a math task expects
+     * ONE option that lists all roots.
+     */
+    fun hasMultiChoiceCue(question: String): Boolean {
+        val q = normalizeCues(question)
+        if (q.isBlank()) return false
+        val expected = requestedChoiceCount(q)
+        if (expected != null && expected >= 2) return true
+        if (Regex("""(?:оберіть|обери|виберіть|вибери|укажіть|укажи|позначте|познач|назвіть|назви)\s+(?:усі|всі|кілька|декілька)\b(?!\s+(?:корен|розв'язк|значенн|можлив))""")
+                .containsMatchIn(q)
+        ) return true
+        if (Regex("""(?:усі|всі|кілька|декілька)\s+правильн""").containsMatchIn(q)) return true
+        if (Regex("""правильні\s+(?:відповіді|твердження|варіанти)""").containsMatchIn(q)) return true
+        if (Regex("""правильних\s+(?:відповід|тверджень|варіантів)""").containsMatchIn(q)) return true
+        if (Regex("""select\s+all|choose\s+all|all\s+that\s+apply|multiple\s+(?:answers?|choice)|more\s+than\s+one|several\s+(?:correct|answers)|checkbox""")
+                .containsMatchIn(q)
+        ) return true
+        return false
+    }
+
+    /** True when the question explicitly asks for a single answer. */
+    fun hasSingleChoiceCue(question: String): Boolean {
+        val q = normalizeCues(question)
+        if (q.isBlank()) return false
+        if (Regex("""одну\s+правильн|один\s+(?:варіант|правильн)|одна\s+правильн|єдин(?:у|ий|а)\s+правильн|лише\s+один|тільки\s+один|only\s+one|single\s+(?:answer|choice|option)|choose\s+one|select\s+one|one\s+correct""")
+                .containsMatchIn(q)
+        ) return true
+        if (Regex("""(?:оберіть|обери|виберіть|вибери|укажіть|укажи|позначте|познач)\s+(?:одну\s+|1\s+)?правильну\s+(?:відповідь|літеру|букву)""")
+                .containsMatchIn(q)
+        ) return true
+        if (Regex("""(?:оберіть|обери|виберіть|вибери)\s+(?:одну|1)\b""").containsMatchIn(q)) return true
+        return false
+    }
+
+    /**
+     * Validates the number of selected answers against explicit wording cues.
+     * Conservative: returns an issue code only when the question explicitly
+     * asks for one answer, for a concrete count, or for several answers.
+     */
+    fun selectionIssue(
+        question: String,
+        answerCount: Int,
+        allChoiceAnswers: Boolean,
+        matchingLike: Boolean
+    ): String {
+        if (!allChoiceAnswers || answerCount <= 0) return ""
+        if (matchingLike || isMatchingOrOrderingQuestion(question)) return ""
+        val q = normalizeCues(question)
+        val single = hasSingleChoiceCue(q)
+        val multi = hasMultiChoiceCue(q)
+        val expected = requestedChoiceCount(q)
+        if (single && answerCount > 1) return "single_answer_multiple"
+        if (expected != null && expected >= 2 && answerCount != expected) return "answers_count_mismatch"
+        if (multi && answerCount < 2) return "multi_answer_missing"
+        return ""
+    }
+
+    private val SIMPLE_SIGNED_NUMBER = Regex("""^\s*([+\-−–—]?)\s*(\d+(?:[.,]\d+)?)\s*$""")
+
+    private fun isNegativeSign(s: String): Boolean =
+        s.any { it == '-' || it == '−' || it == '–' || it == '—' }
+
+    /** True when a negation word directly precedes the declaration phrase. */
+    private fun isNegatedPrefix(prefix: String): Boolean {
+        val tail = prefix.lowercase()
+            .replace(Regex("[’ʼ`]"), "'")
+            .trimEnd(' ', ',', ':', '-', '—', '–', ';')
+        if (Regex("""(?:^|[^a-zа-яіїєґ'])не$""").containsMatchIn(tail)) return true
+        return Regex(
+            """(?:неправильн[а-яіїєґ']*|помилков[а-яіїєґ']*|хибн[а-яіїєґ']*|невірн[а-яіїєґ']*|wrong|incorrect|distractor|not\s+the)\s*$"""
+        ).containsMatchIn(tail)
+    }
+
+    private fun lastDeclaredToken(raw: String, pattern: Regex): String? {
+        var lastToken: String? = null
+        for (m in pattern.findAll(raw)) {
+            val prefix = raw.substring(maxOf(0, m.range.first - 36), m.range.first)
+            if (isNegatedPrefix(prefix)) continue
+            lastToken = m.groupValues[1]
+        }
+        return lastToken
+    }
+
+    private fun declaredLabelFromText(
+        raw: String,
+        pattern: Regex,
+        cyrillicContext: Boolean,
+        options: List<String>,
+        info: OptionLabelInfo,
+        chosen: Int
+    ): String {
+        val token = lastDeclaredToken(raw, pattern) ?: return ""
+        val label = resolveLetterToLabel(token, options, info, cyrillicContext)
+        val declared = info.labels.indexOfFirst { it.equals(label, ignoreCase = true) }
+        if (declared >= 0 && declared != chosen) return "solution_letter_mismatch"
+        return ""
+    }
+
+    /**
+     * If the solution/explanation ends with an explicit final-answer label
+     * ("Відповідь: B", "Правильна відповідь — Б", "Відповідь: 2" on a
+     * numbered test) that points at a different option than the chosen single
+     * answer, report it. Negated phrases ("неправильна відповідь B") and
+     * variable assignments ("Відповідь: a = 3") are ignored.
+     */
+    fun declaredAnswerIssue(
+        solution: String,
+        explanation: String,
+        answerTexts: List<String>,
+        options: List<String>,
+        info: OptionLabelInfo,
+        cyrillicContext: Boolean
+    ): String {
+        if (answerTexts.size != 1) return ""
+        if (info.style != "latin" && info.style != "cyrillic" && info.style != "numeric") return ""
+        val chosen = strictOptionIndex(answerTexts[0], options)
+        if (chosen < 0) return ""
+        val raw = "$solution $explanation".lowercase()
+            .replace(Regex("[’ʼ`]"), "'")
+        val base = """(?:правильна\s+відповідь|правильний\s+варіант|відповідь|correct\s+answer|answer)\s*[:\-—–]?\s*(?:варіант|option|letter|буква|number|номер)?\s*["'«»(\[]*"""
+        if (info.style == "latin" || info.style == "cyrillic") {
+            val re = Regex(base + """([a-zа-яіїєґ])(?![a-zа-яіїєґ])(?!\s*[=≈<>≤≥])""")
+            return declaredLabelFromText(raw, re, cyrillicContext, options, info, chosen)
+        }
+        // Numeric labels: require the number to be standalone and not followed
+        // by a word (so "Відповідь: 2 корені" is not treated as option 2).
+        val re = Regex(base + """(?<!\d)(\d{1,2})(?!\d)(?!\s*[a-zа-яіїєґ]{2,})""")
+        val token = lastDeclaredToken(raw, re) ?: return ""
+        // A number may be the option VALUE rather than its label (e.g. options
+        // "1) 3", "2) 4", "3) 5" and "Відповідь: 4"): only treat it as a label
+        // when it does not match any option's numeric value.
+        val tokenNorm = normalizeForMatch(token)
+        if (normalizeForMatch(stripLeadingLabel(answerTexts[0])) == tokenNorm) return ""
+        if (options.withIndex().any { (i, opt) ->
+                i != chosen && normalizeForMatch(stripLeadingLabel(opt)) == tokenNorm
+            }
+        ) return ""
+        val label = resolveLetterToLabel(token, options, info, cyrillicContext)
+        val declared = info.labels.indexOfFirst { it.equals(label, ignoreCase = true) }
+        if (declared >= 0 && declared != chosen) return "solution_letter_mismatch"
+        return ""
+    }
+
+    /**
+     * Catches the classic sign trap: the chosen option is a plain signed number
+     * (e.g. "8,3"), the solution's final non-negated mention of the same absolute
+     * value has the opposite sign ("-8,3"), and an option with that opposite
+     * value exists. Earlier intermediate mentions (e.g. "3,1 + 5,2 = 8,3 ... -8,3")
+     * are ignored; only the last non-negated occurrence counts.
+     */
+    fun numericSignIssue(
+        solution: String,
+        explanation: String,
+        answerText: String,
+        options: List<String>
+    ): String {
+        val chosenText = stripLeadingLabel(answerText).trim()
+        val m = SIMPLE_SIGNED_NUMBER.matchEntire(chosenText) ?: return ""
+        val chosenNeg = isNegativeSign(m.groupValues[1])
+        val numRaw = m.groupValues[2].replace(',', '.')
+        val value = numRaw.toDoubleOrNull() ?: return ""
+        if (value == 0.0) return ""
+        val oppositeOptionExists = options.any { opt ->
+            val om = SIMPLE_SIGNED_NUMBER.matchEntire(stripLeadingLabel(opt).trim()) ?: return@any false
+            val oneg = isNegativeSign(om.groupValues[1])
+            val onum = om.groupValues[2].replace(',', '.').toDoubleOrNull() ?: return@any false
+            oneg != chosenNeg && kotlin.math.abs(onum - value) < 1e-9
+        }
+        if (!oppositeOptionExists) return ""
+        val src = "$solution $explanation".replace(Regex("[−–—]"), "-")
+        val parts = numRaw.split(".")
+        val numPattern = if (parts.size == 2) {
+            Regex.escape(parts[0]) + "[.,]" + Regex.escape(parts[1])
+        } else {
+            Regex.escape(parts[0])
+        }
+        val occ = Regex("""(?<![\d.,])([+-]?)\s?$numPattern(?!\d|[.,]\d)""")
+        var lastNeg: Boolean? = null
+        for (om in occ.findAll(src)) {
+            val before = src.substring(maxOf(0, om.range.first - 18), om.range.first).lowercase()
+            if (before.contains('≠') || before.contains("!=")) continue
+            if (Regex("""(?:^|\s)(?:не|ні|а\s+не|а\s+ніж|ніж|not|rather\s+than|instead\s+of)\s*$""")
+                    .containsMatchIn(before)
+            ) continue
+            lastNeg = om.groupValues[1] == "-"
+        }
+        if (lastNeg == null || lastNeg == chosenNeg) return ""
+        return "solution_sign_mismatch"
+    }
+
+    /** Explanation/solution vs chosen answer checks (comma-separated issue codes). */
+    fun explanationIssue(
+        solution: String,
+        explanation: String,
+        answerTexts: List<String>,
+        options: List<String>,
+        info: OptionLabelInfo,
+        cyrillicContext: Boolean
+    ): String {
+        if (answerTexts.isEmpty() || options.size < 2) return ""
+        val out = mutableListOf<String>()
+        declaredAnswerIssue(solution, explanation, answerTexts, options, info, cyrillicContext)
+            .takeIf { it.isNotBlank() }?.let { out.add(it) }
+        if (answerTexts.size == 1) {
+            numericSignIssue(solution, explanation, answerTexts[0], options)
+                .takeIf { it.isNotBlank() }?.let { out.add(it) }
+        }
+        return out.joinToString(",")
+    }
 }
