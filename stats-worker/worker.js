@@ -641,7 +641,14 @@ async function resolveInstallId(env, token) {
     try {
       const exact = await env.DB.prepare('SELECT install_id FROM user_access WHERE install_id = ?').bind(wanted).first();
       if (exact) return wanted;
-      const rows = await env.DB.prepare('SELECT DISTINCT install_id FROM events WHERE install_id LIKE ? LIMIT 3').bind(wanted + '%').all();
+      const exactProfile = await env.DB.prepare('SELECT install_id FROM install_stats WHERE install_id = ?').bind(wanted).first();
+      if (exactProfile) return wanted;
+      // Prefix lookup over the install_stats primary key (index range) instead
+      // of a full events scan via LIKE 'prefix%'.
+      const upper = wanted + '\uffff';
+      const rows = await env.DB.prepare(
+        'SELECT DISTINCT install_id FROM install_stats WHERE install_id >= ? AND install_id < ? LIMIT 3'
+      ).bind(wanted, upper).all();
       const found = (rows.results || []).map(r => r.install_id);
       if (found.length === 1) return found[0];
       if (found.length > 1) return '';
@@ -2003,6 +2010,12 @@ function kyivOffsetMinutes(ms) {
 function kyivDate(ms) { return new Date(ms + kyivOffsetMinutes(ms) * 60000); }
 function kyivDayKey(ms) { return kyivDate(ms).toISOString().slice(0, 10); }
 function kyivHour(ms) { return kyivDate(ms).getUTCHours(); }
+function kyivDayStartMs(dayKey) {
+  const utc = Date.parse(dayKey + 'T00:00:00Z');
+  let ms = utc - kyivOffsetMinutes(utc) * 60000;
+  ms = utc - kyivOffsetMinutes(ms) * 60000;
+  return ms;
+}
 function fmtKyivBucket(ts, bucketMs) {
   const d = kyivDate(ts);
   const p = n => String(n).padStart(2, '0');
@@ -5140,962 +5153,296 @@ function overviewSeriesDays(now) {
   return days;
 }
 
-// Precomputes Kyiv DST bounds for the queried range in JS so generated SQL
-// needs no recursive year CTE or per-row timezone lookup.
-function sqlKyivLocalRangeExpr(tsExpr, fromMs, toMs) {
-  const s = `(${tsExpr})`;
-  const lo = Math.min(fromMs, toMs), hi = Math.max(fromMs, toMs);
-  const y0 = new Date(lo).getUTCFullYear(), y1 = new Date(hi).getUTCFullYear();
-  const parts = [];
-  for (let y = y0; y <= y1; y++) {
-    const mar31 = Date.UTC(y, 2, 31), oct31 = Date.UTC(y, 9, 31);
-    parts.push({
-      start: mar31 - new Date(mar31).getUTCDay() * 86400000 + 3600000,
-      end: oct31 - new Date(oct31).getUTCDay() * 86400000 + 3600000
-    });
-  }
-  if (!parts.length) return `(${s} + 7200000)`;
-  if (parts.length === 1) {
-    const p = parts[0];
-    return `(${s} + CASE WHEN ${s} >= ${p.start} AND ${s} < ${p.end} THEN 10800000 ELSE 7200000 END)`;
-  }
-  const whens = parts.map(p => `WHEN ${s} >= ${p.start} AND ${s} < ${p.end} THEN 10800000`).join(' ');
-  return `(${s} + CASE ${whens} ELSE 7200000 END)`;
+function profileIsIos(p) {
+  const mf = String((p && p.manufacturer) || '').toLowerCase();
+  const ver = String((p && p.appVersion) || '').trim().toLowerCase();
+  const mode = String((p && p.lastMode) || '').toUpperCase();
+  return mf === 'apple' || ver.indexOf('ios-') === 0 || mode === 'IOS';
 }
 
-const OVERVIEW_EVENT_TYPES = [
-  'answer_success', 'answer_error', 'app_open', 'install', 'assistant_started',
-  'overlay_allowed', 'prep_used', 'setting_change', 'settings_snapshot',
-  'icon_changed', 'bubble_color_changed', 'stealth_changed'
-];
-
-// Compact per-mode duration histogram: {"MODE":"d[:c],d[:c],..."} (c omitted when 1).
-// Computes total/median/p95/per-mode medians/buckets in one parse + k-way merge.
-function parseDurationHistText(text) {
-  const out = {
-    total: 0, median: 0, p95: 0, medians: new Map(),
-    buckets: { lt3: 0, lt7: 0, lt15: 0, lt30: 0, gt30: 0 }
-  };
-  if (!text) return out;
-  let obj;
-  try { obj = JSON.parse(text); } catch { return out; }
-  if (!obj || typeof obj !== 'object') return out;
-  const modes = Object.keys(obj);
-  const nb = modes.length;
-  if (!nb) return out;
-  const ds = [], cs = [], blocks = new Array(nb);
-  let total = 0, lt3 = 0, lt7 = 0, lt15 = 0, lt30 = 0, gt30 = 0;
-  for (let mi = 0; mi < nb; mi++) {
-    const mode = modes[mi];
-    const s = obj[mode];
-    const start = ds.length;
-    let mt = 0;
-    if (typeof s === 'string' && s) {
-      let i = 0;
-      const len = s.length;
-      while (i < len) {
-        let d = 0;
-        while (i < len) {
-          const ch = s.charCodeAt(i);
-          if (ch < 48 || ch > 57) break;
-          d = d * 10 + (ch - 48);
-          i++;
-        }
-        let c = 1;
-        if (i < len && s.charCodeAt(i) === 58) {
-          i++;
-          c = 0;
-          while (i < len) {
-            const ch = s.charCodeAt(i);
-            if (ch < 48 || ch > 57) break;
-            c = c * 10 + (ch - 48);
-            i++;
-          }
-        }
-        if (i < len) {
-          if (s.charCodeAt(i) === 44) i++;
-          else {
-            while (i < len && s.charCodeAt(i) !== 44) i++;
-            if (i < len) i++;
-          }
-        }
-        if (!c && !d) continue;
-        ds.push(d); cs.push(c); mt += c;
-        if (d < 3000) lt3 += c;
-        else if (d < 7000) lt7 += c;
-        else if (d < 15000) lt15 += c;
-        else if (d < 30000) lt30 += c;
-        else gt30 += c;
-      }
-    }
-    total += mt;
-    blocks[mi] = { mode, start, end: ds.length, cur: start, cum: 0, rank: Math.floor(mt / 2) + 1, medDone: false };
-  }
-  out.total = total;
-  out.buckets.lt3 = lt3; out.buckets.lt7 = lt7; out.buckets.lt15 = lt15;
-  out.buckets.lt30 = lt30; out.buckets.gt30 = gt30;
-  if (!total) return out;
-  const medRank = Math.floor(total / 2) + 1;
-  const p95Rank = Math.floor((95 * total + 99) / 100);
-  let cum = 0, medSet = false, p95Set = false, modeDone = 0;
-  while (true) {
-    let bestD = Infinity, best = -1;
-    for (let b = 0; b < nb; b++) {
-      const bl = blocks[b];
-      if (bl.cur < bl.end) {
-        const d = ds[bl.cur];
-        if (d < bestD) { bestD = d; best = b; }
-      }
-    }
-    if (best < 0) break;
-    const bl = blocks[best];
-    const c = cs[bl.cur++];
-    cum += c;
-    if (!medSet && cum >= medRank) { out.median = bestD; medSet = true; }
-    if (!p95Set && cum >= p95Rank) { out.p95 = bestD; p95Set = true; }
-    bl.cum += c;
-    if (!bl.medDone && bl.cum >= bl.rank) {
-      out.medians.set(bl.mode, bestD);
-      bl.medDone = true;
-      modeDone++;
-    }
-    if (medSet && p95Set && modeDone >= nb) break;
-  }
-  return out;
-}
-
-// Compact second histogram for answer events: "hexOffsetSec[:count],..." sorted by time.
-// Offsets are seconds from Math.floor(fromMs/1000); count omitted when 1.
-function peaksFromSecondText(text, baseSec) {
-  const out = { secondCount: 0, secondTs: 0, minuteCount: 0, minuteTs: 0 };
-  if (!text) return out;
-  let i = 0;
-  const len = text.length;
-  let secondCount = 0, secondSec = 0;
-  const mins = new Map();
-  while (i < len) {
-    let off = 0, any = false;
-    while (i < len) {
-      const ch = text.charCodeAt(i);
-      let v;
-      if (ch >= 48 && ch <= 57) v = ch - 48;
-      else if (ch >= 97 && ch <= 102) v = ch - 87;
-      else if (ch >= 65 && ch <= 70) v = ch - 55;
-      else break;
-      off = off * 16 + v;
-      any = true;
-      i++;
-    }
-    if (!any) { i++; continue; }
-    let c = 1;
-    if (i < len && text.charCodeAt(i) === 58) {
-      i++;
-      c = 0;
-      while (i < len) {
-        const ch = text.charCodeAt(i);
-        if (ch < 48 || ch > 57) break;
-        c = c * 10 + (ch - 48);
-        i++;
-      }
-    }
-    if (i < len && text.charCodeAt(i) === 44) i++;
-    const sec = baseSec + off;
-    if (c > secondCount || (c === secondCount && sec > secondSec)) {
-      secondCount = c; secondSec = sec;
-    }
-    const mi = Math.floor(sec / 60);
-    mins.set(mi, (mins.get(mi) || 0) + c);
-  }
-  let minuteCount = 0, minuteIdx = 0;
-  for (const [mi, c] of mins) {
-    if (c > minuteCount || (c === minuteCount && mi > minuteIdx)) {
-      minuteCount = c; minuteIdx = mi;
-    }
-  }
-  out.secondCount = secondCount;
-  out.secondTs = secondSec * 1000;
-  out.minuteCount = minuteCount;
-  out.minuteTs = minuteIdx * 60000;
-  return out;
-}
-
-function canDerivePeakHour(bucketMs) {
-  return bucketMs > 0 && bucketMs <= 3600000 && 3600000 % bucketMs === 0;
-}
-
-function peaksFromRateBuckets(rows, bucketStart, bucketMs) {
-  const hours = new Map();
-  for (let i = 0; i < (rows || []).length; i++) {
-    const r = rows[i];
-    const bi = parseInt(r.i, 10);
-    const c = num(r.requests);
-    if (!(bi >= 0) || !c) continue;
-    const hb = Math.floor((bucketStart + bi * bucketMs) / 3600000);
-    hours.set(hb, (hours.get(hb) || 0) + c);
-  }
-  let count = 0, idx = 0;
-  for (const [hb, c] of hours) {
-    if (c > count || (c === count && hb > idx)) { count = c; idx = hb; }
-  }
-  return { count, ts: idx * 3600000 };
-}
-
-function sqlOverviewAllTime(now) {
-  const today = kyivDayKey(now);
-  const days = overviewSeriesDays(now);
-  const sStart = days[0], sEnd = days[days.length - 1];
-  const valid = sqlValidInstallCte('_v2');
-  return `WITH
-${valid},
-_vsum AS (
-  SELECT COUNT(*) AS installs,
-    COALESCE(SUM(CASE WHEN first_day = ${sqlQuote(today)} THEN 1 ELSE 0 END),0) AS new_today,
-    COALESCE(SUM(CASE WHEN last_day = ${sqlQuote(today)} THEN 1 ELSE 0 END),0) AS active_today,
-    COALESCE(SUM(CASE WHEN last_day BETWEEN date(${sqlQuote(today)},'-6 days') AND ${sqlQuote(today)} THEN 1 ELSE 0 END),0) AS active_7d,
-    COALESCE(SUM(CASE WHEN last_day BETWEEN date(${sqlQuote(today)},'-29 days') AND ${sqlQuote(today)} THEN 1 ELSE 0 END),0) AS active_30d,
-    COALESCE(SUM(active_days),0) AS active_days_sum,
-    COALESCE(SUM(CASE WHEN active_days > 1 THEN 1 ELSE 0 END),0) AS multi_day,
-    COALESCE(SUM(has_overlay),0) AS funnel_overlay,
-    COALESCE(SUM(has_started),0) AS funnel_started,
-    COALESCE(SUM(has_answer),0) AS funnel_answered,
-    COALESCE(SUM(CASE WHEN is_ios = 1 THEN 1 ELSE 0 END),0) AS platform_ios,
-    COALESCE(SUM(CASE WHEN is_ios = 0 AND (COALESCE(latest_manufacturer,'') != '' OR COALESCE(latest_model,'') != '') THEN 1 ELSE 0 END),0) AS platform_android,
-    COALESCE(SUM(CASE WHEN is_ios = 0 AND COALESCE(latest_manufacturer,'') = '' AND COALESCE(latest_model,'') = '' THEN 1 ELSE 0 END),0) AS platform_other,
-    MIN(first_ts) AS min_ts, MAX(last_ts) AS max_ts,
-    COALESCE(SUM(launches),0) AS launches,
-    COALESCE(SUM(answers),0) AS answers,
-    COALESCE(SUM(errors),0) AS errors,
-    COALESCE(SUM(tokens),0) AS tokens_total,
-    COALESCE(SUM(tokens_in),0) AS tokens_in,
-    COALESCE(SUM(tokens_out),0) AS tokens_out,
-    COALESCE(SUM(tokens_unsplit),0) AS tokens_unsplit,
-    COALESCE(SUM(search_used),0) AS search_used,
-    COALESCE(SUM(conf_sum),0) AS conf_sum,
-    COALESCE(SUM(conf_count),0) AS conf_count,
-    COALESCE(SUM(duration_sum),0) AS dur_sum,
-    COALESCE(SUM(duration_count),0) AS dur_count
-  FROM _v2
-),
-_ret AS (
-  SELECT
-    COALESCE(SUM(CASE WHEN first_day <= date(${sqlQuote(today)},'-1 day') THEN 1 ELSE 0 END),0) AS eligible1,
-    COALESCE(SUM(CASE WHEN first_day <= date(${sqlQuote(today)},'-1 day') AND EXISTS (SELECT 1 FROM install_days d WHERE d.install_id = _v2.install_id AND d.day = date(_v2.first_day,'+1 day')) THEN 1 ELSE 0 END),0) AS retained1,
-    COALESCE(SUM(CASE WHEN first_day <= date(${sqlQuote(today)},'-7 days') THEN 1 ELSE 0 END),0) AS eligible7,
-    COALESCE(SUM(CASE WHEN first_day <= date(${sqlQuote(today)},'-7 days') AND EXISTS (SELECT 1 FROM install_days d WHERE d.install_id = _v2.install_id AND d.day = date(_v2.first_day,'+7 days')) THEN 1 ELSE 0 END),0) AS retained7,
-    COALESCE(SUM(CASE WHEN first_day <= date(${sqlQuote(today)},'-30 days') THEN 1 ELSE 0 END),0) AS eligible30,
-    COALESCE(SUM(CASE WHEN first_day <= date(${sqlQuote(today)},'-30 days') AND EXISTS (SELECT 1 FROM install_days d WHERE d.install_id = _v2.install_id AND d.day = date(_v2.first_day,'+30 days')) THEN 1 ELSE 0 END),0) AS retained30
-  FROM _v2
-),
-_mode_agg AS (
-  SELECT COALESCE(m.mode,'') AS mode,
-    COALESCE(SUM(m.answers),0) AS answers,
-    COALESCE(SUM(m.errors),0) AS errors,
-    COALESCE(SUM(m.duration_sum),0) AS duration_sum,
-    COALESCE(SUM(m.duration_count),0) AS duration_count
-  FROM install_modes m JOIN _v2 v ON v.install_id = m.install_id
-  GROUP BY 1
-),
-_versions AS (
-  SELECT iv.version AS version,
-    COUNT(*) AS installs,
-    COALESCE(SUM(iv.answers),0) AS answers,
-    COALESCE(SUM(iv.errors),0) AS errors,
-    COALESCE(SUM(iv.launches),0) AS launches,
-    MIN(iv.first_ts) AS first_ts, MAX(iv.last_ts) AS last_ts,
-    MAX(iv.has_ios) AS has_ios, MAX(iv.has_android) AS has_android
-  FROM install_versions iv JOIN _v2 v ON v.install_id = iv.install_id
-  GROUP BY iv.version
-),
-_series AS (
-  SELECT d.day AS day,
-    COALESCE(SUM(d.answers),0) AS answers,
-    COALESCE(SUM(d.errors),0) AS errors,
-    COALESCE(SUM(d.launches),0) AS opens,
-    COALESCE(SUM(d.tokens),0) AS tokens
-  FROM install_days d JOIN _v2 v ON v.install_id = d.install_id
-  WHERE d.day BETWEEN ${sqlQuote(sStart)} AND ${sqlQuote(sEnd)}
-  GROUP BY d.day
-)
-SELECT
-  v.installs, v.new_today, v.active_today, v.active_7d, v.active_30d,
-  v.active_days_sum, v.multi_day,
-  v.funnel_overlay, v.funnel_started, v.funnel_answered,
-  v.platform_ios, v.platform_android, v.platform_other, v.min_ts, v.max_ts,
-  ra.eligible1, ra.retained1, ra.eligible7, ra.retained7, ra.eligible30, ra.retained30,
-  v.launches, v.answers, v.errors, v.tokens_total, v.tokens_in, v.tokens_out, v.tokens_unsplit,
-  v.search_used, v.conf_sum, v.conf_count, v.dur_sum, v.dur_count,
-  (SELECT COALESCE(json_group_object(hm, h), '{}') FROM (
-    SELECT hm, group_concat(hd || CASE WHEN hc > 1 THEN ':' || hc ELSE '' END, ',') AS h
-    FROM (
-      SELECT COALESCE(NULLIF(e.mode,''),'(без режиму)') AS hm, e.duration_ms AS hd, COUNT(*) AS hc
-      FROM events e INDEXED BY idx_events_type_ts
-      WHERE e.event = 'answer_success' AND e.duration_ms > 0
-        AND e.install_id IN (SELECT install_id FROM install_stats WHERE meaningful = 1 AND internal = 0)
-      GROUP BY 1, 2 ORDER BY 1, 2
-    ) GROUP BY hm
-  )) AS duration_text,
-  (SELECT COALESCE(json_group_array(json_object('mode', m.mode, 'c', m.answers)), '[]')
-     FROM _mode_agg m WHERE m.mode != '' AND m.answers > 0) AS modes_json,
-  (SELECT COALESCE(json_group_array(json_object(
-      'mode', d.mode, 'answers', d.answers, 'errors', d.errors,
-      'durationSum', d.duration_sum, 'durationCount', d.duration_count,
-      'medianDurationMs', 0
-    )), '[]') FROM (
-      SELECT CASE WHEN m.mode = '' THEN '(без режиму)' ELSE m.mode END AS mode,
-        SUM(m.answers) AS answers, SUM(m.errors) AS errors,
-        SUM(m.duration_sum) AS duration_sum, SUM(m.duration_count) AS duration_count
-      FROM _mode_agg m GROUP BY 1
-    ) d) AS mode_detail_json,
-  (SELECT COALESCE(json_group_array(json_object('error', err, 'c', c)), '[]') FROM (
-    SELECT COALESCE(ie.error,'') AS err, SUM(ie.c) AS c
-    FROM install_errors ie JOIN _v2 v ON v.install_id = ie.install_id
-    GROUP BY COALESCE(ie.error,'')
-  )) AS errors_json,
-  (SELECT COALESCE(json_group_array(json_object(
-      'version', version, 'installs', installs, 'answers', answers, 'errors', errors, 'launches', launches,
-      'firstTs', first_ts, 'lastTs', last_ts, 'hasIos', has_ios, 'hasAndroid', has_android
-    )), '[]') FROM _versions) AS versions_json,
-  (SELECT COALESCE(json_group_array(json_object('mf', mf, 'md', md, 'c', c)), '[]') FROM (
-    SELECT COALESCE(latest_manufacturer,'') AS mf, COALESCE(latest_model,'') AS md, COUNT(*) AS c
-    FROM _v2 GROUP BY 1, 2
-  )) AS devices_json,
-  (SELECT COALESCE(json_group_array(json_object('k', k, 'c', c)), '[]') FROM (
-    SELECT latest_android AS k, COUNT(*) AS c FROM _v2
-    WHERE COALESCE(latest_android,'') != '' GROUP BY 1
-  )) AS android_json,
-  (SELECT COALESCE(json_group_array(json_object('k', k, 'c', c)), '[]') FROM (
-    SELECT latest_app_version AS k, COUNT(*) AS c FROM _v2
-    WHERE COALESCE(latest_app_version,'') != '' GROUP BY 1
-  )) AS userversions_json,
-  (SELECT COALESCE(json_group_array(json_object('k', k, 'c', c)), '[]') FROM (
-    SELECT latest_country AS k, COUNT(*) AS c FROM _v2
-    WHERE COALESCE(latest_country,'') != '' GROUP BY 1
-  )) AS countries_json,
-  (SELECT COALESCE(json_group_array(json_object('k', k, 'v', v, 'c', c)), '[]') FROM (
-    SELECT s.setting_key AS k, s.setting_value AS v, COUNT(*) AS c
-    FROM install_settings s
-    WHERE s.install_id IN (SELECT install_id FROM _v2) AND ${sqlPublicSetting('s.setting_key')}
-    GROUP BY s.setting_key, s.setting_value
-  )) AS settings_json,
-  (SELECT COALESCE(json_group_array(json_object(
-      'day', day, 'answers', answers, 'errors', errors, 'opens', opens, 'tokens', tokens
-    )), '[]') FROM (SELECT * FROM _series ORDER BY day)) AS series_json
-FROM _vsum v, _ret ra`;
-}
-
-async function queryOverviewAllTimeSql(env, now) {
-  const row = (await env.DB.prepare(sqlOverviewAllTime(now)).first()) || {};
-  const dur = parseDurationHistText(row.duration_text);
-  row.median_duration = dur.median;
-  row.p95_duration = dur.p95;
-  delete row.duration_text;
-  const md = parseSqlJson(row.mode_detail_json, []);
-  for (let i = 0; i < md.length; i++) {
-    const r = md[i];
-    r.medianDurationMs = dur.medians.get(String(r.mode == null ? '' : r.mode)) || 0;
-  }
-  row.mode_detail_json = md;
-  row._dur = dur;
-  return row;
-}
-
-function sqlOverviewPeriod(fromMs, toMs, bucketStart, bucketMs, bucketCount, options) {
-  const opts = options && typeof options === 'object' ? options : {};
-  const reuseDuration = !!(opts.reuseDuration || opts.reuseHist || options === true);
-  const prevEmpty = !!opts.prevEmpty;
-  const derivePeakHour = opts.derivePeakHour != null ? !!opts.derivePeakHour : canDerivePeakHour(bucketMs);
-  const prevFrom = fromMs - (toMs - fromMs);
-  const prevTo = fromMs;
-  const baseSec = Math.floor(fromMs / 1000);
-  const histCol = reuseDuration ? '' : `,
-  (SELECT COALESCE(json_group_object(m, h), '{}') FROM (
-    SELECT m, group_concat(d || CASE WHEN c > 1 THEN ':' || c ELSE '' END, ',') AS h
-    FROM (
-      SELECT COALESCE(NULLIF(e.mode,''),'(без режиму)') AS m, e.duration_ms AS d, COUNT(*) AS c
-      FROM events e INDEXED BY idx_events_type_ts
-      WHERE e.event = 'answer_success' AND e.duration_ms > 0
-        AND e.ts >= ${fromMs} AND e.ts <= ${toMs}
-        AND e.install_id IN (SELECT install_id FROM _valid)
-      GROUP BY 1, 2 ORDER BY 1, 2
-    ) GROUP BY m
-  )) AS duration_text`;
-  const prevCte = prevEmpty
-    ? `_prev_agg AS (
-  SELECT 0 AS active_users, 0 AS answers, 0 AS errors, 0 AS tokens
-)`
-    : `_prev_agg AS (
-  SELECT COUNT(DISTINCT e.install_id) AS active_users,
-    COALESCE(SUM(CASE WHEN e.event = 'answer_success' THEN 1 ELSE 0 END),0) AS answers,
-    COALESCE(SUM(CASE WHEN e.event = 'answer_error' THEN 1 ELSE 0 END),0) AS errors,
-    COALESCE(SUM(CASE WHEN e.event = 'answer_success' THEN ${sqlTok('e')} ELSE 0 END),0) AS tokens
-  FROM events e INDEXED BY idx_events_ts
-  WHERE e.ts >= ${prevFrom} AND e.ts < ${prevTo}
-    AND e.install_id IN (SELECT install_id FROM _valid)
-)`;
-  const peakHCte = derivePeakHour ? '' : `,
-_peak_h AS MATERIALIZED (
-  SELECT hb * 3600000 AS ts, SUM(n) AS c FROM _agrp GROUP BY hb ORDER BY c DESC, hb DESC LIMIT 1
-)`;
-  const peakHCols = derivePeakHour ? '' : `,
-  (SELECT c FROM _peak_h) AS peak_hour_count,
-  (SELECT ts FROM _peak_h) AS peak_hour_ts`;
-  const localTsExpr = sqlKyivLocalRangeExpr('e.ts', fromMs, toMs);
-  const hbCol = derivePeakHour ? '' : `,
-    CAST(x.ts / 3600000 AS INTEGER) AS hb`;
-  const agrpGroupCols = derivePeakHour ? '1,2,3,4,5,6,7,8,9' : '1,2,3,4,5,6,7,8,9,10';
-  return `WITH
-_valid AS MATERIALIZED (SELECT install_id, first_ts FROM install_stats WHERE meaningful = 1 AND internal = 0),
-_agrp AS MATERIALIZED (
-  SELECT x.install_id, x.ok,
-    (CAST(x.local_ts / 3600000 AS INTEGER) % 24) AS h,
-    ((CAST(x.local_ts / 86400000 AS INTEGER) + 3) % 7) AS wd,
-    CAST(x.local_ts / 86400000 AS INTEGER) AS local_day,
-    CAST((x.ts - ${bucketStart}) / ${bucketMs} AS INTEGER) AS bi${hbCol},
-    x.mode, x.ver, x.err,
-    COUNT(*) AS n,
-    SUM(x.tok) AS tokens,
-    SUM(x.tok_in) AS tok_in,
-    SUM(x.tok_out) AS tok_out,
-    SUM(x.tok_unsplit) AS tok_unsplit,
-    SUM(CASE WHEN x.ok = 1 AND x.search_used THEN 1 ELSE 0 END) AS search,
-    SUM(CASE WHEN x.ok = 1 AND x.confidence IS NOT NULL THEN x.confidence ELSE 0 END) AS conf_sum,
-    SUM(CASE WHEN x.ok = 1 AND x.confidence IS NOT NULL THEN 1 ELSE 0 END) AS conf_count,
-    SUM(CASE WHEN x.ok = 1 AND x.duration_ms > 0 THEN x.duration_ms ELSE 0 END) AS dur_sum,
-    SUM(CASE WHEN x.ok = 1 AND x.duration_ms > 0 THEN 1 ELSE 0 END) AS dur_count,
-    MAX(x.ts) AS last_ts
-  FROM (
-    SELECT e.install_id, e.ts, e.duration_ms, e.confidence, e.search_used,
-      CASE WHEN e.event = 'answer_success' THEN 1 ELSE 0 END AS ok,
-      CASE WHEN e.event = 'answer_success' THEN ${sqlTok('e')} ELSE 0 END AS tok,
-      CASE WHEN e.event = 'answer_success' THEN ${sqlTokIn('e')} ELSE 0 END AS tok_in,
-      CASE WHEN e.event = 'answer_success' THEN ${sqlTokOut('e')} ELSE 0 END AS tok_out,
-      CASE WHEN e.event = 'answer_success' THEN ${sqlTokUnsplit('e')} ELSE 0 END AS tok_unsplit,
-      COALESCE(e.mode,'') AS mode,
-      COALESCE(TRIM(e.app_version),'') AS ver,
-      COALESCE(e.error,'') AS err,
-      ${localTsExpr} AS local_ts
-    FROM events e INDEXED BY idx_events_type_ts
-    WHERE e.event IN ('answer_success','answer_error')
-      AND e.ts >= ${fromMs} AND e.ts <= ${toMs}
-      AND e.install_id IN (SELECT install_id FROM _valid)
-  ) x
-  GROUP BY ${agrpGroupCols}
-),
-${prevCte},
-_istats AS (
-  SELECT COALESCE(SUM(CASE WHEN first_ts >= ${fromMs} AND first_ts <= ${toMs} THEN 1 ELSE 0 END),0) AS installs_new,
-    COALESCE(SUM(CASE WHEN first_ts >= ${prevFrom} AND first_ts < ${prevTo} THEN 1 ELSE 0 END),0) AS prev_new_users
-  FROM _valid
-),
-_modes AS MATERIALIZED (
-  SELECT CASE WHEN g.mode = '' THEN '(без режиму)' ELSE g.mode END AS mode,
-    SUM(g.n) AS n,
-    SUM(CASE WHEN g.ok = 1 THEN g.n ELSE 0 END) AS answers,
-    SUM(CASE WHEN g.ok = 0 THEN g.n ELSE 0 END) AS errors,
-    SUM(g.tokens) AS tokens,
-    SUM(g.tok_in) AS tokens_in,
-    SUM(g.tok_out) AS tokens_out,
-    SUM(g.tok_unsplit) AS tokens_unsplit,
-    SUM(g.search) AS search_used,
-    SUM(g.conf_sum) AS conf_sum,
-    SUM(g.conf_count) AS conf_count,
-    SUM(g.dur_sum) AS dur_sum,
-    SUM(g.dur_count) AS dur_count
-  FROM _agrp g GROUP BY 1
-)${peakHCte},
-_peak_d AS MATERIALIZED (
-  SELECT SUM(n) AS c, MAX(last_ts) AS day_ts FROM _agrp GROUP BY local_day ORDER BY c DESC, day_ts DESC LIMIT 1
-),
-_top_raw AS MATERIALIZED (
-  SELECT g.install_id,
-    SUM(g.n) AS requests,
-    SUM(CASE WHEN g.ok = 1 THEN g.n ELSE 0 END) AS answers,
-    SUM(CASE WHEN g.ok = 0 THEN g.n ELSE 0 END) AS errors,
-    COALESCE(SUM(g.tokens),0) AS tokens,
-    COALESCE(SUM(g.dur_sum),0) AS duration_sum,
-    COALESCE(SUM(g.dur_count),0) AS duration_count,
-    MAX(g.last_ts) AS last_ts
-  FROM _agrp g GROUP BY g.install_id
-),
-_top AS MATERIALIZED (
-  SELECT * FROM _top_raw ORDER BY requests DESC, answers DESC, last_ts DESC, install_id ASC LIMIT 30
-),
-_top_hours_raw AS (
-  SELECT g.install_id, g.h AS h, SUM(g.n) AS c, MAX(g.last_ts) AS last_ts
-  FROM _agrp g WHERE g.install_id IN (SELECT install_id FROM _top)
-  GROUP BY g.install_id, g.h
-),
-_top_hours AS (
-  SELECT install_id, h, c, ROW_NUMBER() OVER (PARTITION BY install_id ORDER BY c DESC, h ASC) AS rn
-  FROM _top_hours_raw
-),
-_top_modes_raw AS (
-  SELECT g.install_id, g.mode AS mode, SUM(g.n) AS c, MAX(g.last_ts) AS last_ts
-  FROM _agrp g
-  WHERE g.ok = 1 AND g.mode != '' AND g.install_id IN (SELECT install_id FROM _top)
-  GROUP BY g.install_id, g.mode
-),
-_top_modes AS (
-  SELECT install_id, mode, c, ROW_NUMBER() OVER (PARTITION BY install_id ORDER BY c DESC, last_ts DESC, mode ASC) AS rn
-  FROM _top_modes_raw
-)
-SELECT
-  ist.installs_new,
-  pv.active_users AS prev_active_users, pv.answers AS prev_answers, pv.errors AS prev_errors, pv.tokens AS prev_tokens,
-  ist.prev_new_users,
-  (SELECT COALESCE(json_group_array(json_array(
-      mode, n, answers, errors, tokens, tokens_in, tokens_out, tokens_unsplit,
-      search_used, conf_sum, conf_count, dur_sum, dur_count
-    )), '[]') FROM _modes) AS modes_totals_json,
-  (SELECT COALESCE(json_group_array(json_object('error', err, 'c', c)), '[]') FROM (
-    SELECT g.err AS err, SUM(g.n) AS c FROM _agrp g WHERE g.ok = 0 GROUP BY g.err
-  )) AS errors_json,
-  (SELECT COALESCE(json_group_array(json_object('p', p, 'users', 0, 'answers', answers, 'errors', errors, 'tokens', tokens)), '[]') FROM (
-    SELECT CASE WHEN ${sqlIsIosProfile('s')} THEN 'ios' ELSE 'android' END AS p,
-      SUM(r.answers) AS answers, SUM(r.errors) AS errors, COALESCE(SUM(r.tokens),0) AS tokens
-    FROM _top_raw r JOIN install_stats s ON s.install_id = r.install_id
-    GROUP BY 1
-  )) AS platform_json,
-  (SELECT COALESCE(json_group_array(json_array(ok, ver, h, wd, bi, n, tokens)), '[]') FROM _agrp) AS agrp_rows_json,
-  (SELECT COALESCE(json_group_array(json_object(
-      'installId', t.install_id, 'requests', t.requests, 'answers', t.answers, 'errors', t.errors,
-      'tokens', t.tokens, 'durationSum', t.duration_sum, 'durationCount', t.duration_count, 'lastTs', t.last_ts,
-      'latestManufacturer', COALESCE(s.latest_manufacturer,''), 'latestModel', COALESCE(s.latest_model,''),
-      'latestAppVersion', COALESCE(s.latest_app_version,''), 'latestCountry', COALESCE(s.latest_country,''),
-      'isIos', CASE WHEN ${sqlIsIosProfile('s')} THEN 1 ELSE 0 END, 'peakHour', h.h, 'peakHourCount', COALESCE(h.c,0), 'topMode', COALESCE(m.mode,'')
-    )), '[]') FROM (
-      SELECT _top.*, ROW_NUMBER() OVER (ORDER BY requests DESC, answers DESC, last_ts DESC, install_id ASC) AS ord FROM _top
-    ) t
-    LEFT JOIN install_stats s ON s.install_id = t.install_id
-    LEFT JOIN _top_hours h ON h.install_id = t.install_id AND h.rn = 1
-    LEFT JOIN _top_modes m ON m.install_id = t.install_id AND m.rn = 1
-    ORDER BY t.ord
-  ) AS top_users_json,
-  (SELECT c FROM _peak_d) AS peak_day_count,
-  (SELECT day_ts FROM _peak_d) AS peak_day_ts${peakHCols},
-  (SELECT COALESCE(group_concat(printf('%x', s - ${baseSec}) || CASE WHEN c > 1 THEN ':' || c ELSE '' END, ','), '') FROM (
-    SELECT CAST(e.ts / 1000 AS INTEGER) AS s, COUNT(*) AS c
-    FROM events e INDEXED BY idx_events_type_ts
-    WHERE e.event IN ('answer_success','answer_error')
-      AND e.ts >= ${fromMs} AND e.ts <= ${toMs}
-      AND e.install_id IN (SELECT install_id FROM _valid)
-    GROUP BY 1
-  )) AS sec_text${histCol}
-FROM _istats ist, _prev_agg pv`;
-}
-
-function sqlPeriodPresence(fromMs, toMs, bucketStart, bucketMs) {
-  const evNames = OVERVIEW_EVENT_TYPES;
-  const evSums = evNames.map((name, i) => `,
-    SUM(CASE WHEN x.event = ${sqlQuote(name)} THEN 1 ELSE 0 END) AS e${i}`).join('');
-  const evCols = evNames.map((name, i) => `${sqlQuote(name)}, COALESCE(SUM(e${i}),0)`).join(', ');
-  const localTsExpr = sqlKyivLocalRangeExpr('e.ts', fromMs, toMs);
-  return `WITH
-_valid AS MATERIALIZED (SELECT install_id FROM install_stats WHERE meaningful = 1 AND internal = 0),
-_uper AS MATERIALIZED (
-  SELECT x.install_id,
-    SUM(DISTINCT (1 << x.h)) AS hm,
-    SUM(DISTINCT (1 << x.wd)) AS wm,
-    GROUP_CONCAT(DISTINCT x.bi) AS bis${evSums}
-  FROM (
-    SELECT y.install_id, y.event,
-      (CAST(y.local_ts / 3600000 AS INTEGER) % 24) AS h,
-      ((CAST(y.local_ts / 86400000 AS INTEGER) + 3) % 7) AS wd,
-      y.bi
-    FROM (
-      SELECT e.install_id, e.event,
-        CAST((e.ts - ${bucketStart}) / ${bucketMs} AS INTEGER) AS bi,
-        ${localTsExpr} AS local_ts
-      FROM events e INDEXED BY idx_events_install
-      WHERE e.ts >= ${fromMs} AND e.ts <= ${toMs}
-        AND e.install_id IN (SELECT install_id FROM _valid)
-    ) y
-  ) x
-  GROUP BY x.install_id
-)
-SELECT
-  (SELECT COALESCE(json_group_array(json_array(hm, wm, bis, is_ios)), '[]') FROM (
-    SELECT u.hm, u.wm, u.bis,
-      CASE WHEN ${sqlIsIosProfile('s')} THEN 1 ELSE 0 END AS is_ios
-    FROM _uper u JOIN install_stats s ON s.install_id = u.install_id
-  )) AS users_json,
-  (SELECT json_object(${evCols}) FROM _uper) AS events_json`;
-}
-
-function parsePeriodPresenceRow(row, bucketCount) {
-  const hourUsers = new Array(24).fill(0);
-  const wdUsers = new Array(7).fill(0);
-  const bucketUsers = new Array(bucketCount).fill(0);
-  const bucketMark = new Int32Array(bucketCount);
-  let gen = 0;
-  const eventCounts = {};
-  const platformUsers = { android: 0, ios: 0 };
-  let activeUsers = 0, launches = 0;
-  const users = parseSqlJson(row && row.users_json, []);
-  for (let i = 0; i < users.length; i++) {
-    const u = users[i];
-    activeUsers++;
-    if (num(u[3])) platformUsers.ios++; else platformUsers.android++;
-    let hm = num(u[0]) | 0;
-    while (hm) {
-      const bit = hm & -hm;
-      const h = 31 - Math.clz32(bit);
-      if (h >= 0 && h < 24) hourUsers[h]++;
-      hm ^= bit;
-    }
-    let wm = num(u[1]) | 0;
-    while (wm) {
-      const bit = wm & -wm;
-      const wd = 31 - Math.clz32(bit);
-      if (wd >= 0 && wd < 7) wdUsers[wd]++;
-      wm ^= bit;
-    }
-    if (u[2] != null && u[2] !== '') {
-      gen++;
-      const parts = String(u[2]).split(',');
-      for (let j = 0; j < parts.length; j++) {
-        const bi = parseInt(parts[j], 10);
-        if (bi >= 0 && bi < bucketCount && bucketMark[bi] !== gen) {
-          bucketMark[bi] = gen;
-          bucketUsers[bi]++;
-        }
-      }
-    }
-  }
-  const evObj = parseSqlJson(row && row.events_json, {});
-  if (evObj && typeof evObj === 'object') {
-    for (const k of Object.keys(evObj)) {
-      const c = num(evObj[k]);
-      if (!c) continue;
-      eventCounts[k] = (eventCounts[k] || 0) + c;
-      if (k === 'app_open' || k === 'install') launches += c;
-    }
-  }
-  return { activeUsers, launches, platformUsers, hourUsers, wdUsers, bucketUsers, eventCounts };
-}
-
-async function queryOverviewPeriodSql(env, fromMs, toMs, bucketStart, bucketMs, bucketCount, options) {
-  const opts = options && typeof options === 'object' ? options : {};
-  const reuseDuration = !!opts.reuseDuration && !!opts.durationStats;
-  const prevEmpty = !!opts.prevEmpty;
-  const derivePeakHour = opts.derivePeakHour != null ? !!opts.derivePeakHour : canDerivePeakHour(bucketMs);
-  const row = (await env.DB.prepare(sqlOverviewPeriod(fromMs, toMs, bucketStart, bucketMs, bucketCount, {
-    reuseDuration, prevEmpty, derivePeakHour
-  })).first()) || {};
-
-  const dur = reuseDuration ? opts.durationStats : parseDurationHistText(row.duration_text);
-  delete row.duration_text;
-  row.median_duration = dur.median;
-  row.p95_duration = dur.p95;
-  row.buckets_json = dur.buckets;
-
-  const totals = parseSqlJson(row.modes_totals_json, []);
-  delete row.modes_totals_json;
-  let reqCount = 0, answers = 0, errors = 0, tokensTotal = 0;
-  let tokensIn = 0, tokensOut = 0, tokensUnsplit = 0, searchUsed = 0;
-  let confSum = 0, confCount = 0, durSum = 0, durCount = 0;
-  const modesJson = [];
-  const modeDetail = [];
-  for (let i = 0; i < totals.length; i++) {
-    const t = totals[i];
-    const mode = String(t[0] == null ? '' : t[0]);
-    const n = num(t[1]), a = num(t[2]), e = num(t[3]), tok = num(t[4]);
-    const tin = num(t[5]), tout = num(t[6]), tun = num(t[7]);
-    const su = num(t[8]), cs = num(t[9]), cc = num(t[10]);
-    const ds = num(t[11]), dc = num(t[12]);
-    reqCount += n; answers += a; errors += e; tokensTotal += tok;
-    tokensIn += tin; tokensOut += tout; tokensUnsplit += tun; searchUsed += su;
-    confSum += cs; confCount += cc; durSum += ds; durCount += dc;
-    if (mode !== '(без режиму)' && a > 0) modesJson.push({ mode, c: a });
-    modeDetail.push({
-      mode, answers: a, errors: e,
-      durationSum: ds, durationCount: dc,
-      medianDurationMs: dur.medians.get(mode) || 0
-    });
-  }
-  row.req_count = reqCount;
-  row.answers = answers;
-  row.errors = errors;
-  row.tokens_total = tokensTotal;
-  row.tokens_in = tokensIn;
-  row.tokens_out = tokensOut;
-  row.tokens_unsplit = tokensUnsplit;
-  row.search_used = searchUsed;
-  row.conf_sum = confSum;
-  row.conf_count = confCount;
-  row.dur_sum = durSum;
-  row.dur_count = durCount;
-  row.modes_json = modesJson;
-  row.modes_detail_json = modeDetail;
-
-  const sec = peaksFromSecondText(row.sec_text, Math.floor(fromMs / 1000));
-  delete row.sec_text;
-  row.peak_second_count = sec.secondCount;
-  row.peak_second_ts = sec.secondTs;
-  row.peak_minute_count = sec.minuteCount;
-  row.peak_minute_ts = sec.minuteTs;
-
-  const agrpRows = parseSqlJson(row.agrp_rows_json, []);
-  delete row.agrp_rows_json;
-  const byVersionMap = new Map();
-  const wdhMap = new Map();
-  const rateMap = new Map();
-  for (let i = 0; i < agrpRows.length; i++) {
-    const r = agrpRows[i];
-    const ok = num(r[0]);
-    const ver = r[1] == null ? '' : String(r[1]);
-    const h = parseInt(r[2], 10), wd = parseInt(r[3], 10), bi = parseInt(r[4], 10);
-    const n = num(r[5]), tok = num(r[6]);
-    const vk = ver === '' ? '(невідома)' : ver;
-    byVersionMap.set(vk, (byVersionMap.get(vk) || 0) + n);
-    if (wd >= 0 && wd < 7 && h >= 0 && h < 24) {
-      const wk = wd * 24 + h;
-      let w = wdhMap.get(wk);
-      if (!w) { w = [wd, h, 0, 0, 0, 0]; wdhMap.set(wk, w); }
-      w[2] += n;
-      if (ok) w[3] += n; else w[4] += n;
-      w[5] += tok;
-    }
-    if (bi >= 0 && bi < bucketCount) {
-      let rr = rateMap.get(bi);
-      if (!rr) { rr = { i: bi, requests: 0, success: 0, errors: 0, tokens: 0, users: 0 }; rateMap.set(bi, rr); }
-      rr.requests += n;
-      if (ok) rr.success += n; else rr.errors += n;
-      rr.tokens += tok;
-    }
-  }
-  row.by_version_json = Array.from(byVersionMap.entries())
-    .map(e => ({ k: e[0], c: e[1] }))
-    .sort((a, b) => a.k < b.k ? -1 : a.k > b.k ? 1 : 0);
-  row.wdh_json = Array.from(wdhMap.values()).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  const rateRows = Array.from(rateMap.values()).sort((a, b) => a.i - b.i);
-  if (derivePeakHour) {
-    const ph = peaksFromRateBuckets(rateRows, bucketStart, bucketMs);
-    row.peak_hour_count = ph.count;
-    row.peak_hour_ts = ph.ts;
-  }
-  row.rate_series_json = rateRows;
-
-  const wdh = parseSqlJson(row.wdh_json, []);
-  delete row.wdh_json;
-  const heatmapRows = [];
-  const hourMap = new Map();
-  const wdMap = new Map();
-  for (let i = 0; i < wdh.length; i++) {
-    const w = wdh[i];
-    const wd = parseInt(w[0], 10), h = parseInt(w[1], 10);
-    if (!(wd >= 0 && wd < 7 && h >= 0 && h < 24)) continue;
-    const requests = num(w[2]), success = num(w[3]), errs = num(w[4]), toks = num(w[5]);
-    heatmapRows.push({ wd, h, c: requests });
-    let hr = hourMap.get(h);
-    if (!hr) {
-      hr = { h, requests: 0, success: 0, errors: 0, tokens: 0, users: 0 };
-      hourMap.set(h, hr);
-    }
-    hr.requests += requests; hr.success += success; hr.errors += errs; hr.tokens += toks;
-    let wr = wdMap.get(wd);
-    if (!wr) {
-      wr = { wd, requests: 0, success: 0, errors: 0, tokens: 0, users: 0 };
-      wdMap.set(wd, wr);
-    }
-    wr.requests += requests; wr.success += success; wr.errors += errs; wr.tokens += toks;
-  }
-  row.heatmap_json = heatmapRows;
-  row.by_hour_json = Array.from(hourMap.values());
-  row.by_weekday_json = Array.from(wdMap.values());
-
-  let pres = {
-    activeUsers: 0, launches: 0, platformUsers: { android: 0, ios: 0 },
-    hourUsers: new Array(24).fill(0), wdUsers: new Array(7).fill(0),
-    bucketUsers: new Array(bucketCount).fill(0), eventCounts: {}
-  };
-  try {
-    const prow = (await env.DB.prepare(sqlPeriodPresence(fromMs, toMs, bucketStart, bucketMs)).first()) || {};
-    pres = parsePeriodPresenceRow(prow, bucketCount);
-  } catch { /* presence is best-effort */ }
-  row.active_users = pres.activeUsers;
-  row.launches = pres.launches;
-  row.event_counts_json = Object.keys(pres.eventCounts).map(k => ({ k, c: pres.eventCounts[k] }));
-
-  const platMap = new Map();
-  const platRows = parseSqlJson(row.platform_json, []);
-  for (let i = 0; i < platRows.length; i++) {
-    const r = platRows[i];
-    const p = r.p === 'ios' ? 'ios' : 'android';
-    platMap.set(p, { p, users: 0, answers: num(r.answers), errors: num(r.errors), tokens: num(r.tokens) });
-  }
-  for (const p of ['android', 'ios']) {
-    if (!platMap.has(p)) platMap.set(p, { p, users: 0, answers: 0, errors: 0, tokens: 0 });
-  }
-  platMap.get('android').users = pres.platformUsers.android;
-  platMap.get('ios').users = pres.platformUsers.ios;
-  row.platform_json = [platMap.get('android'), platMap.get('ios')];
-
-  row.by_hour_json = mergePresenceUsers(row.by_hour_json, 'h', 24, pres.hourUsers,
-    ['requests', 'success', 'errors', 'tokens']);
-  row.by_weekday_json = mergePresenceUsers(row.by_weekday_json, 'wd', 7, pres.wdUsers,
-    ['requests', 'success', 'errors', 'tokens']);
-  row.rate_series_json = mergePresenceUsers(row.rate_series_json, 'i', bucketCount, pres.bucketUsers,
-    ['requests', 'success', 'errors', 'tokens']);
-  return row;
-}
-
-function mergePresenceUsers(rows, key, size, users, baseFields) {
-  const map = new Map();
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
-    const k = parseInt(r[key], 10);
-    if (!(k >= 0 && k < size)) continue;
-    const rec = {};
-    rec[key] = k;
-    for (let j = 0; j < baseFields.length; j++) rec[baseFields[j]] = num(r[baseFields[j]]);
-    rec.users = 0;
-    map.set(k, rec);
-  }
-  for (let k = 0; k < size; k++) {
-    const u = users[k] || 0;
-    if (!u) continue;
-    let rec = map.get(k);
-    if (!rec) {
-      rec = {};
-      rec[key] = k;
-      for (let j = 0; j < baseFields.length; j++) rec[baseFields[j]] = 0;
-      map.set(k, rec);
-    }
-    rec.users = u;
-  }
-  return Array.from(map.entries()).sort((a, b) => a[0] - b[0]).map(e => e[1]);
-}
-
-function buildOverviewFromSql(now, allRow, periodRow, range, bucketStart, bucketCount, blockedVersions, archiveInfo) {
-  const days = overviewSeriesDays(now);
-  const a = allRow || {};
-  const p = periodRow || {};
-  const totalInstalls = num(a.installs);
-  const activeToday = num(a.active_today);
-  const active7 = num(a.active_7d);
-  const active30 = num(a.active_30d);
-  const answersTotal = num(a.answers);
-  const errorsTotal = num(a.errors);
-  const tokensTotal = num(a.tokens_total);
-  const tokensInTotal = num(a.tokens_in);
-  const tokensOutTotal = num(a.tokens_out);
-  const tokensUnsplitTotal = num(a.tokens_unsplit);
-  const confCount = num(a.conf_count);
-  const durationCount = num(a.dur_count) || 0;
-
-  const modes = {};
-  for (const r of parseSqlJson(a.modes_json, [])) {
-    const k = String(r.mode || '');
-    if (k) modes[k] = (modes[k] || 0) + num(r.c);
-  }
-  const modeDetail = parseModeDetailRows(parseSqlJson(a.mode_detail_json, []));
-  const errors = sanitizeErrorCountRows(parseSqlJson(a.errors_json, []));
-  const versions = buildVersionsFromSql(parseSqlJson(a.versions_json, []), blockedVersions);
-
-  const deviceCounts = {};
-  for (const r of parseSqlJson(a.devices_json, [])) {
-    const k = friendlyDeviceName(r.mf || '', r.md || '');
-    deviceCounts[k] = (deviceCounts[k] || 0) + num(r.c);
-  }
-  const androidCounts = {};
-  for (const r of parseSqlJson(a.android_json, [])) {
-    const k = String(r.k || '');
-    if (k) androidCounts[k] = (androidCounts[k] || 0) + num(r.c);
-  }
-  const versionCounts = {};
-  for (const r of parseSqlJson(a.userversions_json, [])) {
-    const k = String(r.k || '');
-    if (k) versionCounts[k] = (versionCounts[k] || 0) + num(r.c);
-  }
-  const countryCounts = {};
-  for (const r of parseSqlJson(a.countries_json, [])) {
-    const k = String(r.k || '');
-    if (k) countryCounts[k] = (countryCounts[k] || 0) + num(r.c);
-  }
-  const settingsDistribution = {};
-  for (const r of parseSqlJson(a.settings_json, [])) {
-    const k = String(r.k || '');
-    if (!k || isPrivateSettingKey(k)) continue;
-    if (!settingsDistribution[k]) settingsDistribution[k] = {};
-    const v = r.v == null ? '' : String(r.v);
-    settingsDistribution[k][v] = (settingsDistribution[k][v] || 0) + num(r.c);
-  }
-
-  const seriesMap = new Map();
-  for (const r of parseSqlJson(a.series_json, [])) {
-    seriesMap.set(String(r.day || ''), r);
-  }
-  const series = days.map(day => {
-    const r = seriesMap.get(day);
-    return {
-      day,
-      answers: r ? num(r.answers) : 0,
-      opens: r ? num(r.opens) : 0,
-      errors: r ? num(r.errors) : 0,
-      tokens: r ? num(r.tokens) : 0
+// Overview/users/activity/versions all read the small aggregate tables instead
+// of scanning raw events. install_stats is tiny (one row per install), so a
+// single valid-row read replaces several full event scans.
+async function queryValidInstallProfiles(env) {
+  const { results } = await env.DB.prepare(
+    `SELECT install_id, first_ts, last_ts, first_day, last_day,
+       launches, answers, errors, tokens, tokens_in, tokens_out, tokens_unsplit,
+       search_used, duration_sum, duration_count, conf_sum, conf_count,
+       has_overlay, has_started, has_answer, active_days,
+       latest_country, latest_manufacturer, latest_model, latest_android,
+       latest_app_version, latest_last_mode
+     FROM install_stats WHERE meaningful = 1 AND internal = 0`
+  ).all();
+  const out = [];
+  for (const r of results || []) {
+    const p = {
+      id: String(r.install_id || ''),
+      firstTs: num(r.first_ts), lastTs: num(r.last_ts),
+      firstDay: r.first_day || '', lastDay: r.last_day || '',
+      launches: num(r.launches), answers: num(r.answers), errors: num(r.errors),
+      tokens: num(r.tokens), tokensIn: num(r.tokens_in), tokensOut: num(r.tokens_out),
+      tokensUnsplit: num(r.tokens_unsplit), searchUsed: num(r.search_used),
+      durationSum: num(r.duration_sum), durationCount: num(r.duration_count),
+      confSum: num(r.conf_sum), confCount: num(r.conf_count),
+      hasOverlay: !!num(r.has_overlay), hasStarted: !!num(r.has_started), hasAnswer: !!num(r.has_answer),
+      activeDays: num(r.active_days),
+      country: r.latest_country || '', manufacturer: r.latest_manufacturer || '',
+      model: r.latest_model || '', android: r.latest_android || '',
+      appVersion: r.latest_app_version || '', lastMode: r.latest_last_mode || ''
     };
-  });
+    p.isIos = profileIsIos(p);
+    out.push(p);
+  }
+  return out;
+}
 
-  const eligible1 = num(a.eligible1), retained1 = num(a.retained1);
-  const eligible7 = num(a.eligible7), retained7 = num(a.retained7);
-  const eligible30 = num(a.eligible30), retained30 = num(a.retained30);
-  const funnel = {
-    installs: totalInstalls,
-    overlay: num(a.funnel_overlay),
-    started: num(a.funnel_started),
-    answered: num(a.funnel_answered)
-  };
-  const funnelOut = {
-    ...funnel,
-    overlayPct: pct(funnel.overlay, funnel.installs),
-    startedPct: pct(funnel.started, funnel.installs),
-    answeredPct: pct(funnel.answered, funnel.installs),
-    startedFromOverlayPct: pct(funnel.started, funnel.overlay),
-    answeredFromStartedPct: pct(funnel.answered, funnel.started)
-  };
+function resolveOverviewDayRange(url, minTs, now) {
+  const today = kyivDayKey(now);
+  const opts = parseRangeFromUrl(url);
+  const allTime = opts.fromMs == null && opts.toMs == null;
+  let reqToMs = opts.toMs != null ? opts.toMs : now;
+  let reqFromMs = opts.fromMs != null ? opts.fromMs
+    : (allTime && minTs != null && minTs < now ? minTs : reqToMs - 13 * 86400000);
+  if (reqFromMs > reqToMs) { const t = reqFromMs; reqFromMs = reqToMs; reqToMs = t; }
+  const toDay = kyivDayKey(reqToMs);
+  const numDays = allTime
+    ? Math.max(1, dayKeyNumber(toDay) - dayKeyNumber(kyivDayKey(reqFromMs)) + 1)
+    : Math.max(1, Math.ceil(Math.max(1, reqToMs - reqFromMs) / 86400000));
+  const fromDay = addDayKey(toDay, -(numDays - 1));
+  const prevToDay = addDayKey(fromDay, -1);
+  const prevFromDay = addDayKey(prevToDay, -(numDays - 1));
+  // Snap the displayed/measured range to Kyiv calendar day boundaries so the
+  // header, per-day rate and the day-aggregate numbers describe the same span.
+  const fromMs = kyivDayStartMs(fromDay);
+  const toMs = toDay === today ? now : kyivDayStartMs(addDayKey(toDay, 1)) - 1;
+  return { allTime, fromMs, toMs, fromDay, toDay, prevFromDay, prevToDay, numDays };
+}
 
-  const totals = {
-    installs: totalInstalls,
-    newToday: num(a.new_today),
-    activeToday,
-    active7d: active7,
-    active30d: active30,
-    dauMauPct: active30 ? pct(activeToday, active30) : 0,
-    launches: num(a.launches),
-    answers: answersTotal,
-    errors: errorsTotal,
-    requests: answersTotal + errorsTotal,
-    errorRatePct: (answersTotal + errorsTotal) > 0 ? pct(errorsTotal, answersTotal + errorsTotal) : 0,
-    successRatePct: (answersTotal + errorsTotal) > 0 ? pct(answersTotal, answersTotal + errorsTotal) : 0,
-    avgAnswersPerUser: totalInstalls ? Math.round(answersTotal * 10 / totalInstalls) / 10 : 0,
-    avgActiveDaysPerUser: totalInstalls ? Math.round(num(a.active_days_sum) / totalInstalls * 10) / 10 : 0,
-    medianDurationMs: num(a.median_duration),
-    avgDurationMs: durationCount ? Math.round(num(a.dur_sum) / durationCount) : 0,
-    p95DurationMs: num(a.p95_duration),
-    avgConfidence: confCount ? Math.round(num(a.conf_sum) / confCount * 100) / 100 : 0,
-    tokensTotal, tokensIn: tokensInTotal, tokensOut: tokensOutTotal, tokensUnsplit: tokensUnsplitTotal,
-    avgTokensPerAnswer: answersTotal ? Math.round(tokensTotal / answersTotal) : 0,
-    searchUsedTotal: num(a.search_used),
-    searchUsedPct: answersTotal ? pct(num(a.search_used), answersTotal) : 0
-  };
-
-  const retention = {
-    d1Pct: pct(retained1, eligible1), d1Base: eligible1,
-    d7Pct: pct(retained7, eligible7), d7Base: eligible7,
-    d30Pct: pct(retained30, eligible30), d30Base: eligible30,
-    multiDayPct: totalInstalls ? pct(num(a.multi_day), totalInstalls) : 0,
-    multiDayCount: num(a.multi_day)
+async function buildOverviewSql(env, url, accessControl) {
+  await flushPendingEvents(env);
+  const now = Date.now();
+  const today = kyivDayKey(now);
+  const profiles = await queryValidInstallProfiles(env);
+  const profileById = new Map();
+  let minTs = null, maxTs = 0;
+  for (const p of profiles) {
+    if (p.id) profileById.set(p.id, p);
+    if (minTs == null || p.firstTs < minTs) minTs = p.firstTs;
+    if (p.lastTs > maxTs) maxTs = p.lastTs;
+  }
+  const rangeInfo = resolveOverviewDayRange(url, minTs, now);
+  const { allTime, fromMs, toMs, fromDay, toDay, prevFromDay, prevToDay, numDays } = rangeInfo;
+  const range = {
+    fromMs, toMs, durationMs: Math.max(1, toMs - fromMs),
+    bucket: 'day', bucketMs: 86400000, allTime,
+    fromIso: new Date(fromMs).toISOString(), toIso: new Date(toMs).toISOString(),
+    label: fmtKyiv(fromMs) + ' — ' + fmtKyiv(toMs)
   };
 
-  // ---- period ----
-  const pAnswers = num(p.answers);
-  const pErrors = num(p.errors);
-  const pTokens = num(p.tokens_total);
-  const pRequests = num(p.req_count);
-  const pDurCount = num(p.dur_count);
-  const pConfCount = num(p.conf_count);
-  const pActive = num(p.active_users);
+  const daysRes = await env.DB.prepare(
+    `SELECT install_id, day, launches, answers, errors, tokens,
+       tokens_in, tokens_out, tokens_unsplit, search_used,
+       duration_sum, duration_count, conf_sum, conf_count
+     FROM install_days`
+  ).all();
+  const modeRes = await env.DB.prepare(
+    'SELECT install_id, mode, answers, errors, duration_sum, duration_count FROM install_modes'
+  ).all();
+  const errorRes = await env.DB.prepare(
+    'SELECT install_id, error, c FROM install_errors'
+  ).all();
+
+  // ---- all-time rollup from install_stats ----
+  const d7From = addDayKey(today, -6);
+  const d30From = addDayKey(today, -29);
+  const yesterDay = addDayKey(today, -1);
+  const weekAgoDay = addDayKey(today, -7);
+  const monthAgoDay = addDayKey(today, -30);
+  let activeToday = 0, active7d = 0, active30d = 0, newToday = 0;
+  let activeDaysSum = 0, multiDay = 0;
+  let funnelOverlay = 0, funnelStarted = 0, funnelAnswered = 0;
+  let platformAndroid = 0, platformIos = 0, platformOther = 0;
+  let allLaunches = 0, allAnswers = 0, allErrors = 0, allTokens = 0;
+  let allTokensIn = 0, allTokensOut = 0, allTokensUnsplit = 0;
+  let allSearchUsed = 0, allConfSum = 0, allConfCount = 0, allDurSum = 0, allDurCount = 0;
+  const deviceCounts = {}, versionCounts = {}, countryCounts = {};
+  for (const p of profiles) {
+    if (p.lastDay === today) activeToday++;
+    if (p.lastDay && p.lastDay >= d7From && p.lastDay <= today) active7d++;
+    if (p.lastDay && p.lastDay >= d30From && p.lastDay <= today) active30d++;
+    if (p.firstDay === today) newToday++;
+    activeDaysSum += p.activeDays;
+    if (p.activeDays > 1) multiDay++;
+    if (p.hasOverlay) funnelOverlay++;
+    if (p.hasStarted) funnelStarted++;
+    if (p.hasAnswer) funnelAnswered++;
+    if (p.isIos) platformIos++;
+    else if (p.manufacturer || p.model) platformAndroid++;
+    else platformOther++;
+    allLaunches += p.launches; allAnswers += p.answers; allErrors += p.errors; allTokens += p.tokens;
+    allTokensIn += p.tokensIn; allTokensOut += p.tokensOut; allTokensUnsplit += p.tokensUnsplit;
+    allSearchUsed += p.searchUsed; allConfSum += p.confSum; allConfCount += p.confCount;
+    allDurSum += p.durationSum; allDurCount += p.durationCount;
+    const dev = friendlyDeviceName(p.manufacturer, p.model);
+    deviceCounts[dev] = (deviceCounts[dev] || 0) + 1;
+    if (p.appVersion) versionCounts[p.appVersion] = (versionCounts[p.appVersion] || 0) + 1;
+    if (p.country) countryCounts[p.country] = (countryCounts[p.country] || 0) + 1;
+  }
+  const totalInstalls = profiles.length;
+  let periodNew = 0, prevNew = 0;
+  for (const p of profiles) {
+    if (p.firstDay && p.firstDay >= fromDay && p.firstDay <= toDay) periodNew++;
+    if (p.firstDay && p.firstDay >= prevFromDay && p.firstDay <= prevToDay) prevNew++;
+  }
+
+  // ---- day rollup: series, period, previous period, retention sets ----
+  const seriesDays = overviewSeriesDays(now);
+  const seriesIndex = new Map(seriesDays.map((d, i) => [d, i]));
+  const series = seriesDays.map(day => ({ day, answers: 0, opens: 0, errors: 0, tokens: 0 }));
+  const daySets = new Map();
+  const periodUsers = new Map();
+  const periodActive = new Set();
+  const periodPlatform = {
+    android: { answers: 0, errors: 0, tokens: 0, users: new Set() },
+    ios: { answers: 0, errors: 0, tokens: 0, users: new Set() }
+  };
+  const prevActive = new Set();
+  const rangeDayStats = new Map();
+  let pLaunches = 0, pAnswers = 0, pErrors = 0, pTokens = 0;
+  let pTokensIn = 0, pTokensOut = 0, pTokensUnsplit = 0;
+  let pSearch = 0, pConfSum = 0, pConfCount = 0, pDurSum = 0, pDurCount = 0;
+  let prevAnswers = 0, prevErrors = 0, prevTokens = 0;
+  for (const r of daysRes.results || []) {
+    const id = r.install_id;
+    const p = profileById.get(id);
+    const day = r.day || '';
+    if (!p || !day) continue;
+    let set = daySets.get(id);
+    if (!set) { set = new Set(); daySets.set(id, set); }
+    set.add(day);
+    const si = seriesIndex.get(day);
+    if (si != null) {
+      const s = series[si];
+      s.answers += num(r.answers); s.errors += num(r.errors);
+      s.opens += num(r.launches); s.tokens += num(r.tokens);
+    }
+    if (day >= fromDay && day <= toDay) {
+      periodActive.add(id);
+      const plat = p.isIos ? 'ios' : 'android';
+      periodPlatform[plat].users.add(id);
+      periodPlatform[plat].answers += num(r.answers);
+      periodPlatform[plat].errors += num(r.errors);
+      periodPlatform[plat].tokens += num(r.tokens);
+      pLaunches += num(r.launches); pAnswers += num(r.answers); pErrors += num(r.errors); pTokens += num(r.tokens);
+      pTokensIn += num(r.tokens_in); pTokensOut += num(r.tokens_out); pTokensUnsplit += num(r.tokens_unsplit);
+      pSearch += num(r.search_used); pConfSum += num(r.conf_sum); pConfCount += num(r.conf_count);
+      pDurSum += num(r.duration_sum); pDurCount += num(r.duration_count);
+      let u = periodUsers.get(id);
+      if (!u) { u = { answers: 0, errors: 0, tokens: 0, durationSum: 0, durationCount: 0 }; periodUsers.set(id, u); }
+      u.answers += num(r.answers); u.errors += num(r.errors); u.tokens += num(r.tokens);
+      u.durationSum += num(r.duration_sum); u.durationCount += num(r.duration_count);
+      let ds = rangeDayStats.get(day);
+      if (!ds) { ds = { users: new Set(), answers: 0, errors: 0, tokens: 0 }; rangeDayStats.set(day, ds); }
+      ds.users.add(id);
+      ds.answers += num(r.answers); ds.errors += num(r.errors); ds.tokens += num(r.tokens);
+    }
+    if (day >= prevFromDay && day <= prevToDay) {
+      prevActive.add(id);
+      prevAnswers += num(r.answers); prevErrors += num(r.errors); prevTokens += num(r.tokens);
+    }
+  }
+
+  // ---- retention from install_stats first_day + install_days presence ----
+  let eligible1 = 0, retained1 = 0, eligible7 = 0, retained7 = 0, eligible30 = 0, retained30 = 0;
+  for (const p of profiles) {
+    const set = daySets.get(p.id);
+    const fd = p.firstDay;
+    if (fd) {
+      if (fd <= yesterDay) { eligible1++; if (set && set.has(addDayKey(fd, 1))) retained1++; }
+      if (fd <= weekAgoDay) { eligible7++; if (set && set.has(addDayKey(fd, 7))) retained7++; }
+      if (fd <= monthAgoDay) { eligible30++; if (set && set.has(addDayKey(fd, 30))) retained30++; }
+    }
+  }
+
+  // ---- modes / errors all-time rollups ----
+  const modeAcc = new Map();
+  for (const r of modeRes.results || []) {
+    if (!profileById.has(r.install_id)) continue;
+    const mode = r.mode == null ? '' : String(r.mode);
+    let m = modeAcc.get(mode);
+    if (!m) { m = { answers: 0, errors: 0, durSum: 0, durCount: 0 }; modeAcc.set(mode, m); }
+    m.answers += num(r.answers); m.errors += num(r.errors);
+    m.durSum += num(r.duration_sum); m.durCount += num(r.duration_count);
+  }
+  const modeDetail = [];
+  const byMode = {};
+  for (const [mode, m] of modeAcc) {
+    const req = m.answers + m.errors;
+    if (!req) continue;
+    const display = mode === '' ? '(без режиму)' : mode;
+    modeDetail.push({
+      mode: display, answers: m.answers, errors: m.errors, requests: req,
+      errorRatePct: pct(m.errors, req),
+      avgDurationMs: m.durCount ? Math.round(m.durSum / m.durCount) : 0,
+      medianDurationMs: 0
+    });
+    if (display !== '(без режиму)' && m.answers > 0) byMode[display] = (byMode[display] || 0) + m.answers;
+  }
+  modeDetail.sort((a, b) => b.requests - a.requests || b.answers - a.answers || (a.mode < b.mode ? -1 : a.mode > b.mode ? 1 : 0));
+  const byError = {};
+  for (const r of errorRes.results || []) {
+    if (!profileById.has(r.install_id)) continue;
+    const key = sanitizeStatsError(r.error) || 'error';
+    byError[key] = (byError[key] || 0) + num(r.c);
+  }
+
+  // ---- top users in period from install_days ----
+  const topUsers = [];
+  for (const [id, u] of periodUsers) {
+    const requests = u.answers + u.errors;
+    if (requests <= 0) continue;
+    const p = profileById.get(id);
+    if (!p) continue;
+    topUsers.push({
+      installId: id, idShort: id.slice(0, 8),
+      device: friendlyDeviceName(p.manufacturer, p.model),
+      country: p.country, appVersion: p.appVersion,
+      platform: p.isIos ? 'ios' : 'android',
+      requests, answers: u.answers, errors: u.errors,
+      errorRatePct: pct(u.errors, requests),
+      tokens: u.tokens,
+      avgDurationMs: u.durationCount ? Math.round(u.durationSum / u.durationCount) : 0,
+      topMode: p.lastMode || '',
+      lastTs: p.lastTs, lastSeen: p.lastTs ? fmtKyiv(p.lastTs) : '—'
+    });
+  }
+  topUsers.sort((a, b) => b.requests - a.requests || b.answers - a.answers || b.lastTs - a.lastTs || (a.installId < b.installId ? -1 : a.installId > b.installId ? 1 : 0));
+  topUsers.length = Math.min(topUsers.length, 10);
+
+  // ---- daily chart series for the selected range (capped at 180 days) ----
+  const chartDays = Math.min(numDays, 180);
+  const chartFromDay = addDayKey(toDay, -(chartDays - 1));
+  const rateSeries = [];
+  for (let i = 0; i < chartDays; i++) {
+    const day = addDayKey(chartFromDay, i);
+    const ds = rangeDayStats.get(day);
+    const answersDay = ds ? ds.answers : 0;
+    const errorsDay = ds ? ds.errors : 0;
+    rateSeries.push({
+      ts: Date.parse(day + 'T12:00:00Z'),
+      label: day.slice(8, 10) + '.' + day.slice(5, 7),
+      requests: answersDay + errorsDay, success: answersDay, errors: errorsDay,
+      tokens: ds ? ds.tokens : 0, users: ds ? ds.users.size : 0
+    });
+  }
+  let peakDayCount = 0, peakDay = '';
+  for (const [day, ds] of rangeDayStats) {
+    const c = ds.answers + ds.errors;
+    if (c > peakDayCount || (c === peakDayCount && c > 0 && day > peakDay)) { peakDayCount = c; peakDay = day; }
+  }
+
+  const activeUsers = periodActive.size;
+  const pRequests = pAnswers + pErrors;
   const durationSeconds = Math.max(1, range.durationMs / 1000);
   const rates = {
     perSecond: round4(pRequests / durationSeconds),
@@ -6104,142 +5451,41 @@ function buildOverviewFromSql(now, allRow, periodRow, range, bucketStart, bucket
     perDay: round2(pRequests / (durationSeconds / 86400)),
     durationSeconds: Math.round(range.durationMs / 1000)
   };
-  const periodModeDetail = parseModeDetailRows(parseSqlJson(p.modes_detail_json, []));
-  const periodModes = {};
-  for (const r of parseSqlJson(p.modes_json, [])) {
-    const k = String(r.mode || '');
-    if (k) periodModes[k] = (periodModes[k] || 0) + num(r.c);
-  }
-  const periodErrors = sanitizeErrorCountRows(parseSqlJson(p.errors_json, []));
-  const eventCounts = {};
-  for (const r of parseSqlJson(p.event_counts_json, [])) {
-    eventCounts[String(r.k || '')] = num(r.c);
-  }
-  const platformMap = {
-    android: { users: 0, answers: 0, errors: 0, tokens: 0 },
-    ios: { users: 0, answers: 0, errors: 0, tokens: 0 }
-  };
-  for (const r of parseSqlJson(p.platform_json, [])) {
-    const key = r.p === 'ios' ? 'ios' : 'android';
-    platformMap[key] = { users: num(r.users), answers: num(r.answers), errors: num(r.errors), tokens: num(r.tokens) };
-  }
-  const mapPlatformPeriod = pp => ({
-    users: pp.users, answers: pp.answers, errors: pp.errors,
+  const mapPlatformPeriod = (pp, usersCount) => ({
+    users: usersCount, answers: pp.answers, errors: pp.errors,
     requests: pp.answers + pp.errors,
     errorRatePct: (pp.answers + pp.errors) > 0 ? pct(pp.errors, pp.answers + pp.errors) : 0,
     tokens: pp.tokens
   });
-  const periodPlatformOut = { android: mapPlatformPeriod(platformMap.android), ios: mapPlatformPeriod(platformMap.ios) };
-  const periodByVersion = {};
-  for (const r of parseSqlJson(p.by_version_json, [])) {
-    const k = String(r.k || '');
-    periodByVersion[k] = (periodByVersion[k] || 0) + num(r.c);
-  }
-  const bucketRaw = parseSqlJson(p.buckets_json, {});
-  const durationBuckets = {
-    '< 3 с': num(bucketRaw.lt3),
-    '3–7 с': num(bucketRaw.lt7),
-    '7–15 с': num(bucketRaw.lt15),
-    '15–30 с': num(bucketRaw.lt30),
-    '> 30 с': num(bucketRaw.gt30)
-  };
-  const heatmap = Array.from({ length: 7 }, () => Array(24).fill(0));
-  for (const r of parseSqlJson(p.heatmap_json, [])) {
-    const wd = parseInt(r.wd, 10), h = parseInt(r.h, 10);
-    if (wd >= 0 && wd < 7 && h >= 0 && h < 24) heatmap[wd][h] = num(r.c);
-  }
-  const byHour = Array.from({ length: 24 }, (_, h) => ({ hour: h, requests: 0, success: 0, errors: 0, tokens: 0, users: 0 }));
-  for (const r of parseSqlJson(p.by_hour_json, [])) {
-    const h = parseInt(r.h, 10);
-    if (h >= 0 && h < 24) byHour[h] = {
-      hour: h, requests: num(r.requests), success: num(r.success), errors: num(r.errors),
-      tokens: num(r.tokens), users: num(r.users)
-    };
-  }
-  const weekLabels = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Нд'];
-  const byWeekday = weekLabels.map((label, i) => ({ day: i, label, requests: 0, success: 0, errors: 0, tokens: 0, users: 0 }));
-  for (const r of parseSqlJson(p.by_weekday_json, [])) {
-    const wd = parseInt(r.wd, 10);
-    if (wd >= 0 && wd < 7) byWeekday[wd] = {
-      day: wd, label: weekLabels[wd], requests: num(r.requests), success: num(r.success),
-      errors: num(r.errors), tokens: num(r.tokens), users: num(r.users)
-    };
-  }
-  const rateSeries = Array.from({ length: bucketCount }, (_, i) => {
-    const ts = bucketStart + i * range.bucketMs;
-    return {
-      ts, label: fmtKyivBucket(ts, range.bucketMs),
-      requests: 0, success: 0, errors: 0, tokens: 0, users: 0
-    };
-  });
-  for (const r of parseSqlJson(p.rate_series_json, [])) {
-    const idx = parseInt(r.i, 10);
-    if (idx >= 0 && idx < bucketCount) {
-      rateSeries[idx] = {
-        ts: bucketStart + idx * range.bucketMs,
-        label: fmtKyivBucket(bucketStart + idx * range.bucketMs, range.bucketMs),
-        requests: num(r.requests), success: num(r.success), errors: num(r.errors),
-        tokens: num(r.tokens), users: num(r.users)
-      };
-    }
-  }
-  const peaks = {
-    second: { count: num(p.peak_second_count), ts: num(p.peak_second_ts) },
-    minute: { count: num(p.peak_minute_count), ts: num(p.peak_minute_ts) },
-    hour: { count: num(p.peak_hour_count), ts: num(p.peak_hour_ts) },
-    day: { count: num(p.peak_day_count), ts: num(p.peak_day_ts) }
-  };
-  const topUsers = parseSqlJson(p.top_users_json, []).map(t => {
-    const requests = num(t.requests), answers = num(t.answers), errorsCount = num(t.errors);
-    const durationCount = num(t.durationCount);
-    const peakHour = t.peakHour == null ? null : num(t.peakHour);
-    const lastTs = num(t.lastTs);
-    return {
-      installId: String(t.installId || ''), idShort: String(t.installId || '').slice(0, 8),
-      device: friendlyDeviceName(t.latestManufacturer || '', t.latestModel || ''),
-      country: t.latestCountry || '', appVersion: t.latestAppVersion || '',
-      platform: num(t.isIos) ? 'ios' : 'android',
-      requests, answers, errors: errorsCount, tokens: num(t.tokens),
-      errorRatePct: (answers + errorsCount) > 0 ? pct(errorsCount, answers + errorsCount) : 0,
-      avgDurationMs: durationCount ? Math.round(num(t.durationSum) / durationCount) : 0,
-      topMode: t.topMode || '',
-      lastTs, lastSeen: lastTs ? fmtKyiv(lastTs) : '—',
-      peakHour,
-      peakHourLabel: peakHour != null ? String(peakHour).padStart(2, '0') + ':00–' + String(peakHour).padStart(2, '0') + ':59' : '—',
-      peakHourCount: num(t.peakHourCount)
-    };
-  }).sort((x, y) => y.requests - x.requests || y.answers - x.answers || y.lastTs - x.lastTs || (x.installId < y.installId ? -1 : x.installId > y.installId ? 1 : 0)).slice(0, 30);
-  const previous = {
-    installsNew: num(p.prev_new_users),
-    activeUsers: num(p.prev_active_users),
-    answers: num(p.prev_answers),
-    errors: num(p.prev_errors),
-    requests: num(p.prev_answers) + num(p.prev_errors),
-    tokensTotal: num(p.prev_tokens)
-  };
   const periodTotals = {
-    installsNew: num(p.installs_new),
-    activeUsers: pActive,
-    launches: num(p.launches),
+    installsNew: periodNew,
+    activeUsers,
+    launches: pLaunches,
     requests: pRequests,
     answers: pAnswers,
     errors: pErrors,
-    errorRatePct: (pAnswers + pErrors) > 0 ? pct(pErrors, pAnswers + pErrors) : 0,
+    errorRatePct: pRequests > 0 ? pct(pErrors, pRequests) : 0,
+    successRatePct: pRequests > 0 ? pct(pAnswers, pRequests) : 0,
     tokensTotal: pTokens,
-    tokensIn: num(p.tokens_in),
-    tokensOut: num(p.tokens_out),
-    tokensUnsplit: num(p.tokens_unsplit),
-    successRatePct: (pAnswers + pErrors) > 0 ? pct(pAnswers, pAnswers + pErrors) : 0,
+    tokensIn: pTokensIn,
+    tokensOut: pTokensOut,
+    tokensUnsplit: pTokensUnsplit,
     avgTokensPerRequest: pAnswers ? Math.round(pTokens / pAnswers) : 0,
     avgTokensPerAnswer: pAnswers ? Math.round(pTokens / pAnswers) : 0,
-    medianDurationMs: num(p.median_duration),
-    avgDurationMs: pDurCount ? Math.round(num(p.dur_sum) / pDurCount) : 0,
-    p95DurationMs: num(p.p95_duration),
-    avgConfidence: pConfCount ? Math.round(num(p.conf_sum) / pConfCount * 100) / 100 : 0,
-    searchUsedTotal: num(p.search_used),
-    searchPct: pAnswers ? pct(num(p.search_used), pAnswers) : 0,
-    avgRequestsPerActiveUser: pActive ? Math.round(pRequests / pActive * 10) / 10 : 0,
-    avgAnswersPerUser: pActive ? Math.round(pAnswers / pActive * 10) / 10 : 0
+    avgDurationMs: pDurCount ? Math.round(pDurSum / pDurCount) : 0,
+    avgConfidence: pConfCount ? Math.round(pConfSum / pConfCount * 100) / 100 : 0,
+    searchUsedTotal: pSearch,
+    searchPct: pAnswers ? pct(pSearch, pAnswers) : 0,
+    avgRequestsPerActiveUser: activeUsers ? Math.round(pRequests / activeUsers * 10) / 10 : 0,
+    avgAnswersPerUser: activeUsers ? Math.round(pAnswers / activeUsers * 10) / 10 : 0
+  };
+  const previous = {
+    installsNew: prevNew,
+    activeUsers: prevActive.size,
+    answers: prevAnswers,
+    errors: prevErrors,
+    requests: prevAnswers + prevErrors,
+    tokensTotal: prevTokens
   };
   const period = {
     range,
@@ -6254,71 +5500,75 @@ function buildOverviewFromSql(now, allRow, periodRow, range, bucketStart, bucket
       tokensTotal: changePct(periodTotals.tokensTotal, previous.tokensTotal)
     },
     rates,
-    peaks,
-    byMode: periodModes,
-    byModeDetail: periodModeDetail,
-    byError: periodErrors,
-    eventCounts,
-    platform: periodPlatformOut,
-    byVersion: periodByVersion,
-    durationBuckets,
-    heatmap,
-    byHour,
-    byWeekday,
+    peaks: {
+      day: { count: peakDayCount, ts: peakDay ? Date.parse(peakDay + 'T12:00:00Z') : 0 }
+    },
+    platform: {
+      android: mapPlatformPeriod(periodPlatform.android, periodPlatform.android.users.size),
+      ios: mapPlatformPeriod(periodPlatform.ios, periodPlatform.ios.users.size)
+    },
     rateSeries
   };
 
-  return {
+  const funnel = {
+    installs: totalInstalls,
+    overlay: funnelOverlay,
+    started: funnelStarted,
+    answered: funnelAnswered
+  };
+  const totals = {
+    installs: totalInstalls,
+    newToday,
+    activeToday,
+    active7d,
+    active30d,
+    dauMauPct: active30d ? pct(activeToday, active30d) : 0,
+    launches: allLaunches,
+    answers: allAnswers,
+    errors: allErrors,
+    requests: allAnswers + allErrors,
+    errorRatePct: (allAnswers + allErrors) > 0 ? pct(allErrors, allAnswers + allErrors) : 0,
+    successRatePct: (allAnswers + allErrors) > 0 ? pct(allAnswers, allAnswers + allErrors) : 0,
+    avgAnswersPerUser: totalInstalls ? Math.round(allAnswers * 10 / totalInstalls) / 10 : 0,
+    avgActiveDaysPerUser: totalInstalls ? Math.round(activeDaysSum / totalInstalls * 10) / 10 : 0,
+    avgDurationMs: allDurCount ? Math.round(allDurSum / allDurCount) : 0,
+    avgConfidence: allConfCount ? Math.round(allConfSum / allConfCount * 100) / 100 : 0,
+    tokensTotal: allTokens, tokensIn: allTokensIn, tokensOut: allTokensOut, tokensUnsplit: allTokensUnsplit,
+    avgTokensPerAnswer: allAnswers ? Math.round(allTokens / allAnswers) : 0,
+    searchUsedTotal: allSearchUsed,
+    searchUsedPct: allAnswers ? pct(allSearchUsed, allAnswers) : 0
+  };
+  const summary = {
     generatedAt: new Date(now).toISOString(),
     range,
     totals,
-    funnel: funnelOut,
-    retention,
-    platform: {
-      android: num(a.platform_android),
-      ios: num(a.platform_ios),
-      other: num(a.platform_other)
+    funnel: {
+      ...funnel,
+      overlayPct: pct(funnel.overlay, funnel.installs),
+      startedPct: pct(funnel.started, funnel.installs),
+      answeredPct: pct(funnel.answered, funnel.installs),
+      startedFromOverlayPct: pct(funnel.started, funnel.overlay),
+      answeredFromStartedPct: pct(funnel.answered, funnel.started)
     },
-    byMode: modes,
+    retention: {
+      d1Pct: pct(retained1, eligible1), d1Base: eligible1,
+      d7Pct: pct(retained7, eligible7), d7Base: eligible7,
+      d30Pct: pct(retained30, eligible30), d30Base: eligible30,
+      multiDayPct: totalInstalls ? pct(multiDay, totalInstalls) : 0,
+      multiDayCount: multiDay
+    },
+    platform: { android: platformAndroid, ios: platformIos, other: platformOther },
+    byMode,
     byModeDetail: modeDetail,
-    byError: errors,
+    byError,
     byDevice: deviceCounts,
-    byAndroid: androidCounts,
     byVersion: versionCounts,
     byCountry: countryCounts,
-    versions,
-    settingsDistribution,
     series,
     period,
     topUsers,
-    history: archiveInfo || null
+    accessControl: { control: accessControl.control, bans: accessControl.bans }
   };
-}
-
-async function buildOverviewSql(env, url, accessControl) {
-  await flushPendingEvents(env);
-  const now = Date.now();
-  const allRow = await queryOverviewAllTimeSql(env, now);
-  const minTs = allRow.min_ts != null ? num(allRow.min_ts) : now;
-  const maxTs = allRow.max_ts != null ? num(allRow.max_ts) : 0;
-  const range = resolveRange(parseRangeFromUrl(url), minTs, now);
-  const bucketStart = Math.floor(range.fromMs / range.bucketMs) * range.bucketMs;
-  const bucketCount = Math.max(1, Math.min(2880, Math.floor((range.toMs - bucketStart) / range.bucketMs) + 1));
-  const reuseDuration = !!(allRow._dur) && range.fromMs <= minTs && range.toMs >= maxTs;
-  const prevFrom = range.fromMs - range.durationMs;
-  const prevEmpty = maxTs < minTs || range.fromMs <= minTs || prevFrom > maxTs;
-  const periodRow = await queryOverviewPeriodSql(env, Math.round(range.fromMs), Math.round(range.toMs), bucketStart, range.bucketMs, bucketCount, {
-    reuseDuration,
-    durationStats: allRow._dur,
-    prevEmpty,
-    derivePeakHour: canDerivePeakHour(range.bucketMs)
-  });
-  const summary = buildOverviewFromSql(now, allRow, periodRow, range, bucketStart, bucketCount,
-    accessControl.control.blockedVersions || [], null);
-  let archiveInfo = null;
-  try { archiveInfo = await loadArchiveInfo(env); } catch { archiveInfo = null; }
-  summary.history = archiveInfo;
-  summary.accessControl = { control: accessControl.control, bans: accessControl.bans };
   const sitePass = await getSitePassword(env);
   summary.accessControl.control = {
     ...accessControl.control,
@@ -6336,177 +5586,112 @@ async function buildOverviewSql(env, url, accessControl) {
   return summary;
 }
 
-function sqlUserBaseCtes(accessControl) {
-  return `${sqlValidInstallCte('_v2')},
-_user_rows AS MATERIALIZED (
-  SELECT v.*,
-    COALESCE(ua.banned,0) AS banned,
-    COALESCE(ua.reason,'') AS ban_reason,
-    COALESCE(ua.daily_limit,0) AS daily_limit
-  FROM _v2 v
-  LEFT JOIN user_access ua ON ua.install_id = v.install_id
-)`;
-}
-
-function userFiltersSql(params, options) {
-  const where = [];
-  const binds = [];
-  const status = String(params.status || 'all');
-  const platform = String(params.platform || 'all');
-  const version = String(params.version || '').trim();
-  const search = String(params.search || '').trim().toLowerCase();
-  if (status === 'banned') where.push('u.banned = 1');
-  else if (status === 'limited') where.push('u.daily_limit > 0');
-  else if (status === 'active') where.push('u.banned = 0 AND u.daily_limit <= 0');
-  else if (status === 'with_answers') where.push('u.answers > 0');
-  if (platform === 'ios') where.push('u.is_ios = 1');
-  else if (platform === 'android') where.push('u.is_ios = 0');
-  else if (platform !== 'all') where.push('0 = 1');
-  if (version) { where.push('u.latest_app_version = ?'); binds.push(version); }
-  if (search) {
-    const hay = "LOWER(COALESCE(u.install_id,'') || ' ' || COALESCE(u.latest_manufacturer,'') || ' ' || COALESCE(u.latest_model,'') || ' ' || COALESCE(u.latest_country,'') || ' ' || COALESCE(u.latest_app_version,'') || ' ' || COALESCE(u.latest_android,''))";
-    let cond = `instr(${hay}, ?) > 0`;
-    binds.push(search);
-    const pairs = (options && options.friendlyPairs) || [];
-    if (pairs.length) {
-      cond += ` OR EXISTS (SELECT 1 FROM json_each(?) _jp WHERE COALESCE(u.latest_manufacturer,'') = json_extract(_jp.value,'$[0]') AND COALESCE(u.latest_model,'') = json_extract(_jp.value,'$[1]'))`;
-      binds.push(JSON.stringify(pairs));
-    }
-    where.push('(' + cond + ')');
-  }
-  return { whereSql: where.length ? ' WHERE ' + where.join(' AND ') : '', binds };
-}
-
 async function queryUsersListSql(env, params, accessControl) {
   await flushPendingEvents(env);
   const search = String(params.search || '').trim().toLowerCase();
   const sort = String(params.sort || 'last_desc');
+  const status = String(params.status || 'all');
+  const platform = String(params.platform || 'all');
+  const version = String(params.version || '').trim();
   const page = Math.max(1, parseInt(params.page, 10) || 1);
   const pageSize = Math.min(200, Math.max(10, parseInt(params.pageSize, 10) || 40));
-  const ctes = sqlUserBaseCtes(accessControl);
-  let friendlyPairs = [];
-  if (search) {
-    try {
-      const pairRows = await env.DB.prepare(`WITH ${ctes} SELECT DISTINCT latest_manufacturer, latest_model FROM _user_rows`).all();
-      friendlyPairs = (pairRows.results || []).map(r => [r.latest_manufacturer || '', r.latest_model || ''])
-        .filter(pair => friendlyDeviceName(pair[0], pair[1]).toLowerCase().includes(search));
-    } catch { friendlyPairs = []; }
-  }
-  const f = userFiltersSql(params, { friendlyPairs });
-  const orderMap = {
-    last_desc: 'u.last_ts DESC, u.install_id ASC',
-    last_asc: 'u.last_ts ASC, u.install_id ASC',
-    first_desc: 'u.first_ts DESC, u.install_id ASC',
-    first_asc: 'u.first_ts ASC, u.install_id ASC',
-    answers_desc: 'u.answers DESC, u.last_ts DESC, u.install_id ASC',
-    tokens_desc: 'u.tokens DESC, u.last_ts DESC, u.install_id ASC',
-    errors_desc: 'u.errors DESC, u.last_ts DESC, u.install_id ASC',
-    active_days_desc: 'u.active_days DESC, u.last_ts DESC, u.install_id ASC'
-  };
-  const orderSql = orderMap[sort] || orderMap.last_desc;
-  const offset = (page - 1) * pageSize;
-  const selectSql = `WITH ${ctes}
-SELECT u.install_id, u.first_ts, u.last_ts, u.latest_manufacturer, u.latest_model,
-  u.latest_android, u.latest_app_version, u.latest_last_mode, u.is_ios,
-  u.active_days, u.launches, u.answers, u.errors, u.tokens, u.duration_sum, u.duration_count,
-  u.conf_sum, u.conf_count, u.latest_country, u.has_overlay, u.has_started, u.has_answer,
-  u.banned, u.ban_reason, u.daily_limit, COUNT(*) OVER () AS total_count
-FROM _user_rows u${f.whereSql}
-ORDER BY ${orderSql} LIMIT ? OFFSET ?`;
-  const binds = f.binds.concat([pageSize, offset]);
-  const res = await env.DB.prepare(selectSql).bind(...binds).all();
-  let rows = res.results || [];
-  let total = rows.length ? num(rows[0].total_count) : -1;
-  if (total < 0) {
-    const cnt = await env.DB.prepare(`WITH ${ctes} SELECT COUNT(*) AS c FROM _user_rows u${f.whereSql}`).bind(...f.binds).first();
-    total = num(cnt && cnt.c);
-  }
-  const ids = rows.map(r => r.install_id);
-  const modesByUser = new Map();
-  const settingsByUser = new Map();
-  if (ids.length) {
-    const idsJson = JSON.stringify(ids);
-    try {
-      const mres = await env.DB.prepare(
-        `SELECT install_id, mode, answers AS c FROM install_modes
-         WHERE install_id IN (SELECT value FROM json_each(?)) AND mode != '' AND answers > 0`
-      ).bind(idsJson).all();
-      for (const r of mres.results || []) {
-        let m = modesByUser.get(r.install_id);
-        if (!m) { m = {}; modesByUser.set(r.install_id, m); }
-        m[r.mode] = num(r.c);
-      }
-    } catch { /* ignore enrichment errors */ }
-    try {
-      const sres = await env.DB.prepare(
-        `SELECT install_id, setting_key AS k, setting_value AS v FROM install_settings
-         WHERE install_id IN (SELECT value FROM json_each(?)) AND ${sqlPublicSetting('setting_key')}`
-      ).bind(idsJson).all();
-      for (const r of sres.results || []) {
-        if (!r.k || isPrivateSettingKey(r.k)) continue;
-        let s = settingsByUser.get(r.install_id);
-        if (!s) { s = {}; settingsByUser.set(r.install_id, s); }
-        s[r.k] = r.v == null ? '' : String(r.v);
-      }
-    } catch { /* ignore enrichment errors */ }
-  }
-  const users = rows.map(r => {
-    const id = String(r.install_id || '');
-    const manufacturer = String(r.latest_manufacturer || '');
-    const model = String(r.latest_model || '');
-    const banned = !!num(r.banned);
-    const dailyLimit = num(r.daily_limit);
-    const answers = num(r.answers), errorsCount = num(r.errors);
-    const durCount = num(r.duration_count);
-    const confCount = num(r.conf_count);
-    return {
-      id, idShort: id.slice(0, 8),
-      country: r.latest_country || '',
-      manufacturer,
-      device: friendlyDeviceName(manufacturer, model),
-      rawDevice: [manufacturer, model].filter(Boolean).join(' ') || '',
-      android: r.latest_android || '',
-      appVersion: r.latest_app_version || '',
-      platform: num(r.is_ios) ? 'ios' : 'android',
-      firstTs: num(r.first_ts), lastTs: num(r.last_ts),
-      firstSeen: fmtKyiv(num(r.first_ts)), lastSeen: fmtKyiv(num(r.last_ts)),
-      activeDays: num(r.active_days),
-      launches: num(r.launches), answers, errors: errorsCount, requests: answers + errorsCount,
-      tokens: num(r.tokens),
-      avgTokensPerAnswer: answers ? Math.round(num(r.tokens) / answers) : 0,
-      avgDurationMs: durCount ? Math.round(num(r.duration_sum) / durCount) : 0,
-      avgConfidence: confCount ? Math.round(num(r.conf_sum) / confCount * 100) / 100 : 0,
-      lastMode: r.latest_last_mode || '',
-      modes: modesByUser.get(id) || {},
-      settings: settingsByUser.get(id) || {},
+  // One compact install_stats scan (no user_access join, no settings/modes
+  // enrichment, no COUNT query): filters, friendlier device-name search,
+  // sorting and pagination are done in JS on the small profile list.
+  const profiles = await queryValidInstallProfiles(env);
+  const banMap = new Map(((accessControl && accessControl.bans) || []).map(b => [b.installId, b]));
+  const list = [];
+  for (const p of profiles) {
+    const access = banMap.get(p.id) || null;
+    const banned = !!(access && access.banned);
+    const dailyLimit = access ? (access.dailyLimit || 0) : 0;
+    const device = friendlyDeviceName(p.manufacturer, p.model);
+    const rawDevice = [p.manufacturer, p.model].filter(Boolean).join(' ') || '';
+    const platformKey = p.isIos ? 'ios' : 'android';
+    if (status === 'banned' && !banned) continue;
+    if (status === 'limited' && !(dailyLimit > 0)) continue;
+    if (status === 'active' && (banned || dailyLimit > 0)) continue;
+    if (status === 'with_answers' && !(p.answers > 0)) continue;
+    if (platform === 'ios' && platformKey !== 'ios') continue;
+    if (platform === 'android' && platformKey !== 'android') continue;
+    if (platform !== 'all' && platform !== 'ios' && platform !== 'android') continue;
+    if (version && p.appVersion !== version) continue;
+    if (search) {
+      const hay = [p.id, p.manufacturer, p.model, device, rawDevice, p.country, p.appVersion, p.android].join(' ').toLowerCase();
+      if (hay.indexOf(search) < 0) continue;
+    }
+    list.push({
+      id: p.id, idShort: p.id.slice(0, 8),
+      country: p.country,
+      manufacturer: p.manufacturer,
+      device,
+      rawDevice,
+      android: p.android,
+      appVersion: p.appVersion,
+      platform: platformKey,
+      firstTs: p.firstTs, lastTs: p.lastTs,
+      firstSeen: fmtKyiv(p.firstTs), lastSeen: fmtKyiv(p.lastTs),
+      activeDays: p.activeDays,
+      launches: p.launches, answers: p.answers, errors: p.errors, requests: p.answers + p.errors,
+      tokens: p.tokens,
+      avgTokensPerAnswer: p.answers ? Math.round(p.tokens / p.answers) : 0,
+      avgDurationMs: p.durationCount ? Math.round(p.durationSum / p.durationCount) : 0,
+      avgConfidence: p.confCount ? Math.round(p.confSum / p.confCount * 100) / 100 : 0,
+      lastMode: p.lastMode,
       banned,
-      banReason: r.ban_reason || '',
+      banReason: access ? (access.reason || '') : '',
       dailyLimit,
       status: banned ? 'banned' : (dailyLimit > 0 ? 'limited' : 'active'),
-      hasOverlay: !!num(r.has_overlay),
-      hasStarted: !!num(r.has_started),
-      hasAnswer: !!num(r.has_answer)
-    };
-  });
-  return { total, page, pageSize, pages: Math.max(1, Math.ceil(total / pageSize)), users };
+      hasOverlay: p.hasOverlay,
+      hasStarted: p.hasStarted,
+      hasAnswer: p.hasAnswer
+    });
+  }
+  const byId = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const cmp = sort === 'last_asc' ? (a, b) => a.lastTs - b.lastTs || byId(a, b)
+    : sort === 'first_desc' ? (a, b) => b.firstTs - a.firstTs || byId(a, b)
+    : sort === 'first_asc' ? (a, b) => a.firstTs - b.firstTs || byId(a, b)
+    : sort === 'answers_desc' ? (a, b) => b.answers - a.answers || b.lastTs - a.lastTs || byId(a, b)
+    : sort === 'tokens_desc' ? (a, b) => b.tokens - a.tokens || b.lastTs - a.lastTs || byId(a, b)
+    : sort === 'errors_desc' ? (a, b) => b.errors - a.errors || b.lastTs - a.lastTs || byId(a, b)
+    : sort === 'active_days_desc' ? (a, b) => b.activeDays - a.activeDays || b.lastTs - a.lastTs || byId(a, b)
+    : (a, b) => b.lastTs - a.lastTs || byId(a, b);
+  list.sort(cmp);
+  const total = list.length;
+  const start = (page - 1) * pageSize;
+  return { total, page, pageSize, pages: Math.max(1, Math.ceil(total / pageSize)), users: list.slice(start, start + pageSize) };
 }
 
 async function queryVersionStatsSql(env, blockedVersions) {
   await flushPendingEvents(env);
-  const profile = sqlValidInstallCte('_v2');
-  const sql = `WITH ${profile}
-SELECT iv.version AS version,
-  COUNT(*) AS installs,
-  COALESCE(SUM(iv.answers),0) AS answers,
-  COALESCE(SUM(iv.errors),0) AS errors,
-  COALESCE(SUM(iv.launches),0) AS launches,
-  MIN(iv.first_ts) AS firstTs, MAX(iv.last_ts) AS lastTs,
-  MAX(iv.has_ios) AS hasIos,
-  MAX(iv.has_android) AS hasAndroid
-FROM install_versions iv JOIN _v2 v ON v.install_id = iv.install_id
-GROUP BY iv.version`;
-  const res = await env.DB.prepare(sql).all();
-  return buildVersionsFromSql(res.results || [], blockedVersions);
+  const [idsRes, verRes] = await Promise.all([
+    env.DB.prepare('SELECT install_id FROM install_stats WHERE meaningful = 1 AND internal = 0').all(),
+    env.DB.prepare('SELECT install_id, version, answers, errors, launches, first_ts, last_ts, has_ios, has_android FROM install_versions').all()
+  ]);
+  const validIds = new Set((idsRes.results || []).map(r => r.install_id));
+  const byVersion = new Map();
+  for (const r of verRes.results || []) {
+    if (!validIds.has(r.install_id)) continue;
+    const version = String(r.version == null ? '' : r.version);
+    if (!version) continue;
+    let v = byVersion.get(version);
+    if (!v) {
+      v = { version, installs: 0, answers: 0, errors: 0, launches: 0, firstTs: null, lastTs: 0, hasIos: 0, hasAndroid: 0 };
+      byVersion.set(version, v);
+    }
+    v.installs++;
+    v.answers += num(r.answers); v.errors += num(r.errors); v.launches += num(r.launches);
+    const fts = num(r.first_ts), lts = num(r.last_ts);
+    v.firstTs = v.firstTs == null ? fts : Math.min(v.firstTs, fts);
+    v.lastTs = Math.max(v.lastTs, lts);
+    v.hasIos = Math.max(v.hasIos, num(r.has_ios));
+    v.hasAndroid = Math.max(v.hasAndroid, num(r.has_android));
+  }
+  const rows = Array.from(byVersion.values()).map(v => ({
+    version: v.version, installs: v.installs, answers: v.answers, errors: v.errors, launches: v.launches,
+    firstTs: v.firstTs || 0, lastTs: v.lastTs, hasIos: v.hasIos, hasAndroid: v.hasAndroid
+  }));
+  return buildVersionsFromSql(rows, blockedVersions);
 }
 
 async function buildDailyDigestSql(env) {
@@ -6572,7 +5757,7 @@ async function queryRecentAnswersSql(env, limit) {
   try {
     const cols = 'e.ts, e.install_id, e.event, e.country, e.manufacturer, e.model, e.android, e.app_version, e.mode, e.duration_ms, e.confidence, e.search_used, e.error, e.question, e.answer_text, e.options_json, e.options_count, e.answer_letter, e.explanation, e.tokens, e.prompt_tokens, e.completion_tokens, e.setting_key, e.setting_value';
     const { results } = await env.DB.prepare(
-      "SELECT " + cols + " FROM events e WHERE e.event IN ('answer_success','answer_error') AND " +
+      "SELECT " + cols + " FROM events e INDEXED BY idx_events_ts WHERE e.event IN ('answer_success','answer_error') AND " +
       sqlNotInternal('e').replace(/^ AND /, '') + ' ORDER BY e.ts DESC LIMIT ?'
     ).bind(Math.max(1, parseInt(limit, 10) || 10)).all();
     return (results || []).map(mapEventView);
@@ -6612,19 +5797,21 @@ async function queryEventsPage(env, params) {
     }
     rows.sort((a, b) => b.ts - a.ts);
     const total = rows.length;
-    return { kind, total, page, pageSize, pages: Math.max(1, Math.ceil(total / pageSize)), rows: rows.slice(offset, offset + pageSize).map(mapEventView) };
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    return { kind, total, page, pageSize, pages, hasMore: page < pages, rows: rows.slice(offset, offset + pageSize).map(mapEventView) };
   }
 
   await flushPendingEvents(env);
   const where = [];
   const binds = [];
+  let useTypeIndex = false;
   if (kind === 'answers') {
-    if (status === 'success') where.push("e.event = 'answer_success'");
-    else if (status === 'error') where.push("e.event = 'answer_error'");
+    if (status === 'success') { where.push("e.event = 'answer_success'"); useTypeIndex = true; }
+    else if (status === 'error') { where.push("e.event = 'answer_error'"); useTypeIndex = true; }
     else where.push("e.event IN ('answer_success','answer_error')");
   } else {
     where.push("e.event != 'settings_snapshot'");
-    if (eventType) { where.push('e.event = ?'); binds.push(eventType); }
+    if (eventType) { where.push('e.event = ?'); binds.push(eventType); useTypeIndex = true; }
   }
   where.push(sqlNotInternal('e').replace(/^ AND /, ''));
   if (fromMs != null) { where.push('e.ts >= ?'); binds.push(fromMs); }
@@ -6642,17 +5829,19 @@ async function queryEventsPage(env, params) {
     binds.push(like, like, like, like, like, like);
   }
   const whereSql = where.length ? ' WHERE ' + where.join(' AND ') : '';
-  const fromSql = ' FROM events e' + whereSql;
-  let total = 0;
+  // No exact COUNT(*): scanning every matching event just for a total costs
+  // more than the page itself. Fetch one extra row to detect "has more".
+  const indexHint = useTypeIndex ? ' INDEXED BY idx_events_type_ts' : ' INDEXED BY idx_events_ts';
+  const fromSql = ' FROM events e' + indexHint + whereSql;
   try {
-    const cnt = await env.DB.prepare('SELECT COUNT(*) AS c' + fromSql).bind(...binds).first();
-    total = (cnt && cnt.c) || 0;
     const cols = 'e.ts, e.install_id, e.event, e.country, e.manufacturer, e.model, e.android, e.app_version, e.mode, e.duration_ms, e.confidence, e.search_used, e.error, e.question, e.answer_text, e.options_json, e.options_count, e.answer_letter, e.explanation, e.tokens, e.prompt_tokens, e.completion_tokens, e.setting_key, e.setting_value';
     const { results } = await env.DB.prepare('SELECT ' + cols + fromSql + ' ORDER BY e.ts DESC LIMIT ? OFFSET ?')
-      .bind(...binds, pageSize, offset).all();
-    return { kind, total, page, pageSize, pages: Math.max(1, Math.ceil(total / pageSize)), rows: (results || []).map(mapEventView) };
+      .bind(...binds, pageSize + 1, offset).all();
+    const raw = results || [];
+    const hasMore = raw.length > pageSize;
+    return { kind, page, pageSize, hasMore, rows: raw.slice(0, pageSize).map(mapEventView) };
   } catch (e) {
-    return { kind, total: 0, page, pageSize, pages: 1, rows: [], error: 'query failed' };
+    return { kind, page, pageSize, hasMore: false, rows: [], error: 'query failed' };
   }
 }
 
@@ -6743,57 +5932,6 @@ function userLifecycle(rows, user) {
 // ---------- activity analytics (per-user lifecycle, frequency, streaks, cohorts) ----------
 // One SQL pass over install_days/install_stats returns a compact per-user row;
 // the Worker only buckets small arrays (no raw events are loaded).
-function sqlActivityUsers(fromDay, toDay, today) {
-  const valid = sqlValidInstallCte('_v2');
-  const q = sqlQuote;
-  return `WITH
-${valid},
-_days AS MATERIALIZED (
-  SELECT d.install_id, d.day, d.answers, d.errors, d.launches, d.tokens
-  FROM install_days d JOIN _v2 v ON v.install_id = d.install_id
-  WHERE d.day >= ${q(fromDay)} AND d.day <= ${q(toDay)}
-),
-_uday AS MATERIALIZED (
-  SELECT install_id, COUNT(*) AS days,
-    SUM(answers) AS answers, SUM(errors) AS errors, SUM(launches) AS launches, SUM(tokens) AS tokens,
-    SUM(CASE WHEN strftime('%w', day) IN ('0','6') THEN 1 ELSE 0 END) AS weekend_days,
-    MIN(CASE WHEN answers > 0 THEN day END) AS first_answer_day
-  FROM _days GROUP BY install_id
-),
-_streak_raw AS (
-  SELECT install_id, COUNT(*) AS len FROM (
-    SELECT install_id, CAST(julianday(day) AS INTEGER) - ROW_NUMBER() OVER (PARTITION BY install_id ORDER BY day) AS grp
-    FROM _days
-  ) GROUP BY install_id, grp
-),
-_streaks AS MATERIALIZED (SELECT install_id, MAX(len) AS max_streak FROM _streak_raw GROUP BY install_id),
-_coh AS MATERIALIZED (
-  SELECT v.install_id,
-    date(v.first_day,'weekday 0','-6 days') AS cohort,
-    CASE WHEN date(v.first_day,'+13 days') <= ${q(today)} THEN
-      MAX(CASE WHEN d.day BETWEEN date(v.first_day,'+7 days') AND date(v.first_day,'+13 days') THEN 1 ELSE 0 END) END AS w1,
-    CASE WHEN date(v.first_day,'+20 days') <= ${q(today)} THEN
-      MAX(CASE WHEN d.day BETWEEN date(v.first_day,'+14 days') AND date(v.first_day,'+20 days') THEN 1 ELSE 0 END) END AS w2,
-    CASE WHEN date(v.first_day,'+34 days') <= ${q(today)} THEN
-      MAX(CASE WHEN d.day BETWEEN date(v.first_day,'+28 days') AND date(v.first_day,'+34 days') THEN 1 ELSE 0 END) END AS w4
-  FROM _v2 v LEFT JOIN install_days d ON d.install_id = v.install_id
-    AND d.day BETWEEN v.first_day AND date(v.first_day,'+34 days')
-  GROUP BY v.install_id
-)
-SELECT COALESCE(json_group_array(json_array(
-  v.install_id, v.first_day, v.last_day, ud.days, ud.answers, ud.errors, ud.launches, ud.tokens,
-  COALESCE(st.max_streak,0),
-  CAST(julianday(${q(today)}) - julianday(v.last_day) AS INTEGER),
-  CASE WHEN ud.first_answer_day IS NULL THEN -1 ELSE CAST(julianday(ud.first_answer_day) - julianday(v.first_day) AS INTEGER) END,
-  ud.weekend_days, v.has_overlay, v.has_started, v.has_answer, v.is_ios,
-  v.latest_country, v.latest_manufacturer, v.latest_model, v.latest_app_version, v.answers,
-  COALESCE(c.cohort,''), c.w1, c.w2, c.w4
-)), '[]') AS users_json
-FROM _v2 v JOIN _uday ud ON ud.install_id = v.install_id
-LEFT JOIN _streaks st ON st.install_id = v.install_id
-LEFT JOIN _coh c ON c.install_id = v.install_id`;
-}
-
 function activityBuckets(list, total, defs) {
   return defs.map(d => {
     const count = list.filter(d.test).length;
@@ -6960,17 +6098,67 @@ async function buildActivitySql(env, url) {
   await flushPendingEvents(env);
   const now = Date.now();
   const today = kyivDayKey(now);
+  const profiles = await queryValidInstallProfiles(env);
+  const profileById = new Map();
   let minTs = now, maxTs = 0;
-  try {
-    const r = await env.DB.prepare('SELECT MIN(first_ts) AS mn, MAX(last_ts) AS mx FROM install_stats WHERE meaningful = 1 AND internal = 0').first();
-    if (r && r.mn != null) minTs = num(r.mn);
-    if (r && r.mx != null) maxTs = num(r.mx);
-  } catch { /* ignore */ }
+  for (const p of profiles) {
+    if (p.id) profileById.set(p.id, p);
+    if (p.firstTs && p.firstTs < minTs) minTs = p.firstTs;
+    if (p.lastTs > maxTs) maxTs = p.lastTs;
+  }
   const range = resolveRange(parseRangeFromUrl(url), minTs, now);
   const fromDay = kyivDayKey(range.fromMs), toDay = kyivDayKey(range.toMs);
-  const row = (await env.DB.prepare(sqlActivityUsers(fromDay, toDay, today)).first()) || {};
-  const users = parseSqlJson(row.users_json, []);
-  return assembleActivity(users, { fromDay, toDay, label: range.label }, today);
+  const daysRes = await env.DB.prepare(
+    'SELECT install_id, day, launches, answers, errors, tokens FROM install_days'
+  ).all();
+  const daysByUser = new Map();
+  for (const r of daysRes.results || []) {
+    if (!profileById.has(r.install_id) || !r.day) continue;
+    let list = daysByUser.get(r.install_id);
+    if (!list) { list = []; daysByUser.set(r.install_id, list); }
+    list.push({ day: r.day, launches: num(r.launches), answers: num(r.answers), errors: num(r.errors), tokens: num(r.tokens) });
+  }
+  const todayNum = dayKeyNumber(today);
+  const rows = [];
+  for (const [id, allDays] of daysByUser) {
+    const p = profileById.get(id);
+    if (!p) continue;
+    const inRange = [];
+    for (const d of allDays) if (d.day >= fromDay && d.day <= toDay) inRange.push(d);
+    if (!inRange.length) continue;
+    inRange.sort((a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : 0);
+    const dayNums = new Set();
+    for (const d of allDays) dayNums.add(dayKeyNumber(d.day));
+    let days = 0, answers = 0, errors = 0, launches = 0, tokens = 0, weekend = 0;
+    let firstAnswerDay = '';
+    let maxStreak = 0, curStreak = 0, prevNum = null;
+    for (const d of inRange) {
+      const n = dayKeyNumber(d.day);
+      days++;
+      answers += d.answers; errors += d.errors; launches += d.launches; tokens += d.tokens;
+      const weekday = new Date(d.day + 'T00:00:00Z').getUTCDay();
+      if (weekday === 0 || weekday === 6) weekend++;
+      if (d.answers > 0 && !firstAnswerDay) firstAnswerDay = d.day;
+      curStreak = (prevNum != null && n - prevNum === 1) ? curStreak + 1 : 1;
+      if (curStreak > maxStreak) maxStreak = curStreak;
+      prevNum = n;
+    }
+    const firstNum = p.firstDay ? dayKeyNumber(p.firstDay) : todayNum;
+    const hasInWindow = (a, b) => { for (let k = a; k <= b; k++) if (dayNums.has(firstNum + k)) return 1; return 0; };
+    const cohort = p.firstDay ? addDayKey(p.firstDay, -((new Date(p.firstDay + 'T00:00:00Z').getUTCDay() + 6) % 7)) : '';
+    const w1 = (p.firstDay && firstNum + 13 <= todayNum) ? hasInWindow(7, 13) : null;
+    const w2 = (p.firstDay && firstNum + 20 <= todayNum) ? hasInWindow(14, 20) : null;
+    const w4 = (p.firstDay && firstNum + 34 <= todayNum) ? hasInWindow(28, 34) : null;
+    rows.push([
+      id, p.firstDay, p.lastDay, days, answers, errors, launches, tokens,
+      maxStreak, p.lastDay ? todayNum - dayKeyNumber(p.lastDay) : 0,
+      (firstAnswerDay && p.firstDay) ? dayKeyNumber(firstAnswerDay) - firstNum : -1,
+      weekend, p.hasOverlay ? 1 : 0, p.hasStarted ? 1 : 0, p.hasAnswer ? 1 : 0,
+      p.isIos ? 1 : 0, p.country, p.manufacturer, p.model, p.appVersion, p.answers,
+      cohort, w1, w2, w4
+    ]);
+  }
+  return assembleActivity(rows, { fromDay, toDay, label: range.label }, today);
 }
 
 // DB-less fallback: derive the same per-user rows from raw events in memory.
@@ -7032,37 +6220,55 @@ function buildActivityMemory(events, url) {
 // install ids as internal so they stop counting as users.
 async function buildDataQualitySql(env) {
   await flushPendingEvents(env);
-  const one = async (sql) => (await env.DB.prepare(sql).first()) || {};
-  const exactDupes = await one(`SELECT COUNT(*) AS groups, COALESCE(SUM(n-1),0) AS extra FROM (
-    SELECT install_id, event, ts, question, answer_text, setting_key, setting_value, duration_ms, tokens, COUNT(*) AS n
-    FROM events GROUP BY 1,2,3,4,5,6,7,8,9 HAVING n > 1
-  )`);
-  const dupByEvent = (await env.DB.prepare(`SELECT event, COUNT(*) AS groups, COALESCE(SUM(n-1),0) AS extra FROM (
-    SELECT install_id, event, ts, question, answer_text, setting_key, setting_value, duration_ms, tokens, COUNT(*) AS n
-    FROM events GROUP BY 1,2,3,4,5,6,7,8,9 HAVING n > 1
-  ) GROUP BY event ORDER BY extra DESC`).all()).results || [];
-  const repeatedAnswers = await one(`SELECT COUNT(*) AS groups, COUNT(*) AS extra FROM (
+  // One grouped scan for all exact duplicates (by event and top users are
+  // derived in JS from the few duplicate groups), one indexed window query
+  // for repeated answers, and one tiny install_stats scan for placeholder /
+  // internal / non-UUID counters instead of three full event scans.
+  const dupRes = await env.DB.prepare(
+    `SELECT install_id, event, COUNT(*) AS n FROM events
+     GROUP BY install_id, event, ts, question, answer_text, setting_key, setting_value, duration_ms, tokens
+     HAVING COUNT(*) > 1`
+  ).all();
+  const dupRows = dupRes.results || [];
+  let extraRows = 0;
+  const byEventMap = new Map();
+  const byEventGroups = new Map();
+  const byUserMap = new Map();
+  for (const r of dupRows) {
+    const extra = Math.max(0, num(r.n) - 1);
+    if (!extra) continue;
+    extraRows += extra;
+    const ev = r.event || '';
+    byEventMap.set(ev, (byEventMap.get(ev) || 0) + extra);
+    byEventGroups.set(ev, (byEventGroups.get(ev) || 0) + 1);
+    if (r.install_id) byUserMap.set(r.install_id, (byUserMap.get(r.install_id) || 0) + extra);
+  }
+  const byEvent = Array.from(byEventMap.entries())
+    .map(([event, extra]) => ({ event, groups: byEventGroups.get(event) || 0, extra }))
+    .sort((a, b) => b.extra - a.extra);
+  const topUsers = Array.from(byUserMap.entries())
+    .map(([installId, extra]) => ({ installId, extra }))
+    .sort((a, b) => b.extra - a.extra || (a.installId < b.installId ? -1 : a.installId > b.installId ? 1 : 0))
+    .slice(0, 10);
+  const repeated = (await env.DB.prepare(`SELECT COUNT(*) AS c FROM (
     SELECT ts, LAG(ts) OVER (PARTITION BY install_id, question, answer_text ORDER BY ts) AS prev_ts
-    FROM events WHERE event = 'answer_success' AND question != ''
-  ) WHERE prev_ts IS NOT NULL AND ts - prev_ts < 120000`);
-  const placeholderRows = await one(`SELECT COUNT(*) AS rows, COUNT(DISTINCT install_id) AS ids FROM events
-    WHERE LOWER(COALESCE(install_id,'')) IN (${sqlPlaceholderInstallIds()})`);
-  const placeholderUsers = await one(`SELECT COUNT(*) AS users FROM install_stats
-    WHERE LOWER(COALESCE(install_id,'')) IN (${sqlPlaceholderInstallIds()}) AND internal = 0`);
-  const internalRows = await one(`SELECT COUNT(*) AS rows, COUNT(DISTINCT install_id) AS ids FROM events
-    WHERE ${sqlInternalCondition('events')}`);
-  const nonUuid = await one(`SELECT COUNT(*) AS ids FROM install_stats WHERE length(install_id) != 36 AND internal = 0`);
-  const dupUsers = (await env.DB.prepare(`SELECT install_id, SUM(n-1) AS extra FROM (
-    SELECT install_id, event, ts, question, answer_text, setting_key, setting_value, duration_ms, tokens, COUNT(*) AS n
-    FROM events GROUP BY 1,2,3,4,5,6,7,8,9 HAVING n > 1
-  ) GROUP BY install_id ORDER BY extra DESC LIMIT 10`).all()).results || [];
+    FROM events INDEXED BY idx_events_type_ts WHERE event = 'answer_success' AND question != ''
+  ) WHERE prev_ts IS NOT NULL AND ts - prev_ts < 120000`).first()) || {};
+  const stats = (await env.DB.prepare(`SELECT
+      COALESCE(SUM(CASE WHEN LOWER(COALESCE(install_id,'')) IN (${sqlPlaceholderInstallIds()}) THEN event_count ELSE 0 END),0) AS ph_rows,
+      COALESCE(SUM(CASE WHEN LOWER(COALESCE(install_id,'')) IN (${sqlPlaceholderInstallIds()}) THEN 1 ELSE 0 END),0) AS ph_ids,
+      COALESCE(SUM(CASE WHEN LOWER(COALESCE(install_id,'')) IN (${sqlPlaceholderInstallIds()}) AND internal = 0 THEN 1 ELSE 0 END),0) AS ph_users,
+      COALESCE(SUM(CASE WHEN internal = 1 OR LOWER(COALESCE(install_id,'')) IN (${sqlPlaceholderInstallIds()}) THEN event_count ELSE 0 END),0) AS internal_rows,
+      COALESCE(SUM(CASE WHEN internal = 1 OR LOWER(COALESCE(install_id,'')) IN (${sqlPlaceholderInstallIds()}) THEN 1 ELSE 0 END),0) AS internal_ids,
+      COALESCE(SUM(CASE WHEN length(install_id) != 36 AND internal = 0 THEN 1 ELSE 0 END),0) AS non_uuid
+    FROM install_stats`).first()) || {};
   return {
     generatedAt: new Date().toISOString(),
-    exactDuplicates: { groups: num(exactDupes.groups), extraRows: num(exactDupes.extra), byEvent: dupByEvent.map(r => ({ event: r.event, groups: num(r.groups), extra: num(r.extra) })), topUsers: dupUsers.map(r => ({ installId: r.install_id, extra: num(r.extra) })) },
-    repeatedAnswers: { groups: num(repeatedAnswers.groups), extra: num(repeatedAnswers.extra) },
-    placeholderIds: { rows: num(placeholderRows.rows), ids: num(placeholderRows.ids), countedAsUsers: num(placeholderUsers.users), list: PLACEHOLDER_INSTALL_IDS },
-    internalTraffic: { rows: num(internalRows.rows), ids: num(internalRows.ids) },
-    nonUuidUsers: num(nonUuid.ids)
+    exactDuplicates: { groups: dupRows.length, extraRows, byEvent, topUsers },
+    repeatedAnswers: { groups: num(repeated.c), extra: num(repeated.c) },
+    placeholderIds: { rows: num(stats.ph_rows), ids: num(stats.ph_ids), countedAsUsers: num(stats.ph_users), list: PLACEHOLDER_INSTALL_IDS },
+    internalTraffic: { rows: num(stats.internal_rows), ids: num(stats.internal_ids) },
+    nonUuidUsers: num(stats.non_uuid)
   };
 }
 
@@ -7557,7 +6763,7 @@ var state = {
 var LOAD_SEQ = {};
 var TITLES = { overview: 'Огляд', users: 'Користувачі', activity: 'Активність', answers: 'Відповіді', releases: 'Оновлення', restrictions: 'Версії й обмеження', promos: 'Промокоди', archive: 'Архів і дані' };
 var SUBS = {
-  overview: 'Живі метрики, воронка, пристрої й історія',
+  overview: 'Живі метрики, воронка й пристрої',
   users: 'Пошук, фільтри, блокування та ліміти',
   activity: 'Життєвий цикл користувачів, частота, повернення, ризики',
   answers: 'Журнал відповідей і подій',
@@ -7872,39 +7078,6 @@ function peakText(peak, kind){
   }
   return numFmt(peak.count) + (when ? ' · ' + when : '');
 }
-function weekdayBars(arr){
-  if(!arr || !arr.length) return '<div class="empty sm">Немає даних</div>';
-  var max = Math.max.apply(null, arr.map(function(x){ return x.requests; }).concat([1]));
-  var html = '<div style="display:flex;align-items:flex-end;gap:6px;height:96px">';
-  arr.forEach(function(x){
-    var h = Math.round((x.requests || 0) * 100 / max);
-    var tip = x.label + ': ' + numFmt(x.requests) + ' запитів · ' + numFmt(x.users) + ' кор. · ' + pctText(x.requests ? x.errors * 100 / x.requests : 0) + ' помилок';
-    html += '<div style="flex:1;min-width:0;display:flex;flex-direction:column;justify-content:flex-end;height:100%" title="' + esc(tip) + '"><div style="height:' + Math.max(3, h) + '%;min-height:3px;background:linear-gradient(180deg,#38bdf8,#1e6f96);border-radius:5px 5px 0 0"></div></div>';
-  });
-  html += '</div><div class="row" style="gap:6px;margin-top:5px">';
-  arr.forEach(function(x){ html += '<div style="flex:1;text-align:center" class="small muted">' + esc(x.label) + '</div>'; });
-  html += '</div>';
-  return html;
-}
-function heatmapHtml(heat){
-  if(!heat || !heat.length) return '<div class="empty sm">Немає даних</div>';
-  var labels = ['Пн','Вт','Ср','Чт','Пт','Сб','Нд'];
-  var max = 1, total = 0;
-  heat.forEach(function(row){ row.forEach(function(v){ if(v > max) max = v; total += v; }); });
-  if(!total) return '<div class="empty sm">За період запитів немає</div>';
-  var html = '<div class="heat-wrap"><div class="heat-grid"><div></div>';
-  for(var h = 0; h < 24; h++) html += '<div class="heat-h">' + (h % 3 === 0 ? pad2(h) : '') + '</div>';
-  heat.forEach(function(row, d){
-    html += '<div class="heat-row-label">' + labels[d] + '</div>';
-    row.forEach(function(v, h){
-      var lvl = v ? Math.min(4, Math.max(1, Math.ceil(v * 4 / max))) : 0;
-      var tip = labels[d] + ', ' + pad2(h) + ':00–' + pad2(h) + ':59 — ' + numFmt(v) + ' запитів';
-      html += '<div class="heat-cell' + (lvl ? ' l' + lvl : '') + '" title="' + esc(tip) + '"></div>';
-    });
-  });
-  html += '</div></div><div class="legend"><span><i style="background:rgba(56,189,248,.10)"></i>менше</span><span><i style="background:rgba(56,189,248,.24)"></i></span><span><i style="background:rgba(56,189,248,.42)"></i></span><span><i style="background:rgba(56,189,248,.65)"></i></span><span><i style="background:linear-gradient(135deg,#38bdf8,#a3e635)"></i>більше</span></div>';
-  return html;
-}
 function miniSeries(series){
   if(!series || !series.length) return '<div class="empty sm">Немає даних</div>';
   var max = 1, totAns = 0, totErr = 0, totOpens = 0, totTok = 0;
@@ -7930,10 +7103,10 @@ function miniSeries(series){
   return html;
 }
 function modeDetailTable(list){
-  if(!list || !list.length) return '<div class="empty sm">За період відповідей немає</div>';
-  var html = '<div class="table-wrap"><table class="table-compact"><thead><tr><th>Режим</th><th class="num">Запити</th><th class="num">Відповіді</th><th class="num">Помилки</th><th class="num">% помилок</th><th class="num">Сер. час</th><th class="num">Медіана</th></tr></thead><tbody>';
+  if(!list || !list.length) return '<div class="empty sm">Відповідей немає</div>';
+  var html = '<div class="table-wrap"><table class="table-compact"><thead><tr><th>Режим</th><th class="num">Запити</th><th class="num">Відповіді</th><th class="num">Помилки</th><th class="num">% помилок</th><th class="num">Сер. час</th></tr></thead><tbody>';
   list.slice(0, 12).forEach(function(m){
-    html += '<tr><td>' + badge(m.mode || '(без режиму)', 'info') + '</td><td class="num">' + numFmt(m.requests) + '</td><td class="num">' + numFmt(m.answers) + '</td><td class="num">' + numFmt(m.errors) + '</td><td class="num">' + pctText(m.errorRatePct) + '</td><td class="num nowrap">' + fmtDur(m.avgDurationMs) + '</td><td class="num nowrap">' + fmtDur(m.medianDurationMs) + '</td></tr>';
+    html += '<tr><td>' + badge(m.mode || '(без режиму)', 'info') + '</td><td class="num">' + numFmt(m.requests) + '</td><td class="num">' + numFmt(m.answers) + '</td><td class="num">' + numFmt(m.errors) + '</td><td class="num">' + pctText(m.errorRatePct) + '</td><td class="num nowrap">' + fmtDur(m.avgDurationMs) + '</td></tr>';
   });
   html += '</tbody></table></div>';
   return html;
@@ -7948,18 +7121,6 @@ function platformPeriodTable(pp){
   });
   html += '</tbody></table></div>';
   return html;
-}
-function durationBars(buckets){
-  var keys = ['< 3 с','3–7 с','7–15 с','15–30 с','> 30 с'];
-  var total = 0, vals = [];
-  keys.forEach(function(k){ var v = Number(buckets && buckets[k] || 0); vals.push(v); total += v; });
-  if(!total) return '<div class="empty sm">За період відповідей немає</div>';
-  var max = Math.max.apply(null, vals.concat([1]));
-  return keys.map(function(k, i){
-    var v = vals[i];
-    var w = Math.max(2, Math.round(v * 100 / max));
-    return '<div class="bar-row"><div class="bar-label">' + k + '</div><div class="bar-track"><div class="bar-fill" style="width:' + w + '%"></div></div><div class="bar-val">' + numFmt(v) + ' · ' + pctText(total ? v * 100 / total : 0) + '</div></div>';
-  }).join('');
 }
 function topUsersTable(list){
   if(!list || !list.length) return '<div class="empty sm">За період активності немає</div>';
@@ -7980,7 +7141,7 @@ function paintOverview(){
     kpi('Усього користувачів', numFmt(t.installs), 'сьогодні: ' + numFmt(t.activeToday) + ' · 7д: ' + numFmt(t.active7d) + ' · 30д: ' + numFmt(t.active30d) + ' · DAU/MAU ' + pctText(t.dauMauPct) + ' · сер. днів активності ' + dec1(t.avgActiveDaysPerUser)) +
     kpi('Відповідей усього', numFmt(t.answers), 'помилок: ' + numFmt(t.errors) + ' · ' + pctText(t.errorRatePct) + ' · успішність ' + pctText(t.successRatePct)) +
     kpi('Токени всього', numFmt(t.tokensTotal), 'вхід ' + numFmt(t.tokensIn) + ' · вихід ' + numFmt(t.tokensOut) + (t.tokensUnsplit ? ' · без поділу ' + numFmt(t.tokensUnsplit) : '') + ' · ≈ ' + numFmt(t.avgTokensPerAnswer) + ' на відповідь') +
-    kpi('Сер. час відповіді', fmtDur(t.avgDurationMs), 'медіана ' + fmtDur(t.medianDurationMs) + ' · p95 ' + fmtDur(t.p95DurationMs) + ' · впевненість ' + (t.avgConfidence != null ? t.avgConfidence : '—')) +
+    kpi('Сер. час відповіді', fmtDur(t.avgDurationMs), 'впевненість ' + (t.avgConfidence != null ? t.avgConfidence : '—')) +
     kpi('Запусків усього', numFmt(t.launches), 'нових сьогодні: ' + numFmt(t.newToday) + ' · пошук у ' + pctText(t.searchUsedPct) + ' · сер. ' + numFmt(t.avgAnswersPerUser) + ' відп./кор.') +
   '</div>';
   html += '<div class="grid g6">' +
@@ -7989,14 +7150,13 @@ function paintOverview(){
     kpi('Відповіді за період', numFmt(pt.answers), 'запитів: ' + numFmt(pt.requests) + ' · сер. ' + numFmt(pt.avgAnswersPerUser) + '/акт.', dl.answers) +
     kpi('Помилки за період', numFmt(pt.errors), pctText(pt.errorRatePct) + ' від запитів · успішність ' + pctText(pt.successRatePct), dl.errors, true) +
     kpi('Токени за період', numFmt(pt.tokensTotal), 'вхід ' + numFmt(pt.tokensIn) + ' · вихід ' + numFmt(pt.tokensOut) + ' · ≈ ' + numFmt(pt.avgTokensPerAnswer) + ' на відп.', dl.tokensTotal) +
-    kpi('Швидкість за період', fmtDur(pt.medianDurationMs), 'сер. ' + fmtDur(pt.avgDurationMs) + ' · p95 ' + fmtDur(pt.p95DurationMs) + ' · пошук ' + pctText(pt.searchPct)) +
+    kpi('Сер. час за період', fmtDur(pt.avgDurationMs), 'впевненість ' + (pt.avgConfidence != null ? pt.avgConfidence : '—') + ' · пошук ' + pctText(pt.searchPct)) +
   '</div>';
   var metrics = [['success','Відповіді'],['requests','Запити'],['errors','Помилки'],['tokens','Токени'],['users','Активні']];
-  var bucket = p.range || {};
-  html += '<div class="card"><div class="section-head"><div><h2>Динаміка</h2><div class="hint">' + esc(bucket.bucket || '') + ' · крок ' + (bucket.bucketMs >= 86400000 ? 'день' : (bucket.bucketMs >= 3600000 ? 'година' : 'хвилина')) + '</div></div><div class="tabs-chips" id="chartTabs">';
+  html += '<div class="card"><div class="section-head"><div><h2>Динаміка</h2><div class="hint">щоденно за період (Київ)</div></div><div class="tabs-chips" id="chartTabs">';
   metrics.forEach(function(m){ html += '<button data-metric="' + m[0] + '" class="' + (state.chartMetric === m[0] ? 'active' : '') + '">' + m[1] + '</button>'; });
   html += '</div></div><div id="chartArea">' + buildChart(p.rateSeries, state.chartMetric) + '</div>';
-  html += '<div class="row small muted" style="margin-top:10px;gap:8px 16px"><span>Середньо: <b>' + Number((p.rates && p.rates.perHour) || 0) + '</b>/год · <b>' + Number((p.rates && p.rates.perMinute) || 0) + '</b>/хв</span><span>Пік/год: <b>' + esc(peakText(p.peaks && p.peaks.hour, 'hour')) + '</b></span><span>Пік/день: <b>' + esc(peakText(p.peaks && p.peaks.day, 'day')) + '</b></span>' + (p.peaks && p.peaks.minute && p.peaks.minute.count > 1 ? '<span>Пік/хв: <b>' + esc(peakText(p.peaks.minute, 'minute')) + '</b></span>' : '') + (p.peaks && p.peaks.second && p.peaks.second.count > 1 ? '<span>Пік/с: <b>' + esc(peakText(p.peaks.second, 'second')) + '</b></span>' : '') + '</div></div>';
+  html += '<div class="row small muted" style="margin-top:10px;gap:8px 16px"><span>Середньо: <b>' + Number((p.rates && p.rates.perDay) || 0) + '</b>/день</span><span>Пік/день: <b>' + esc(peakText(p.peaks && p.peaks.day, 'day')) + '</b></span></div></div>';
 
   html += '<div class="grid g2">';
   html += '<div class="card"><div class="section-head"><div><h2>Воронка</h2><div class="hint">від встановлення до першої відповіді</div></div></div>';
@@ -8013,25 +7173,12 @@ function paintOverview(){
 
   html += '<div class="grid g2">';
   html += '<div class="card"><div class="section-head"><div><h2>Платформи за період</h2><div class="hint">розподіл користувачів, запитів і відповідей</div></div></div>' + platformPeriodTable(p.platform) + '</div>';
-  html += '<div class="card"><div class="section-head"><div><h2>Швидкість відповідей</h2><div class="hint">розподіл часу успішних відповідей за період</div></div></div>' + durationBars(p.durationBuckets) + '<div class="row small muted" style="margin-top:8px;gap:8px 12px"><span>Медіана: <b>' + fmtDur(pt.medianDurationMs) + '</b></span><span>Середнє: <b>' + fmtDur(pt.avgDurationMs) + '</b></span><span>p95: <b>' + fmtDur(pt.p95DurationMs) + '</b></span><span>Впевненість: <b>' + (pt.avgConfidence != null ? pt.avgConfidence : '—') + '</b></span></div></div>';
-  html += '</div>';
-
-  html += '<div class="grid g2">';
-  html += '<div class="card"><h2>Версії за період</h2><div class="hint" style="margin-bottom:10px">запити за версіями застосунку</div>' + barList(p.byVersion, 8, 'Немає даних') + '</div>';
-  html += '<div class="card"><h2>Події за період</h2><div class="hint" style="margin-bottom:10px">кількість подій кожного типу</div>' + barList(p.eventCounts, 10, 'Немає даних') + '</div>';
-  html += '</div>';
-
-  html += '<div class="grid g2">';
-  html += '<div class="card"><div class="section-head"><div><h2>Режими за період</h2><div class="hint">запити, помилки та час відповіді за режимами</div></div></div>' + modeDetailTable(p.byModeDetail) + '</div>';
-  html += '<div class="card"><div class="section-head"><div><h2>Помилки за період</h2><div class="hint">' + numFmt(pt.errors) + ' помилок · ' + pctText(pt.errorRatePct) + ' від запитів</div></div></div>' + barList(p.byError, 10, 'Помилок за період немає') + '</div>';
-  html += '</div>';
-
-  html += '<div class="card"><div class="section-head"><div><h2>Теплокарта активності</h2><div class="hint">запити за днями тижня та годинами (Київ)</div></div></div>' + heatmapHtml(p.heatmap) + '</div>';
-
-  html += '<div class="grid g3">';
-  html += '<div class="card"><h2>За годинами доби</h2><div class="hint" style="margin-bottom:10px">запити за період (Київ)</div>' + hourBars(p.byHour) + '</div>';
-  html += '<div class="card"><h2>За днями тижня</h2><div class="hint" style="margin-bottom:10px">запити за період (Київ)</div>' + weekdayBars(p.byWeekday) + '</div>';
   html += '<div class="card"><h2>Останні 14 днів</h2><div class="hint" style="margin-bottom:10px">відповіді (синій) і помилки (червоний)</div>' + miniSeries(d.series) + '</div>';
+  html += '</div>';
+
+  html += '<div class="grid g2">';
+  html += '<div class="card"><div class="section-head"><div><h2>Режими (за весь час)</h2><div class="hint">запити, помилки та сер. час за режимами</div></div></div>' + modeDetailTable(d.byModeDetail || p.byModeDetail) + '</div>';
+  html += '<div class="card"><div class="section-head"><div><h2>Помилки (за весь час)</h2><div class="hint">' + numFmt(t.errors) + ' помилок · ' + pctText(t.errorRatePct) + ' від запитів</div></div></div>' + barList(d.byError || p.byError, 10, 'Помилок немає') + '</div>';
   html += '</div>';
 
   html += '<div class="card"><div class="section-head"><div><h2>Топ користувачів за період</h2><div class="hint">натисніть на рядок, щоб відкрити картку користувача</div></div><button class="btn sm ghost" id="goUsers">Усі користувачі →</button></div>' + topUsersTable(d.topUsers) + '</div>';
@@ -8050,16 +7197,10 @@ function paintOverview(){
   }
   html += '</div>';
 
-  html += '<div class="grid g2">';
   var rel = (d.releases || []).filter(function(r){ return r.active; })[0];
   html += '<div class="card"><div class="section-head"><div><h2>Роздача оновлень</h2><div class="hint">активний реліз для застосунку</div></div><button class="btn sm ghost" id="goReleases">Керувати →</button></div>';
   if(rel) html += '<div class="row" style="gap:10px;margin-top:6px">' + badge('v' + rel.version, 'ok') + '<b>' + esc(rel.title || 'Без заголовка') + '</b></div><div class="small muted" style="margin-top:6px">Опубліковано ' + esc(fmtDate(rel.publishedAt)) + ' · завантажень: ' + numFmt(rel.downloads) + ' · ' + fmtBytes(rel.size) + '</div>';
   else html += '<div class="empty" style="margin-top:8px">Активного релізу немає. <button class="btn sm primary" id="goReleases2" style="margin-left:8px">Завантажити APK</button></div>';
-  html += '</div>';
-  var hist = d.history || {};
-  var legacy = hist.legacy || {};
-  html += '<div class="card"><div class="section-head"><div><h2>Архівна історія</h2><div class="hint">старі дані збережено, ключі й провайдери приховані</div></div><button class="btn sm ghost" id="goArchive">Архів →</button></div>';
-  html += '<div class="grid g3" style="margin-top:6px">' + kpi('Запитів старого пулу', numFmt(legacy.requests || 0), 'успішних: ' + numFmt(legacy.success || 0)) + kpi('Токенів старого пулу', numFmt((legacy.tokensIn || 0) + (legacy.tokensOut || 0)), 'вхід ' + numFmt(legacy.tokensIn || 0) + ' · вихід ' + numFmt(legacy.tokensOut || 0)) + kpi('Подій у базі', numFmt(hist.eventsCount || 0), 'з ' + esc(fmtDate(hist.eventsMinTs)) + ' по ' + esc(fmtDate(hist.eventsMaxTs))) + '</div></div>';
   html += '</div>';
 
   html += '<div class="grid g3">';
@@ -8082,22 +7223,8 @@ function paintOverview(){
   var gu = $('#goUsers'); if(gu) gu.addEventListener('click', function(){ setTab('users'); });
   var gr = $('#goReleases'); if(gr) gr.addEventListener('click', function(){ setTab('releases'); });
   var gr2 = $('#goReleases2'); if(gr2) gr2.addEventListener('click', function(){ setTab('releases'); });
-  var gar = $('#goArchive'); if(gar) gar.addEventListener('click', function(){ setTab('archive'); });
   $$('[data-top-user]').forEach(function(tr){ tr.addEventListener('click', function(){ openUser(tr.getAttribute('data-top-user')); }); });
 }
-function hourBars(arr){
-  if(!arr || !arr.length) return '<div class="empty">Немає даних</div>';
-  var max = Math.max.apply(null, arr.map(function(x){ return x.requests; }).concat([1]));
-  var html = '<div style="display:flex;align-items:flex-end;gap:3px;height:96px">';
-  arr.forEach(function(x){
-    var h = Math.round((x.requests || 0) * 100 / max);
-    html += '<div title="' + pad2(x.hour) + ':00 — ' + numFmt(x.requests) + ' запитів" style="flex:1;min-width:4px;height:' + Math.max(3,h) + '%;background:linear-gradient(180deg,#38bdf8,#1e6f96);border-radius:4px 4px 0 0"></div>';
-  });
-  html += '</div><div class="row small muted" style="justify-content:space-between;margin-top:4px"><span>00</span><span>06</span><span>12</span><span>18</span><span>23</span></div>';
-  return html;
-}
-
-/* ================= USERS ================= */
 function loadUsers(){
   var seq = beginLoad('users');
   var u = state.users;
@@ -8274,18 +7401,27 @@ function showUserActionPanel(kind, d){
 /* ================= ACTIVITY ================= */
 function loadActivity(){
   var seq = beginLoad('activity');
-  return Promise.all([
-    api('/api/admin/activity' + rangeQuery(state.activityRange)),
-    api('/api/admin/duplicates').catch(function(){ return null; })
-  ]).then(function(res){
+  return api('/api/admin/activity' + rangeQuery(state.activityRange)).then(function(d){
     if(!isCurrentLoad('activity', seq)) return;
-    state.activity = res[0];
-    state.duplicates = res[1];
+    state.activity = d;
     paintActivity();
   }).catch(function(e){ failLoad('activity', seq, e); });
 }
+function loadDuplicates(){
+  var btn = $('#dqCheck');
+  if(btn){ if(btn.disabled) return; btn.disabled = true; btn.textContent = 'Перевіряю…'; }
+  return api('/api/admin/duplicates').then(function(d){
+    state.duplicates = d;
+    var card = $('#dqCard');
+    if(card){ card.innerHTML = dataQualityHtml(d); bindDataQuality(); }
+  }).catch(function(e){
+    var b = $('#dqCheck');
+    if(b){ b.disabled = false; b.textContent = 'Перевірити якість даних'; }
+    toast(e.message || 'Не вдалося перевірити дані', 'err');
+  });
+}
 function dataQualityHtml(dq){
-  if(!dq) return '<h2>Якість даних</h2><div class="empty sm">Звіт недоступний</div>';
+  if(!dq) return '<div class="section-head"><div><h2>Якість даних</h2><div class="hint">перевірка на дублікати й фальш-статистику</div></div><button class="btn sm" id="dqCheck">Перевірити якість даних</button></div><div class="small muted">Перевірка сканує всі події в базі, тому запускається лише на вимогу.</div>';
   var dup = dq.exactDuplicates || {}, rep = dq.repeatedAnswers || {}, ph = dq.placeholderIds || {}, it = dq.internalTraffic || {};
   var html = '<div class="section-head"><div><h2>Якість даних</h2><div class="hint">перевірка на дублікати й фальш-статистику</div></div>' +
     ((dup.extraRows || ph.countedAsUsers) ? '<button class="btn sm danger" id="dqClean">Очистити дублікати</button>' : '') + '</div>';
@@ -8427,16 +7563,22 @@ function paintActivity(){
   html += '</div>';
   $('#view').innerHTML = html;
   bindRangeBar('actrange', state.activityRange, loadActivity);
+  bindDataQuality();
+  $$('[data-act-user]').forEach(function(tr){ tr.addEventListener('click', function(){ openUser(tr.getAttribute('data-act-user')); }); });
+}
+function bindDataQuality(){
+  var chk = $('#dqCheck');
+  if(chk) chk.addEventListener('click', function(){ loadDuplicates(); });
   var dqBtn = $('#dqClean');
   if(dqBtn) dqBtn.addEventListener('click', function(){
     if(!confirm('Видалити точні дублікати подій і прибрати псевдо-id зі статистики? Це змінює дані в базі.')) return;
     dqBtn.disabled = true; dqBtn.textContent = 'Очищаю…';
     api('/api/admin/duplicates/clean', { json: {} }).then(function(res){
       toast('Видалено дублікатів: ' + numFmt(res.removedDuplicates) + ' · позначено псевдо-id: ' + numFmt(res.flaggedPlaceholders), 'ok');
+      state.duplicates = null;
       loadActivity();
     }).catch(function(e){ dqBtn.disabled = false; dqBtn.textContent = 'Очистити дублікати'; toast(e.message, 'err'); });
   });
-  $$('[data-act-user]').forEach(function(tr){ tr.addEventListener('click', function(){ openUser(tr.getAttribute('data-act-user')); }); });
 }
 
 /* ================= ANSWERS / EVENTS ================= */
@@ -8471,9 +7613,9 @@ function paintAnswers(){
   html += '<div class="field f2"><label>Режим</label><input type="text" id="aMode" placeholder="напр. MAX" value="' + esc(a.mode) + '"></div>';
   html += '<div class="field f2"><label>Версія</label><input type="text" id="aVersion" placeholder="напр. 2.1.2" value="' + esc(a.version) + '"></div>';
   html += '</div>';
-  html += '<hr class="sep"><div class="row between"><div class="row"><a class="btn sm ghost" href="' + withToken('/api/export?type=answers&format=csv&days=' + days) + '">Експорт відповідей CSV</a><a class="btn sm ghost" href="' + withToken('/api/export?type=answers&format=json&days=' + days) + '">JSON</a><a class="btn sm ghost" href="' + withToken('/api/export?type=events&format=json&days=' + days) + '">Усі події JSON</a></div><div class="small muted">' + (d.total ? ('Знайдено: ' + numFmt(d.total)) : '') + '</div></div>';
+  html += '<hr class="sep"><div class="row between"><div class="row"><a class="btn sm ghost" href="' + withToken('/api/export?type=answers&format=csv&days=' + days) + '">Експорт відповідей CSV</a><a class="btn sm ghost" href="' + withToken('/api/export?type=answers&format=json&days=' + days) + '">JSON</a><a class="btn sm ghost" href="' + withToken('/api/export?type=events&format=json&days=' + days) + '">Усі події JSON</a></div><div class="small muted">' + (d.rows && d.rows.length ? ('На сторінці: ' + numFmt(d.rows.length)) : '') + '</div></div>';
   html += '</div>';
-  html += '<div class="card"><div class="section-head"><div><h2>' + (a.kind === 'answers' ? 'Відповіді' : 'Журнал подій') + ' <span class="muted small">(' + numFmt(d.total) + ')</span></h2><div class="hint">' + (a.kind === 'answers' ? 'Натисніть на рядок, щоб побачити повне питання й варіанти' : 'Усі події, крім налаштувань-знімків') + '</div></div></div>';
+  html += '<div class="card"><div class="section-head"><div><h2>' + (a.kind === 'answers' ? 'Відповіді' : 'Журнал подій') + ' <span class="muted small">(стор. ' + d.page + ')</span></h2><div class="hint">' + (a.kind === 'answers' ? 'Натисніть на рядок, щоб побачити повне питання й варіанти' : 'Усі події, крім налаштувань-знімків') + '</div></div></div>';
   if(!d.rows.length) html += '<div class="empty">Нічого не знайдено</div>';
   else if(a.kind === 'answers'){
     html += '<div class="stack" style="gap:8px">';
@@ -8498,7 +7640,7 @@ function paintAnswers(){
     });
     html += '</tbody></table></div>';
   }
-  html += '<div class="pager"><div class="small muted">Сторінка ' + d.page + ' з ' + d.pages + '</div><div class="row"><button class="btn sm" id="aPrev"' + (d.page <= 1 ? ' disabled' : '') + '>← Назад</button><button class="btn sm" id="aNext"' + (d.page >= d.pages ? ' disabled' : '') + '>Далі →</button></div></div></div>';
+  html += '<div class="pager"><div class="small muted">Сторінка ' + d.page + '</div><div class="row"><button class="btn sm" id="aPrev"' + (d.page <= 1 ? ' disabled' : '') + '>← Назад</button><button class="btn sm" id="aNext"' + (!d.hasMore ? ' disabled' : '') + '>Далі →</button></div></div></div>';
   html += '</div>';
   $('#view').innerHTML = html;
   bindRangeBar('ansrange', state.answersRange, function(){ state.answers.page = 1; loadAnswers(); });
@@ -8513,7 +7655,7 @@ function paintAnswers(){
   $('#aMode').addEventListener('change', function(){ a.mode = this.value.trim(); apply(); });
   $('#aVersion').addEventListener('change', function(){ a.version = this.value.trim(); apply(); });
   $('#aPrev').addEventListener('click', function(){ if(a.page > 1){ a.page--; loadAnswers(); } });
-  $('#aNext').addEventListener('click', function(){ if(a.data && a.page < a.data.pages){ a.page++; loadAnswers(); } });
+  $('#aNext').addEventListener('click', function(){ if(a.data && a.data.hasMore){ a.page++; loadAnswers(); } });
   $$('[data-row]').forEach(function(el){
     el.addEventListener('click', function(){
       var row = a.data.rows[Number(el.getAttribute('data-row'))];
@@ -10189,13 +9331,13 @@ export default {
       }
 
       if (path === '/api/summary' || path === '/api/admin/overview') {
-        const accessControl = await loadAccessControl(env, true);
+        const accessControl = await loadAccessControl(env);
         if (env.DB) return json(await buildOverviewSql(env, url, accessControl));
         return json(await buildOverview(env, url, accessControl));
       }
 
       if (path === '/api/admin/users') {
-        const accessControl = await loadAccessControl(env, true);
+        const accessControl = await loadAccessControl(env);
         const params = {
           search: url.searchParams.get('search') || '',
           status: url.searchParams.get('status') || 'all',
@@ -10228,7 +9370,7 @@ export default {
       }
 
       if (path === '/api/admin/user') {
-        const accessControl = await loadAccessControl(env, true);
+        const accessControl = await loadAccessControl(env);
         const installId = await resolveInstallId(env, url.searchParams.get('id') || url.searchParams.get('installId'));
         if (!installId) return json({ error: 'install not found' }, 404);
         const detail = await loadUserDetail(env, installId, accessControl);
@@ -10255,7 +9397,7 @@ export default {
       if (path === '/api/admin/releases' && request.method === 'GET') {
         const releases = await listReleases(env);
         const presets = await loadPresets(env);
-        const access = await loadAccessControl(env, true);
+        const access = await loadAccessControl(env);
         return json({
           releases,
           presets,
@@ -10310,7 +9452,7 @@ export default {
       }
 
       if (path === '/api/admin/restrictions' && request.method === 'GET') {
-        const access = await loadAccessControl(env, true);
+        const access = await loadAccessControl(env);
         let versions;
         if (env.DB) {
           versions = await queryVersionStatsSql(env, access.control.blockedVersions || []);
@@ -10553,7 +9695,7 @@ export default {
 
       if (path === '/api/admin/archive' && request.method === 'GET') {
         const info = await loadArchiveInfo(env);
-        const access = await loadAccessControl(env, true);
+        const access = await loadAccessControl(env);
         const sitePass = await getSitePassword(env);
         return json({
           ...info,
