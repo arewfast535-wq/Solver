@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.10.1
+// @version      0.10.2
 // @description  Плаваюча кнопка та картка відповіді на сторінці тесту: читає питання і варіанти зі сторінки та показує правильну відповідь. Працює на вашому API-ключі.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -26,7 +26,7 @@
   var SOLVER_TOKEN = '';
   // Має збігатися з @version у шапці: сервер показує цю версію в адмінці й
   // може заблокувати старі скрипти, вимагаючи перевстановити актуальний.
-  var SCRIPT_VERSION = '0.10.1';
+  var SCRIPT_VERSION = '0.10.2';
 
   // Anonymous usage statistics (same dashboard as Android): a random install
   // id kept in localStorage, install/daily-open pings. No question contents
@@ -352,11 +352,11 @@
     return null;
   }
   function gearBottomOffset(starBottom) {
-    // Normally the gear sits above the star; when the star is dragged to the
-    // very top, flip the gear below it so it never leaves the viewport.
+    // Normally the gear sits above the smaller 52px star button; when the
+    // star is dragged to the very top, flip the gear below it.
     var vh = window.innerHeight || 0;
-    var offset = starBottom + 72;
-    if (vh && vh - offset - 44 < 8) offset = Math.max(8, starBottom - 52);
+    var offset = starBottom + 64;
+    if (vh && vh - offset - 36 < 8) offset = Math.max(8, starBottom - 48);
     return offset;
   }
   function applyStarPos() {
@@ -370,14 +370,14 @@
     }
     // Clamp after rotation / viewport resize so the floating control never
     // ends up outside the visible screen.
-    var right = Math.max(8, Math.min(Math.max(8, window.innerWidth - 68), pos.right));
-    var bottom = Math.max(8, Math.min(Math.max(8, window.innerHeight - 68), pos.bottom));
+    var right = Math.max(8, Math.min(Math.max(8, window.innerWidth - 60), pos.right));
+    var bottom = Math.max(8, Math.min(Math.max(8, window.innerHeight - 60), pos.bottom));
     if (b) {
       b.style.right = right + 'px';
       b.style.bottom = bottom + 'px';
     }
     if (g) {
-      g.style.right = (right + 10) + 'px';
+      g.style.right = (right + 8) + 'px';
       g.style.bottom = gearBottomOffset(bottom) + 'px';
     }
   }
@@ -3188,9 +3188,10 @@
     if (root) root.setAttribute('data-solver-glass', glassOn() ? '1' : '0');
   }
 
-  // Very light snow: a single fixed, click-through canvas with 24 tiny
-  // pre-computed flakes. Turning the setting off removes the canvas and
-  // cancels the animation loop completely.
+  // Very light snow: a single fixed, click-through canvas with 28 pre-computed
+  // flakes. Each flake has a soft periwinkle halo (visible on light test pages)
+  // and a bright icy core (visible on colored/dark cards). Turning the setting
+  // off removes the canvas and cancels the animation loop completely.
   var snowCanvas = null, snowRaf = null, snowFlakes = null;
   var snowW = 0, snowH = 0, snowDpr = 1, snowReduced = false, snowResizeBound = false;
   function buildSnowFlakes() {
@@ -3201,13 +3202,13 @@
       return seed / 4294967296;
     }
     snowFlakes = [];
-    for (var i = 0; i < 24; i++) {
+    for (var i = 0; i < 28; i++) {
       snowFlakes.push({
-        x: 0.04 + next() * 0.92,
+        x: 0.03 + next() * 0.94,
         start: next(),
-        radius: 0.9 + next() * 1.4,
-        alpha: 0.15 + next() * 0.17,
-        sway: 0.012 + next() * 0.022,
+        radius: 1.4 + next() * 1.5,
+        alpha: 0.32 + next() * 0.22,
+        sway: 0.018 + next() * 0.028,
         cycles: i % 2 === 0 ? 1 : 2,
         phase: next() * Math.PI * 2
       });
@@ -3240,9 +3241,15 @@
       var ph = (t + f.start) % 1;
       var y = (ph * 1.10 - 0.05) * snowH;
       var x = f.x * snowW + Math.sin(ph * Math.PI * 2 * f.cycles + f.phase) * f.sway * snowW;
+      // Soft cool-lavender halo, readable on white/light test cards.
       ctx.beginPath();
-      ctx.fillStyle = 'rgba(174,184,234,' + f.alpha.toFixed(3) + ')';
-      ctx.arc(x, y, f.radius, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(120,136,202,' + (f.alpha * 0.78).toFixed(3) + ')';
+      ctx.arc(x, y, f.radius * 1.25, 0, Math.PI * 2);
+      ctx.fill();
+      // Bright icy center, readable on colored/dark cards.
+      ctx.beginPath();
+      ctx.fillStyle = 'rgba(252,253,255,' + Math.min(1, f.alpha * 1.05).toFixed(3) + ')';
+      ctx.arc(x, y - f.radius * 0.12, f.radius * 0.62, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -3309,7 +3316,8 @@
       else b.classList.remove('solver-dimmed');
     }
     var g = document.getElementById('solver-gear-btn');
-    if (g) g.style.display = (on && ghostFlag('solver_ghost_gear', true)) ? 'none' : 'flex';
+    // Ghost Mode always hides the small settings button together with the main one.
+    if (g) g.style.display = on ? 'none' : 'flex';
     var root = document.documentElement;
     if (root) root.setAttribute('data-solver-ghost', on ? '1' : '0');
   }
@@ -3437,16 +3445,16 @@
       '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-answer-card,#solver-toast,#solver-blocked-notice{--sv-bg:#090B12;--sv-card:#15192B;--sv-card2:#111421;--sv-soft:#1C2137;--sv-soft2:#262C48;--sv-stroke:#252B45;--sv-stroke2:#343B5D;--sv-input-bg:#0C101C;--sv-ink:#F4F6FD;--sv-body:#C8CDE4;--sv-muted:#9CA4C8;--sv-faint:#838CB2;--sv-accent:#A4ABFF;--sv-accent2:#C2A7FF;--sv-accent-fill:#5A5FEA;--sv-accent-deep:#C7CCFF;--sv-accent-soft:#1D2244;--sv-accent-soft2:#262C5C;--sv-success:#4BD3A2;--sv-success-soft:#102C24;--sv-warning:#F0B45C;--sv-warning-soft:#2E2515;--sv-danger:#F28D95;--sv-danger-soft:#341B22;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;-webkit-tap-highlight-color:transparent;box-sizing:border-box;}' +
       '#solver-settings-panel *,#solver-star-btn *,#solver-gear-btn *,#solver-answer-card *,#solver-toast *,#solver-blocked-notice *{box-sizing:border-box;}' +
       /* floating button: light Solver logo squircle */
-      '#solver-star-btn{position:fixed;right:16px;bottom:calc(24px + env(safe-area-inset-bottom));width:60px;height:60px;padding:0;margin:0;border-radius:18px;border:1px solid #3A3A46;background:linear-gradient(155deg,#2B2B34 0%,#0A0A0F 100%);color:#fff;display:flex;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;overflow:hidden;box-shadow:0 14px 30px rgba(0,0,0,.42),0 3px 8px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.10);touch-action:none;user-select:none;-webkit-user-select:none;transition:transform .18s cubic-bezier(.3,1.4,.4,1),opacity .26s ease,background .2s ease,box-shadow .2s ease,border-color .2s ease;}' +
+      '#solver-star-btn{position:fixed;right:16px;bottom:calc(24px + env(safe-area-inset-bottom));width:52px;height:52px;padding:0;margin:0;border-radius:16px;border:1px solid #3A3A46;background:linear-gradient(155deg,#2B2B34 0%,#0A0A0F 100%);color:#fff;display:flex;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;overflow:hidden;box-shadow:0 12px 24px rgba(0,0,0,.40),0 3px 7px rgba(0,0,0,.26),inset 0 1px 0 rgba(255,255,255,.10);touch-action:none;user-select:none;-webkit-user-select:none;transition:transform .18s cubic-bezier(.3,1.4,.4,1),opacity .26s ease,background .2s ease,box-shadow .2s ease,border-color .2s ease;}' +
       '#solver-star-btn:active{transform:scale(.94);}' +
-      '#solver-star-btn .solver-mark{position:relative;z-index:1;width:34px;height:34px;border-radius:0;flex:0 0 34px;display:flex;align-items:center;justify-content:center;color:#fff;background:none;box-shadow:none;transition:opacity .18s ease,transform .18s ease;}' +
-      '#solver-star-btn .solver-mark svg{width:27px;height:27px;display:block;filter:drop-shadow(0 1px 2px rgba(0,0,0,.25));}' +
-      '#solver-star-btn .solver-spinner{display:none;position:absolute;top:5px;right:5px;bottom:5px;left:5px;border-radius:13px;border:1.5px solid rgba(255,255,255,.22);border-top-color:#fff;border-right-color:rgba(255,255,255,.62);animation:solverSpin .8s linear infinite;pointer-events:none;z-index:1;}' +
+      '#solver-star-btn .solver-mark{position:relative;z-index:1;width:30px;height:30px;border-radius:0;flex:0 0 30px;display:flex;align-items:center;justify-content:center;color:#fff;background:none;box-shadow:none;transition:opacity .18s ease,transform .18s ease;}' +
+      '#solver-star-btn .solver-mark svg{width:23px;height:23px;display:block;filter:drop-shadow(0 1px 2px rgba(0,0,0,.25));}' +
+      '#solver-star-btn .solver-spinner{display:none;position:absolute;top:4px;right:4px;bottom:4px;left:4px;border-radius:12px;border:1.5px solid rgba(255,255,255,.22);border-top-color:#fff;border-right-color:rgba(255,255,255,.62);animation:solverSpin .8s linear infinite;pointer-events:none;z-index:1;}' +
       '#solver-star-btn.solver-busy .solver-mark{opacity:.38;transform:scale(.86);}' +
       '#solver-star-btn.solver-busy .solver-spinner{display:block;}' +
       '#solver-star-btn.solver-busy{animation:solverPulse 1.3s ease-in-out infinite;}' +
-      '#solver-star-btn::before{content:"";position:absolute;top:3px;right:3px;bottom:3px;left:3px;border-radius:14px;pointer-events:none;opacity:0;z-index:0;}' +
-      '#solver-star-btn::after{content:"";position:absolute;top:4px;right:4px;bottom:4px;left:4px;border-radius:14px;border:1.5px solid rgba(255,255,255,.92);opacity:0;pointer-events:none;z-index:2;}' +
+      '#solver-star-btn::before{content:"";position:absolute;top:3px;right:3px;bottom:3px;left:3px;border-radius:12px;pointer-events:none;opacity:0;z-index:0;}' +
+      '#solver-star-btn::after{content:"";position:absolute;top:3px;right:3px;bottom:3px;left:3px;border-radius:12px;border:1.5px solid rgba(255,255,255,.92);opacity:0;pointer-events:none;z-index:2;}' +
       '#solver-star-btn.solver-copy-flash::after{animation:solverCopyFlash .52s ease-out;}' +
       /* noticeable neutral liquid glass: clear blur + clean light rim + inner glints */
       '[data-solver-glass="1"] #solver-star-btn{border:1px solid rgba(255,255,255,.62);background:radial-gradient(75% 65% at 16% 8%,rgba(255,255,255,.24),transparent 46%) padding-box,radial-gradient(65% 60% at 86% 94%,rgba(255,255,255,.10),transparent 55%) padding-box,linear-gradient(155deg,rgba(44,44,50,.44) 0%,rgba(18,18,22,.58) 100%) padding-box;-webkit-backdrop-filter:blur(16px) brightness(.64) saturate(.94);backdrop-filter:blur(16px) brightness(.64) saturate(.94);box-shadow:0 0 0 1px rgba(0,0,0,.52),0 14px 30px rgba(0,0,0,.30),0 3px 8px rgba(0,0,0,.16),inset 0 1px 1px rgba(255,255,255,.62),inset 1px 0 1px rgba(255,255,255,.34),inset 0 -1px 1px rgba(255,255,255,.18);}' +
@@ -3454,8 +3462,8 @@
       '#solver-star-btn.solver-ghost{box-shadow:none;}' +
       '[data-solver-glass="1"] #solver-star-btn.solver-ghost{box-shadow:0 0 0 1px rgba(0,0,0,.44),inset 0 1px 1px rgba(255,255,255,.25);}' +
       /* compact gear */
-      '#solver-gear-btn{position:fixed;right:26px;bottom:calc(96px + env(safe-area-inset-bottom));width:40px;height:40px;padding:0;margin:0;border-radius:50%;border:1px solid #343B5D;background:linear-gradient(160deg,#1C2137,#111421);color:#C8CDE4;display:flex;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;box-shadow:0 8px 20px rgba(0,0,0,.34),inset 0 1px 0 rgba(255,255,255,.08);touch-action:manipulation;transition:transform .16s ease,background .16s,color .16s,border-color .16s,opacity .26s ease;}' +
-      '#solver-gear-btn svg{width:17px;height:17px;display:block;}' +
+      '#solver-gear-btn{position:fixed;right:24px;bottom:calc(88px + env(safe-area-inset-bottom));width:36px;height:36px;padding:0;margin:0;border-radius:50%;border:1px solid #343B5D;background:linear-gradient(160deg,#1C2137,#111421);color:#C8CDE4;display:flex;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;box-shadow:0 8px 18px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.08);touch-action:manipulation;transition:transform .16s ease,background .16s,color .16s,border-color .16s,opacity .26s ease;}' +
+      '#solver-gear-btn svg{width:15px;height:15px;display:block;}' +
       '#solver-gear-btn:active{transform:scale(.92);}' +
       '#solver-gear-btn.solver-gear-active{border-color:rgba(164,171,255,.62);color:#fff;background:linear-gradient(160deg,#262C5C,#1D2244);box-shadow:0 8px 22px rgba(0,0,0,.36),0 0 0 3px rgba(139,92,246,.16),inset 0 1px 0 rgba(255,255,255,.12);}' +
       '[data-solver-glass="1"] #solver-gear-btn{border:1px solid rgba(255,255,255,.58);background:radial-gradient(80% 60% at 20% 6%,rgba(255,255,255,.24),transparent 52%) padding-box,linear-gradient(160deg,rgba(44,44,50,.44) 0%,rgba(18,18,22,.58) 100%) padding-box;-webkit-backdrop-filter:blur(14px) brightness(.64) saturate(.94);backdrop-filter:blur(14px) brightness(.64) saturate(.94);color:#FAFAFB;box-shadow:0 0 0 1px rgba(0,0,0,.50),0 8px 20px rgba(0,0,0,.28),inset 0 1px 1px rgba(255,255,255,.58),inset 1px 0 1px rgba(255,255,255,.30),inset 0 -1px 1px rgba(255,255,255,.16);}' +
@@ -3745,15 +3753,15 @@
         lastTapAt = 0;
       }
       if (!draggedMoved) return;
-      var nr = Math.max(8, Math.min(window.innerWidth - 68, dragStart.right - dx));
-      var nb = Math.max(8, Math.min(window.innerHeight - 68, dragStart.bottom - dy));
+      var nr = Math.max(8, Math.min(window.innerWidth - 60, dragStart.right - dx));
+      var nb = Math.max(8, Math.min(window.innerHeight - 60, dragStart.bottom - dy));
       btn.style.right = nr + 'px';
       btn.style.bottom = nb + 'px';
       dragStart.curRight = nr;
       dragStart.curBottom = nb;
       var gearEl = document.getElementById('solver-gear-btn');
       if (gearEl) {
-        gearEl.style.right = (nr + 10) + 'px';
+        gearEl.style.right = (nr + 8) + 'px';
         gearEl.style.bottom = gearBottomOffset(nb) + 'px';
       }
     });
@@ -3891,7 +3899,6 @@
         '<div class="solver-mini">Приховати зайве</div>' +
         '<div class="solver-card">' +
           '<button type="button" data-ghost-toggle="on" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Ghost Mode</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
-          '<button type="button" data-ghost-toggle="gear" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Ховати кнопку налаштувань</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
           '<button type="button" data-ghost-toggle="toast" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Без спливаючих підказок</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
           '<button type="button" data-ghost-toggle="highlight" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Не підсвічувати відповіді</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
         '</div>' +
