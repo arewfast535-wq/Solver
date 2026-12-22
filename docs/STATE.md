@@ -1,3 +1,9 @@
+## 2026-12-22 — Відкладений деплой iOS-скрипта 0.11.0 (НЕ задеплоєно, чекає команди власника)
+
+- **Статус:** підтримку 10 типів завдань Naurok закомічено локально в `main` комітом `706f215` (`Add Naurok task-type support to iOS userscript (0.11.0)`), версія скрипта **0.11.0**. Власник вирішив зробити деплой пізніше: нічого не запушено й не задеплоєно.
+- **Коли буде команда «деплой»:** виконати повний реліз за `AGENTS.md` — спершу перевірити/задеплоїти актуальні воркери (`worker/worker.js`, `stats-worker/worker.js`, за потреби міграції D1), потім `git push` у `main`, щоб iOS-скрипт оновився через `@updateURL` (попередньо піднявши/зберігши `@version` = `SCRIPT_VERSION`), і за потреби — Android-оновлення в `/admin` + GitHub release; тексти оновлень погодити з власником заздалегідь.
+- **Перевірка після деплою:** `raw.githubusercontent.com/arewfast535-wq/Solver/main/userscript/solver-ios.user.js` містить `@version 0.11.0` і `SCRIPT_VERSION = '0.11.0'`; `GET /api/config?platform=ios&vn=0.11.0` повертає 200 і `blocked:false`.
+
 ## 2026-12-22 — iOS-скрипт 0.11.0: 10 типів завдань нового рушія Naurok (`userscript/solver-ios.user.js`)
 
 - **Що:**
