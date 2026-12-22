@@ -54,9 +54,12 @@ node --check userscript/solver-ios.user.js
 ## Test devices and emulator
 
 - The owner's personal phone is a Xiaomi `24116RACCG` (device codename `obsidian`), usually connected over `adb`. It is the owner's device: never treat it as a regular user device, and keep it matching `INTERNAL_DEVICE_RE` in both `stats-worker/worker.js` and `worker/worker.js` so its events never enter site statistics at all (the old separate internal filter was removed).
-- An Android emulator is available for testing: AVD `Medium_Phone_API_37.0`. `adb` and `emulator` are not on `PATH`; use the Android SDK under `%LOCALAPPDATA%\Android\Sdk`:
+- `adb` and `emulator` are not on `PATH`; use the Android SDK under `%LOCALAPPDATA%\Android\Sdk`. SDK `cmdline-tools` (latest) are installed at `%LOCALAPPDATA%\Android\Sdk\cmdline-tools\latest\bin` (`sdkmanager`/`avdmanager`/`android`), so new images/AVDs can be managed from there.
+- Two Android emulators are available for testing (the owner tests on the real phone themselves):
+  - `Medium_Phone_API_37.0` — Android 17 (SDK 37), Google APIs Play Store, 4 GB RAM, 4 cores, 1080×2400 @ 420 dpi; the default/main AVD.
+  - `Medium_Phone_API_33` — Android 13 (SDK 33), Google APIs (no Play Store), 4 GB RAM, 4 cores, same 1080×2400 @ 420 dpi screen; for compatibility checks on older Android.
   - `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe devices -l`
-  - `%LOCALAPPDATA%\Android\Sdk\emulator\emulator.exe -avd Medium_Phone_API_37.0`
+  - `%LOCALAPPDATA%\Android\Sdk\emulator\emulator.exe -avd Medium_Phone_API_37.0` (or `Medium_Phone_API_33`); for a headless run add `-no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot-save`
   - `adb install -r app\build\outputs\apk\debug\app-debug.apk`
 - Emulator models (`sdk_gphone*`, `emulator`, `Android SDK built for*`, etc.) and browser test traffic are also classified as internal in `stats-worker/worker.js` and `worker/worker.js`; their events are dropped at ingestion and excluded from all statistics; do not remove them from `INTERNAL_DEVICE_RE`.
 
