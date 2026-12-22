@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.10.0
+// @version      0.10.1
 // @description  Плаваюча кнопка та картка відповіді на сторінці тесту: читає питання і варіанти зі сторінки та показує правильну відповідь. Працює на вашому API-ключі.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -26,7 +26,7 @@
   var SOLVER_TOKEN = '';
   // Має збігатися з @version у шапці: сервер показує цю версію в адмінці й
   // може заблокувати старі скрипти, вимагаючи перевстановити актуальний.
-  var SCRIPT_VERSION = '0.10.0';
+  var SCRIPT_VERSION = '0.10.1';
 
   // Anonymous usage statistics (same dashboard as Android): a random install
   // id kept in localStorage, install/daily-open pings. No question contents
@@ -377,7 +377,7 @@
       b.style.bottom = bottom + 'px';
     }
     if (g) {
-      g.style.right = (right + 9) + 'px';
+      g.style.right = (right + 10) + 'px';
       g.style.bottom = gearBottomOffset(bottom) + 'px';
     }
   }
@@ -759,21 +759,23 @@
       label: 'Ключ Google Gemini',
       keyUrl: 'https://aistudio.google.com/apikey',
       resetTz: 'America/Los_Angeles',
-      quotaNote: 'Google показує точні ліміти для вашого проєкту в AI Studio — вони можуть відрізнятися від орієнтовних. Ліміт діє на проєкт, а не на окремий ключ.',
+      quotaNote: 'Google показує точні ліміти для вашого проєкту в AI Studio — вони відрізняються й можуть бути значно меншими. Ліміт діє на проєкт, а не на окремий ключ. Типове питання ≈3,8–4 тис. токенів; через різні квоти орієнтуйтесь на ≈30 питань/день (з Exa — менше).',
       models: [
         {
           id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite',
-          note: 'Основна · до 500 питань/день',
-          details: 'Економна Flash-Lite-модель Google. Швидко відповідає (зазвичай 1–3 с), добре читає скріншоти й український текст, а на безкоштовному плані дає приблизно 500 питань на день. Найкращий вибір для щоденної практики й довгих тестів. На дуже складних задачах може помилятися — тоді як запасну тримайте Gemini 3.1 Flash-Lite.',
-          vision: true, speed: 'Швидка (~1–3 с)', dailyLimit: 500,
-          limitLabel: '≈ 500 питань/день'
+          note: 'Основна · ≈30 питань/день',
+          details: 'Економна Flash-Lite-модель Google. Швидко відповідає (зазвичай 1–3 с), добре читає скріншоти й український текст. Безкоштовні квоти Google відрізняються між проєктами й можуть бути значно меншими, ніж у таблицях: орієнтуйтесь на ≈30 питань/день і перевіряйте точні ліміти свого проєкту в AI Studio. Типове питання Solver зі скріншотом витрачає ≈3,8–4 тис. токенів (наш промт ≈2 тис., зображення 1 120, відповідь ≈0,8 тис.); з Exa-перевіркою (2 запити на питання) — ще менше. На дуже складних задачах може помилятися — тоді як запасну тримайте Gemini 3.1 Flash-Lite.',
+          vision: true, speed: 'Швидка (~1–3 с)', dailyLimit: 30,
+          limitLabel: '≈ 30 питань/день',
+          tokensLabel: '≈ 3,8–4 тис. токенів (з Exa — 2 запити)'
         },
         {
           id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite',
-          note: 'Легка · 500 питань/день · запасна',
-          details: 'Попередня Flash-Lite-модель. Теж дає близько 500 питань на день, добре працює з текстом і скріншотами. Тримайте як запасну, якщо 3.5 Flash-Lite вичерпала ліміт.',
-          vision: true, speed: 'Швидка (~1–3 с)', dailyLimit: 500,
-          limitLabel: '≈ 500 питань/день'
+          note: 'Легка · ≈30 питань/день · запасна',
+          details: 'Попередня Flash-Lite-модель. Консервативна оцінка — ≈30 питань/день: безкоштовні квоти Google залежать від проєкту й можуть бути дуже різними. Типове питання Solver ≈3,8–4 тис. токенів, а Exa-перевірка додає другий запит. Добре працює з текстом і скріншотами; тримайте як запасну, якщо 3.5 Flash-Lite вичерпала ліміт.',
+          vision: true, speed: 'Швидка (~1–3 с)', dailyLimit: 30,
+          limitLabel: '≈ 30 питань/день',
+          tokensLabel: '≈ 3,8–4 тис. токенів (з Exa — 2 запити)'
         }
       ]
     },
@@ -783,21 +785,23 @@
       label: 'Ключ Groq',
       keyUrl: 'https://console.groq.com/keys',
       resetTz: 'UTC',
-      quotaNote: 'Ліміт безкоштовного плану Groq спільний для всіх ключів одного акаунта: ≈10 питань/хв, ≈100/день на модель, 8 000 токенів/хв.',
+      quotaNote: 'Ліміт безкоштовного плану Groq спільний для всієї організації (не на ключ): 10 запитів/хв, 100/день, 8 000 токенів/хв і 200 000 токенів/день на модель. Qwen: фото 2 048 токенів + промт/відповідь ≈4,8 тис. → ≈40 питань/день (1–2/хв); GPT-OSS 120B (лише текст) ≈60/день.',
       models: [
         {
           id: 'qwen/qwen3.8-27b', label: 'Qwen 3.8 27B',
-          note: 'Бачить скріншоти · дуже швидка',
-          details: 'Мультимодальна модель Alibaba (27B) на серверах Groq. Єдина безкоштовна модель Groq, яка читає зображення, тому для скріншотів підходить саме вона. Відповідає дуже швидко (зазвичай 1–3 с), добре дає раду з математикою й текстом середньої складності. Безкоштовний план: ≈100 питань/день і 8 000 токенів/хв — одне фото «зʼїдає» близько 2 000 токенів, тож при частих питаннях можливий короткий тайм-аут.',
-          vision: true, speed: 'Дуже швидка (~1–3 с)', dailyLimit: 100,
-          limitLabel: '≈ 100 питань/день'
+          note: 'Бачить скріншоти · ≈40 питань/день',
+          details: 'Мультимодальна модель Alibaba (27B) на серверах Groq. Єдина безкоштовна модель Groq, яка читає зображення, тому для скріншотів підходить саме вона. Відповідає дуже швидко (зазвичай 1–3 с). Безкоштовний план Groq (грудень 2026): 10 запитів/хв, 100/день, 8 000 токенів/хв і 200 000 токенів/день на модель (спільні для всієї організації). Одне фото = 2 048 токенів; разом із нашим промтом (≈2 тис.) і відповіддю (≈0,8 тис.) типове питання коштує ≈4,8 тис. токенів → реально ≈40 питань/день (1–2 запитання/хв через 8K TPM). З Exa-перевіркою — ≈20/день.',
+          vision: true, speed: 'Дуже швидка (~1–3 с)', dailyLimit: 40,
+          limitLabel: '≈ 40 питань/день (200K токенів)',
+          tokensLabel: '≈ 4,8 тис. токенів (фото 2 048 + промт/відповідь)'
         },
         {
           id: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B',
-          note: 'Текстовий · сильний у логіці',
-          details: 'Відкрита модель OpenAI (120B) із режимом міркування. Не бачить зображень, тому підходить для текстового режиму й «Перевір себе»: добре розв\'язує математику, логіку й задачі з текстом. Швидка. Безкоштовний план: ≈100 питань/день.',
-          vision: false, speed: 'Швидка (~1–2 с)', dailyLimit: 100,
-          limitLabel: '≈ 100 питань/день'
+          note: 'Текстовий · ≈60 текстових питань/день',
+          details: 'Відкрита модель OpenAI (120B) із режимом міркування. Не бачить зображень, тому для скріншотів не використовується (лише текстові запити). Безкоштовний план Groq: 10 запитів/хв, 100/день, 8 000 токенів/хв, 200 000 токенів/день на модель. Текстове питання з нашим промтом і відповіддю ≈3 тис. токенів → реально ≈60 текстових питань/день (2–3/хв).',
+          vision: false, speed: 'Швидка (~1–2 с)', dailyLimit: 60,
+          limitLabel: '≈ 60 текстових питань/день',
+          tokensLabel: '≈ 3 тис. токенів (лише текст)'
         }
       ]
     },
@@ -807,21 +811,23 @@
       label: 'Ключ OpenRouter',
       keyUrl: 'https://openrouter.ai/keys',
       resetTz: 'UTC',
-      quotaNote: 'Усі безкоштовні моделі OpenRouter ділять один денний ліміт на акаунт. Залишок можна перевірити тут у застосунку — OpenRouter повертає його через API.',
+      quotaNote: 'Усі :free моделі OpenRouter ділять один ліміт на акаунт: 20 запитів/хв, 50/день (1000/день після $10 кредитів). Токен-ліміту немає, але одне питання з Exa-перевіркою = 2 запити. Залишок можна перевірити тут у налаштуваннях.',
       models: [
         {
           id: 'openrouter/free', label: 'OpenRouter Free Router',
-          note: 'Основна · автовибір безкоштовної моделі',
-          details: 'Службовий маршрутизатор OpenRouter: сам обирає безкоштовну модель під ваше питання (ураховує, чи є зображення). Зручно, коли не хочете думати про вибір, але якість відповіді менш передбачувана, ніж у конкретної моделі. Спільний ліміт 50/день.',
-          vision: true, speed: 'Залежить від моделі', dailyLimit: 50,
-          limitLabel: '≈ 50 питань/день (1000 після $10 на балансі)'
+          note: 'Основна · ≈25–50 питань/день',
+          details: 'Службовий маршрутизатор OpenRouter: сам обирає безкоштовну модель під ваше питання (ураховує, чи є зображення). Зручно, коли не хочете думати про вибір, але якість відповіді менш передбачувана, ніж у конкретної моделі. Усі :free моделі мають спільний ліміт 20 запитів/хв і 50 запитів/день (1000/день після $10 куплених кредитів); токен-ліміту немає. Типове питання Solver ≈3–4,5 тис. токенів залежно від моделі; Exa-перевірка робить другий запит, тому ≈25 питань/день із Exa (до 50 без неї).',
+          vision: true, speed: 'Залежить від моделі', dailyLimit: 25,
+          limitLabel: '≈ 25–50 питань/день (1000 після $10)',
+          tokensLabel: '≈ 3–4,5 тис. токенів; Exa = 2 запити'
         },
         {
           id: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL (free)',
-          note: 'Безкоштовна vision · думає довго · може помилятися',
-          details: 'Велика мультимодальна модель NVIDIA Nemotron 3.5 Super VL (120B, 12B активних). Добре розуміє скріншоти, документи й таблиці, має контекст до 1 млн токенів і сильне міркування. Але на практиці вона повільна (приблизно 10–25 секунд на відповідь, на складних скріншотах довше) і схильна помилятися там, де Gemini відповідає правильно, — не найкращий вибір для тестів. Входить у той самий спільний ліміт 50 питань/день. Беріть лише якщо інші моделі недоступні.',
-          vision: true, speed: 'Повільна (~10–25 с)', dailyLimit: 50,
-          limitLabel: '≈ 50 питань/день (1000 після $10 на балансі)'
+          note: 'Безкоштовна vision · думає довго · ≈25–50 питань/день',
+          details: 'Велика мультимодальна модель NVIDIA Nemotron 3.5 Super VL (120B, 12B активних). Добре розуміє скріншоти, документи й таблиці, має контекст до 1 млн токенів і сильне міркування. Але на практиці вона повільна (приблизно 10–25 секунд на відповідь, на складних скріншотах довше) і схильна помилятися там, де Gemini відповідає правильно, — не найкращий вибір для тестів. Входить у той самий спільний ліміт OpenRouter: 20 запитів/хв, 50/день (1000/день після $10 кредитів); без Exa ≈50 питань/день, з Exa (2 запити) ≈25/день. Беріть лише якщо інші моделі недоступні.',
+          vision: true, speed: 'Повільна (~10–25 с)', dailyLimit: 25,
+          limitLabel: '≈ 25–50 питань/день (1000 після $10)',
+          tokensLabel: '≈ 3–4,5 тис. токенів; Exa = 2 запити'
         }
       ]
     }
@@ -1395,12 +1401,19 @@
     var keys = providerKeys('openrouter');
     if (!keys.length) return Promise.resolve(null);
     return Promise.all(keys.map(fetchOpenRouterQuotaForKey)).then(function (list) {
-      var used = 0, limit = 0, remaining = 0, any = false;
+      // Same account counters (e.g. several keys of one OpenRouter account)
+      // must not be summed: dedupe identical snapshots first.
+      var seen = {};
+      var used = 0, limit = 0, remaining = 0, accounts = 0;
       list.forEach(function (q) {
-        if (q) { used += q.used; limit += q.limit; remaining += q.remaining; any = true; }
+        if (!q) return;
+        var sig = q.used + '|' + q.limit + '|' + q.remaining;
+        if (seen[sig]) return;
+        seen[sig] = 1;
+        used += q.used; limit += q.limit; remaining += q.remaining; accounts++;
       });
-      if (!any || limit <= 0) return null;
-      var obj = { used: used, limit: limit, remaining: remaining, keys: keys.length, at: Date.now() };
+      if (!accounts || limit <= 0) return null;
+      var obj = { used: used, limit: limit, remaining: remaining, accounts: accounts, keys: keys.length, at: Date.now() };
       try { localStorage.setItem('solver_or_quota', JSON.stringify(obj)); } catch (e) {}
       return obj;
     });
@@ -2787,21 +2800,26 @@
     }
   }
 
+  function pluralRequests(n) {
+    n = Math.abs(parseInt(n, 10) || 0);
+    var m10 = n % 10, m100 = n % 100;
+    if (m10 === 1 && m100 !== 11) return 'запит';
+    if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return 'запити';
+    return 'запитів';
+  }
+
   function refreshLimitsPanel(panel, prov, cfg, isCustom) {
     var sec = panel.querySelector('#solver-limits-sec');
     var card = panel.querySelector('#solver-limits');
     if (!sec || !card) return;
-    if (isCustom) {
-      sec.style.display = 'none';
-      card.style.display = 'none';
-      return;
-    }
     sec.style.display = 'flex';
     card.style.display = 'block';
-    var m = presetModel(prov, cfg.model);
+    var m = isCustom ? null : presetModel(prov, cfg.model);
     var modelEl = panel.querySelector('#solver-limit-model');
     var capEl = panel.querySelector('#solver-limit-cap');
+    var tokensEl = panel.querySelector('#solver-limit-tokens');
     var todayEl = panel.querySelector('#solver-limit-today');
+    var sharedEl = panel.querySelector('#solver-limit-shared');
     var liveRow = panel.querySelector('#solver-limit-live-row');
     var liveEl = panel.querySelector('#solver-limit-live');
     var pauseEl = panel.querySelector('#solver-limit-pause');
@@ -2810,19 +2828,33 @@
     var refreshBtn = panel.querySelector('#solver-limit-refresh');
     var preset = PRESETS[prov] || {};
     var keys = providerKeys(prov);
-    if (modelEl) modelEl.textContent = m ? m.label : (cfg.model || '—');
-    if (capEl) capEl.textContent = m ? modelLimitText(m) + (keys.length > 1 ? ' · ключів: ' + keys.length : '') : 'Залежить від провайдера';
+    if (modelEl) modelEl.textContent = isCustom ? (cfg.model || 'Ваш провайдер') : (m ? m.label : (cfg.model || '—'));
+    if (capEl) capEl.textContent = isCustom ? 'Залежить від провайдера' : (m ? modelLimitText(m) : 'Залежить від провайдера');
+    if (tokensEl) tokensEl.textContent = isCustom ? '≈ 3–5 тис. токенів зі скріншотом' : (m && m.tokensLabel ? m.tokensLabel : '—');
     var used = usageToday(prov, cfg.model);
-    var keyMultiplier = Math.max(1, keys.length);
-    var left = m && m.dailyLimit > 0 ? Math.max(0, m.dailyLimit * keyMultiplier - used) : -1;
-    if (todayEl) todayEl.textContent = used + ' зап.' + (left >= 0 ? ' · залишилось ≈ ' + left : '');
+    // Never multiply the provider estimate by the number of keys: limits are
+    // usually shared by the whole account/project, not granted per key.
+    var left = !isCustom && m && m.dailyLimit > 0 ? Math.max(0, m.dailyLimit - used) : -1;
+    if (todayEl) todayEl.textContent = used + ' ' + pluralRequests(used) + (left >= 0 ? ' · залишилось ≈ ' + left : '');
+    if (sharedEl) {
+      if (isCustom) {
+        sharedEl.textContent = 'Solver не знає лімітів довільного провайдера — дивіться їх у його кабінеті.';
+        sharedEl.style.display = 'block';
+      } else if (m && m.dailyLimit > 0) {
+        sharedEl.textContent = 'Оцінка ≈ ' + m.dailyLimit + ' на день на один акаунт або проєкт; ліміти провайдера зазвичай спільні для всіх ключів. Лічильник — лише запити з цього пристрою.';
+        sharedEl.style.display = 'block';
+      } else {
+        sharedEl.textContent = '';
+        sharedEl.style.display = 'none';
+      }
+    }
     if (liveRow && liveEl) {
       if (prov === 'openrouter') {
         var q = getStoredOrQuota();
         if (q) {
           liveRow.style.display = 'flex';
-          liveEl.textContent = q.remaining + ' із ' + q.limit +
-            (q.keys > 1 ? ' (на ' + q.keys + ' ключі)' : '') +
+          liveEl.textContent = q.remaining + ' із ' + q.limit + ' безкоштовних запитів' +
+            (keys.length > 1 ? ' (ключів: ' + keys.length + '; ліміт спільний на акаунт)' : '') +
             ' · о ' + clockText(q.at) + ' за київським часом';
           liveEl.style.color = q.remaining > 0 ? '#4BD3A2' : '#F0B45C';
         } else {
@@ -2852,7 +2884,7 @@
       }
     }
     if (resetEl) resetEl.textContent = resetText(prov);
-    if (noteEl) noteEl.textContent = preset.quotaNote || '';
+    if (noteEl) noteEl.textContent = isCustom ? '' : (preset.quotaNote || '');
     if (refreshBtn) {
       refreshBtn.style.display = prov === 'openrouter' ? 'flex' : 'none';
       refreshBtn.textContent = 'Оновити залишок OpenRouter';
@@ -3093,6 +3125,8 @@
   function setPanelOpen(panel, open) {
     if (!panel) return;
     panel.style.display = open ? 'block' : 'none';
+    var rootEl = document.documentElement;
+    if (rootEl) rootEl.setAttribute('data-solver-panel', open ? '1' : '0');
     if (open) {
       hideAnswerCard();
       var keyInp = panel.querySelector('#solver-or-key-input');
@@ -3400,223 +3434,222 @@
       document.head.appendChild(style);
     }
     style.textContent =
-      '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-answer-card,#solver-toast,#solver-blocked-notice{--sv-bg:#090B12;--sv-card:#15192B;--sv-card2:#111421;--sv-soft:#1C2137;--sv-soft2:#262C48;--sv-stroke:#252B45;--sv-stroke2:#343B5D;--sv-ink:#F4F6FD;--sv-body:#C8CDE4;--sv-muted:#9CA4C8;--sv-faint:#838CB2;--sv-accent:#A4ABFF;--sv-accent2:#C2A7FF;--sv-accent-fill:#5A5FEA;--sv-accent-deep:#C7CCFF;--sv-accent-soft:#1D2244;--sv-accent-soft2:#262C5C;--sv-success:#4BD3A2;--sv-success-soft:#102C24;--sv-warning:#F0B45C;--sv-warning-soft:#2E2515;--sv-danger:#F28D95;--sv-danger-soft:#341B22;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;-webkit-tap-highlight-color:transparent;box-sizing:border-box;}' +
+      '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-answer-card,#solver-toast,#solver-blocked-notice{--sv-bg:#090B12;--sv-card:#15192B;--sv-card2:#111421;--sv-soft:#1C2137;--sv-soft2:#262C48;--sv-stroke:#252B45;--sv-stroke2:#343B5D;--sv-input-bg:#0C101C;--sv-ink:#F4F6FD;--sv-body:#C8CDE4;--sv-muted:#9CA4C8;--sv-faint:#838CB2;--sv-accent:#A4ABFF;--sv-accent2:#C2A7FF;--sv-accent-fill:#5A5FEA;--sv-accent-deep:#C7CCFF;--sv-accent-soft:#1D2244;--sv-accent-soft2:#262C5C;--sv-success:#4BD3A2;--sv-success-soft:#102C24;--sv-warning:#F0B45C;--sv-warning-soft:#2E2515;--sv-danger:#F28D95;--sv-danger-soft:#341B22;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;-webkit-tap-highlight-color:transparent;box-sizing:border-box;}' +
       '#solver-settings-panel *,#solver-star-btn *,#solver-gear-btn *,#solver-answer-card *,#solver-toast *,#solver-blocked-notice *{box-sizing:border-box;}' +
-      /* floating button: Solver 2.2.0 logo — charcoal squircle, white star */
-      '#solver-star-btn{position:fixed;right:16px;bottom:calc(24px + env(safe-area-inset-bottom));width:60px;height:60px;padding:0;margin:0;border-radius:19px;border:1px solid #3A3A46;background:linear-gradient(155deg,#2B2B34 0%,#0A0A0F 100%);color:#fff;display:flex;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;overflow:hidden;box-shadow:0 14px 30px rgba(0,0,0,.42),0 3px 8px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.10);touch-action:none;user-select:none;-webkit-user-select:none;transition:transform .18s cubic-bezier(.3,1.4,.4,1),opacity .26s ease,background .2s ease,box-shadow .2s ease,border-color .2s ease;}' +
+      /* floating button: light Solver logo squircle */
+      '#solver-star-btn{position:fixed;right:16px;bottom:calc(24px + env(safe-area-inset-bottom));width:60px;height:60px;padding:0;margin:0;border-radius:18px;border:1px solid #3A3A46;background:linear-gradient(155deg,#2B2B34 0%,#0A0A0F 100%);color:#fff;display:flex;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;overflow:hidden;box-shadow:0 14px 30px rgba(0,0,0,.42),0 3px 8px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.10);touch-action:none;user-select:none;-webkit-user-select:none;transition:transform .18s cubic-bezier(.3,1.4,.4,1),opacity .26s ease,background .2s ease,box-shadow .2s ease,border-color .2s ease;}' +
       '#solver-star-btn:active{transform:scale(.94);}' +
-      '#solver-star-btn .solver-mark{width:34px;height:34px;border-radius:0;flex:0 0 34px;display:flex;align-items:center;justify-content:center;color:#fff;background:none;box-shadow:none;transition:opacity .18s ease,transform .18s ease;}' +
-      '#solver-star-btn .solver-mark svg{width:27px;height:27px;display:block;}' +
-      '#solver-star-btn .solver-spinner{display:none;position:absolute;top:5px;right:5px;bottom:5px;left:5px;border-radius:14px;border:1.5px solid rgba(164,171,255,.20);border-top-color:#A4ABFF;border-right-color:rgba(164,171,255,.55);animation:solverSpin .8s linear infinite;pointer-events:none;}' +
+      '#solver-star-btn .solver-mark{position:relative;z-index:1;width:34px;height:34px;border-radius:0;flex:0 0 34px;display:flex;align-items:center;justify-content:center;color:#fff;background:none;box-shadow:none;transition:opacity .18s ease,transform .18s ease;}' +
+      '#solver-star-btn .solver-mark svg{width:27px;height:27px;display:block;filter:drop-shadow(0 1px 2px rgba(0,0,0,.25));}' +
+      '#solver-star-btn .solver-spinner{display:none;position:absolute;top:5px;right:5px;bottom:5px;left:5px;border-radius:13px;border:1.5px solid rgba(255,255,255,.22);border-top-color:#fff;border-right-color:rgba(255,255,255,.62);animation:solverSpin .8s linear infinite;pointer-events:none;z-index:1;}' +
       '#solver-star-btn.solver-busy .solver-mark{opacity:.38;transform:scale(.86);}' +
       '#solver-star-btn.solver-busy .solver-spinner{display:block;}' +
       '#solver-star-btn.solver-busy{animation:solverPulse 1.3s ease-in-out infinite;}' +
-      '#solver-star-btn::after{content:"";position:absolute;top:4px;right:4px;bottom:4px;left:4px;border-radius:15px;border:1.5px solid rgba(255,255,255,.9);opacity:0;pointer-events:none;}' +
+      '#solver-star-btn::before{content:"";position:absolute;top:3px;right:3px;bottom:3px;left:3px;border-radius:14px;pointer-events:none;opacity:0;z-index:0;}' +
+      '#solver-star-btn::after{content:"";position:absolute;top:4px;right:4px;bottom:4px;left:4px;border-radius:14px;border:1.5px solid rgba(255,255,255,.92);opacity:0;pointer-events:none;z-index:2;}' +
       '#solver-star-btn.solver-copy-flash::after{animation:solverCopyFlash .52s ease-out;}' +
-      '[data-solver-glass="1"] #solver-star-btn{border:1px solid transparent;background:radial-gradient(90% 70% at 16% 8%,rgba(255,255,255,.16),transparent 46%) padding-box,radial-gradient(80% 70% at 86% 94%,rgba(255,255,255,.06),transparent 50%) padding-box,linear-gradient(155deg,rgba(43,43,46,.62) 0%,rgba(21,21,23,.70) 100%) padding-box,linear-gradient(135deg,rgba(255,255,255,.78) 0%,rgba(255,255,255,.20) 50%,rgba(255,255,255,.52) 100%) border-box;-webkit-backdrop-filter:blur(22px) saturate(1.12);backdrop-filter:blur(22px) saturate(1.12);box-shadow:0 0 0 1px rgba(0,0,0,.55),0 14px 30px rgba(0,0,0,.34),0 3px 8px rgba(0,0,0,.20),inset 0 1px 0 rgba(255,255,255,.22);}' +
+      /* noticeable neutral liquid glass: clear blur + clean light rim + inner glints */
+      '[data-solver-glass="1"] #solver-star-btn{border:1px solid rgba(255,255,255,.62);background:radial-gradient(75% 65% at 16% 8%,rgba(255,255,255,.24),transparent 46%) padding-box,radial-gradient(65% 60% at 86% 94%,rgba(255,255,255,.10),transparent 55%) padding-box,linear-gradient(155deg,rgba(44,44,50,.44) 0%,rgba(18,18,22,.58) 100%) padding-box;-webkit-backdrop-filter:blur(16px) brightness(.64) saturate(.94);backdrop-filter:blur(16px) brightness(.64) saturate(.94);box-shadow:0 0 0 1px rgba(0,0,0,.52),0 14px 30px rgba(0,0,0,.30),0 3px 8px rgba(0,0,0,.16),inset 0 1px 1px rgba(255,255,255,.62),inset 1px 0 1px rgba(255,255,255,.34),inset 0 -1px 1px rgba(255,255,255,.18);}' +
+      '[data-solver-glass="1"] #solver-star-btn::before{opacity:1;background:radial-gradient(60% 42% at 22% 12%,rgba(255,255,255,.42),transparent 62%),radial-gradient(46% 36% at 82% 88%,rgba(255,255,255,.18),transparent 70%);box-shadow:inset 0 0 0 1px rgba(255,255,255,.14);}' +
       '#solver-star-btn.solver-ghost{box-shadow:none;}' +
-      '[data-solver-glass="1"] #solver-star-btn.solver-ghost{box-shadow:0 0 0 1px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.18);}' +
-      /* gear */
-      '#solver-gear-btn{position:fixed;right:24px;bottom:calc(96px + env(safe-area-inset-bottom));width:42px;height:42px;padding:0;margin:0;border-radius:50%;border:1px solid #343B5D;background:linear-gradient(160deg,#1C2137,#111421);color:#C8CDE4;display:flex;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;box-shadow:0 8px 20px rgba(0,0,0,.34),inset 0 1px 0 rgba(255,255,255,.08);touch-action:manipulation;transition:transform .16s ease,background .16s,color .16s,border-color .16s,opacity .26s ease;}' +
-      '#solver-gear-btn svg{width:18px;height:18px;display:block;}' +
+      '[data-solver-glass="1"] #solver-star-btn.solver-ghost{box-shadow:0 0 0 1px rgba(0,0,0,.44),inset 0 1px 1px rgba(255,255,255,.25);}' +
+      /* compact gear */
+      '#solver-gear-btn{position:fixed;right:26px;bottom:calc(96px + env(safe-area-inset-bottom));width:40px;height:40px;padding:0;margin:0;border-radius:50%;border:1px solid #343B5D;background:linear-gradient(160deg,#1C2137,#111421);color:#C8CDE4;display:flex;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;box-shadow:0 8px 20px rgba(0,0,0,.34),inset 0 1px 0 rgba(255,255,255,.08);touch-action:manipulation;transition:transform .16s ease,background .16s,color .16s,border-color .16s,opacity .26s ease;}' +
+      '#solver-gear-btn svg{width:17px;height:17px;display:block;}' +
       '#solver-gear-btn:active{transform:scale(.92);}' +
       '#solver-gear-btn.solver-gear-active{border-color:rgba(164,171,255,.62);color:#fff;background:linear-gradient(160deg,#262C5C,#1D2244);box-shadow:0 8px 22px rgba(0,0,0,.36),0 0 0 3px rgba(139,92,246,.16),inset 0 1px 0 rgba(255,255,255,.12);}' +
-      '[data-solver-glass="1"] #solver-gear-btn{border:1px solid transparent;background:radial-gradient(90% 70% at 18% 8%,rgba(255,255,255,.12),transparent 48%) padding-box,linear-gradient(160deg,rgba(43,43,46,.62) 0%,rgba(21,21,23,.72) 100%) padding-box,linear-gradient(135deg,rgba(255,255,255,.60) 0%,rgba(255,255,255,.14) 52%,rgba(255,255,255,.40) 100%) border-box;-webkit-backdrop-filter:blur(18px) saturate(1.12);backdrop-filter:blur(18px) saturate(1.12);color:#F4F4F6;box-shadow:0 0 0 1px rgba(0,0,0,.50),0 8px 20px rgba(0,0,0,.30),inset 0 1px 0 rgba(255,255,255,.20);}' +
-      '[data-solver-glass="1"] #solver-gear-btn.solver-gear-active{border-color:rgba(164,171,255,.70);background:linear-gradient(160deg,rgba(38,44,92,.86),rgba(29,34,68,.92));box-shadow:0 8px 22px rgba(0,0,0,.36),0 0 0 3px rgba(139,92,246,.18),inset 0 1px 0 rgba(255,255,255,.16);}' +
-      /* answer card: one clean rounded card, no caption/nested frame */
-      '#solver-answer-card{--sv-card-rim:rgba(164,171,255,.34);--sv-glass-rim-a:rgba(255,255,255,.62);--sv-glass-rim-m:rgba(255,255,255,.16);--sv-glass-rim-b:rgba(216,216,220,.42);--sv-card-main:#C7CCFF;--sv-glass-main:#FAFAFB;--sv-card-brand:#A4ABFF;--sv-glass-brand:#F4F4F6;position:fixed;top:calc(10px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);width:auto;min-width:136px;max-width:min(300px,calc(100vw - 24px));max-height:calc(100vh - 28px - env(safe-area-inset-top));max-height:calc(100dvh - 28px - env(safe-area-inset-top));overflow-y:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding:8px 14px 10px;border-radius:18px;background:linear-gradient(180deg,#15192B 0%,#111421 100%);border:1px solid var(--sv-card-rim);color:#F4F6FD;box-shadow:0 18px 42px rgba(0,0,0,.48),0 4px 12px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.07);z-index:2147483647;animation:solverCardIn .22s cubic-bezier(.2,.9,.25,1.08);pointer-events:auto;-webkit-user-select:none;user-select:none;}' +
+      '[data-solver-glass="1"] #solver-gear-btn{border:1px solid rgba(255,255,255,.58);background:radial-gradient(80% 60% at 20% 6%,rgba(255,255,255,.24),transparent 52%) padding-box,linear-gradient(160deg,rgba(44,44,50,.44) 0%,rgba(18,18,22,.58) 100%) padding-box;-webkit-backdrop-filter:blur(14px) brightness(.64) saturate(.94);backdrop-filter:blur(14px) brightness(.64) saturate(.94);color:#FAFAFB;box-shadow:0 0 0 1px rgba(0,0,0,.50),0 8px 20px rgba(0,0,0,.28),inset 0 1px 1px rgba(255,255,255,.58),inset 1px 0 1px rgba(255,255,255,.30),inset 0 -1px 1px rgba(255,255,255,.16);}' +
+      '[data-solver-glass="1"] #solver-gear-btn.solver-gear-active{border-color:rgba(202,206,255,.82);background:radial-gradient(80% 60% at 20% 6%,rgba(255,255,255,.20),transparent 52%) padding-box,linear-gradient(160deg,rgba(60,66,130,.66),rgba(28,33,76,.78)) padding-box;box-shadow:0 0 0 1px rgba(0,0,0,.45),0 8px 22px rgba(0,0,0,.34),0 0 0 3px rgba(139,92,246,.16),inset 0 1px 1px rgba(255,255,255,.46),inset 1px 0 1px rgba(255,255,255,.24);}' +
+      /* answer card */
+      '#solver-answer-card{--sv-card-rim:rgba(164,171,255,.36);--sv-glass-rim-a:rgba(255,255,255,.96);--sv-glass-rim-m:rgba(255,255,255,.28);--sv-glass-rim-b:rgba(255,255,255,.68);--sv-card-main:#C7CCFF;--sv-card-brand:#A4ABFF;--sv-glass-brand:#FAFAFB;--sv-glass-edge:rgba(255,255,255,.62);position:fixed;top:calc(10px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);width:auto;min-width:126px;max-width:min(288px,calc(100vw - 22px));max-height:calc(100vh - 28px - env(safe-area-inset-top));max-height:calc(100dvh - 28px - env(safe-area-inset-top));overflow-y:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding:7px 12px 9px;border-radius:16px;background:linear-gradient(180deg,#1A1E32 0%,#121523 100%);border:1px solid var(--sv-card-rim);color:var(--sv-ink);box-shadow:0 18px 42px rgba(0,0,0,.48),0 4px 12px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.07);z-index:2147483647;animation:solverCardIn .22s cubic-bezier(.2,.9,.25,1.08);pointer-events:auto;-webkit-user-select:none;user-select:none;}' +
       '#solver-answer-card::-webkit-scrollbar{display:none;}' +
-      '#solver-answer-card.is-error{--sv-card-rim:rgba(242,141,149,.55);--sv-glass-rim-a:rgba(242,141,149,.72);--sv-glass-rim-m:rgba(242,141,149,.20);--sv-glass-rim-b:rgba(242,141,149,.48);--sv-card-brand:#F28D95;--sv-glass-brand:#F28D95;}' +
-      '#solver-answer-card.is-verified{--sv-card-rim:rgba(75,211,162,.42);--sv-glass-rim-a:rgba(75,211,162,.68);--sv-glass-rim-m:rgba(75,211,162,.24);--sv-glass-rim-b:rgba(75,211,162,.46);--sv-card-brand:#4BD3A2;--sv-glass-brand:#4BD3A2;}' +
+      '#solver-answer-card.is-error{--sv-card-rim:rgba(242,141,149,.58);--sv-glass-rim-a:rgba(255,188,194,.96);--sv-glass-rim-m:rgba(242,141,149,.26);--sv-glass-rim-b:rgba(255,208,212,.66);--sv-card-brand:#F28D95;--sv-glass-brand:#FFB1B8;--sv-glass-edge:rgba(255,188,194,.74);}' +
+      '#solver-answer-card.is-verified{--sv-card-rim:rgba(75,211,162,.44);--sv-glass-rim-a:rgba(178,246,222,.96);--sv-glass-rim-m:rgba(75,211,162,.28);--sv-glass-rim-b:rgba(184,244,222,.68);--sv-card-brand:#4BD3A2;--sv-glass-brand:#9BEFD0;--sv-glass-edge:rgba(178,246,222,.68);}' +
       '#solver-answer-card.is-text{--sv-card-main:#F4F6FD;}' +
-      '[data-solver-glass="1"] #solver-answer-card{border:1px solid transparent;background:radial-gradient(120% 90% at 8% 0%,rgba(255,255,255,.12),transparent 42%) padding-box,radial-gradient(100% 80% at 92% 100%,rgba(255,255,255,.05),transparent 50%) padding-box,linear-gradient(180deg,rgba(31,31,34,.78) 0%,rgba(17,17,19,.84) 100%) padding-box,linear-gradient(135deg,var(--sv-glass-rim-a) 0%,var(--sv-glass-rim-m) 52%,var(--sv-glass-rim-b) 100%) border-box;-webkit-backdrop-filter:blur(26px) saturate(1.12);backdrop-filter:blur(26px) saturate(1.12);box-shadow:0 0 0 1px rgba(0,0,0,.58),0 18px 44px rgba(0,0,0,.40),0 4px 12px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.30);color:#FAFAFB;--sv-card-main:#FAFAFB;}' +
-      '.solver-card-top{display:flex;align-items:center;gap:4px;min-height:28px;}' +
-      '.solver-card-brand{width:13px;height:13px;flex:0 0 13px;display:flex;align-items:center;justify-content:center;color:var(--sv-card-brand);}' +
-      '.solver-card-brand svg{width:13px;height:13px;display:block;}' +
+      '[data-solver-glass="1"] #solver-answer-card{border:1px solid var(--sv-glass-edge);background:radial-gradient(90% 65% at 8% 0%,rgba(255,255,255,.25),transparent 44%) padding-box,radial-gradient(70% 55% at 94% 100%,rgba(255,255,255,.09),transparent 52%) padding-box,linear-gradient(180deg,rgba(44,44,49,.42) 0%,rgba(18,18,22,.56) 100%) padding-box;-webkit-backdrop-filter:blur(18px) brightness(.64) saturate(.94);backdrop-filter:blur(18px) brightness(.64) saturate(.94);box-shadow:0 0 0 1px rgba(0,0,0,.58),0 18px 42px rgba(0,0,0,.34),0 4px 12px rgba(0,0,0,.18),inset 0 1px 1px rgba(255,255,255,.52),inset 1px 0 1px rgba(255,255,255,.30),inset 0 -1px 1px rgba(255,255,255,.16);color:#FAFAFB;--sv-card-main:#FAFAFB;}' +
+      '.solver-card-top{display:flex;align-items:center;gap:4px;min-height:26px;}' +
+      '.solver-card-brand{width:12px;height:12px;flex:0 0 12px;display:flex;align-items:center;justify-content:center;color:var(--sv-card-brand);}' +
+      '.solver-card-brand svg{width:12px;height:12px;display:block;}' +
       '.solver-card-sp{flex:1;min-width:4px;}' +
-      '.solver-card-act{width:28px;height:28px;margin:0;padding:0;border-radius:50%;border:1px solid #252B45;background:#1C2137;color:#9CA4C8;display:flex;align-items:center;justify-content:center;cursor:pointer;-webkit-appearance:none;appearance:none;transition:background .15s,color .15s,transform .12s;flex:0 0 28px;touch-action:manipulation;}' +
-      '.solver-card-act svg{width:14px;height:14px;display:block;}' +
-      '.solver-card-act:active{transform:scale(.92);background:#262C48;color:#fff;}' +
-
-      '.solver-answer-main{margin-top:3px;font:800 28px/1.08 -apple-system,"SF Pro Display","SF Pro Text",system-ui,sans-serif;letter-spacing:.005em;color:var(--sv-card-main);text-align:center;overflow-wrap:anywhere;word-break:break-word;}' +
-      '#solver-answer-card.is-multi .solver-answer-main{font-size:22px;}' +
-      '#solver-answer-card.is-long .solver-answer-main{font-size:20px;}' +
-      '#solver-answer-card.is-text .solver-answer-main{font:700 15px/1.32 -apple-system,"SF Pro Text",system-ui,sans-serif;color:var(--sv-card-main);text-align:left;display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden;}' +
-      '#solver-answer-card.is-error .solver-answer-main{font:600 14px/1.38 -apple-system,"SF Pro Text",system-ui,sans-serif;color:var(--sv-card-main);text-align:left;-webkit-line-clamp:8;}' +
-      '.solver-answer-body{margin-top:4px;font:600 12.5px/1.3 -apple-system,"SF Pro Text",system-ui,sans-serif;color:#C8CDE4;text-align:center;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}' +
-      '.solver-answer-explain{margin-top:6px;font:400 11px/1.4 -apple-system,"SF Pro Text",system-ui,sans-serif;color:#9CA4C8;text-align:left;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;}' +
-      '.solver-answer-verify{margin-top:8px;padding:6px 10px;border-radius:10px;border:1px solid rgba(75,211,162,.42);background:rgba(16,44,36,.72);color:#4BD3A2;font:600 11.5px/1.25 -apple-system,"SF Pro Text",system-ui,sans-serif;text-align:center;}' +
-      '[data-solver-glass="1"] #solver-answer-card .solver-card-brand{color:var(--sv-glass-brand);}' +
-      '[data-solver-glass="1"] #solver-answer-card .solver-answer-body{color:#E2E2E5;}' +
-      '[data-solver-glass="1"] #solver-answer-card .solver-answer-explain{color:#CCCCD1;}' +
-      '[data-solver-glass="1"] #solver-answer-card .solver-card-act{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.24);color:#E2E2E5;}' +
-      '[data-solver-glass="1"] #solver-answer-card .solver-card-act:active{background:rgba(255,255,255,.20);color:#fff;}' +
-      '#solver-answer-card .solver-card-act.is-done{color:#4BD3A2;border-color:rgba(75,211,162,.46);}' +
-      '[data-solver-glass="1"] #solver-answer-card .solver-answer-verify{border-color:rgba(75,211,162,.48);background:rgba(16,44,36,.55);color:#6FD3A0;}' +
-      '[data-solver-ghost="1"] #solver-answer-card{opacity:.94;}' +
-      /* settings panel */
-      '#solver-settings-panel{position:fixed;right:10px;left:auto;bottom:calc(148px + env(safe-area-inset-bottom));width:min(372px,calc(100vw - 20px));max-height:calc(100vh - 168px - env(safe-area-inset-bottom));max-height:calc(100dvh - 168px - env(safe-area-inset-bottom));overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;touch-action:pan-y;scrollbar-width:none;color:var(--sv-ink);border-radius:26px;padding:0 14px 14px;z-index:2147483647;background:linear-gradient(180deg,#141829 0%,#0D101C 100%);border:1px solid #343B5D;box-shadow:0 28px 68px rgba(0,0,0,.58),0 6px 18px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.07);animation:solverPanelIn .28s cubic-bezier(.2,.9,.25,1.08);}' +
-      '[data-solver-glass="1"] #solver-settings-panel{border:1px solid transparent;background:radial-gradient(120% 50% at 100% 0%,rgba(255,255,255,.08),transparent 55%) padding-box,radial-gradient(100% 50% at 0% 100%,rgba(255,255,255,.04),transparent 55%) padding-box,linear-gradient(168deg,rgba(24,24,27,.85) 0%,rgba(15,15,17,.90) 54%,rgba(11,11,13,.94) 100%) padding-box,linear-gradient(135deg,rgba(255,255,255,.46) 0%,rgba(255,255,255,.12) 55%,rgba(255,255,255,.28) 100%) border-box;-webkit-backdrop-filter:blur(30px) saturate(1.12);backdrop-filter:blur(30px) saturate(1.12);box-shadow:0 0 0 1px rgba(0,0,0,.55),0 28px 68px rgba(0,0,0,.46),0 6px 18px rgba(0,0,0,.26),inset 0 1px 0 rgba(255,255,255,.18);}' +
+      '.solver-card-act{width:26px;height:26px;margin:0;padding:0;border-radius:50%;border:1px solid #2B3352;background:#1C2137;color:#B8C0DC;display:flex;align-items:center;justify-content:center;cursor:pointer;-webkit-appearance:none;appearance:none;transition:background .15s,color .15s,transform .12s;flex:0 0 26px;touch-action:manipulation;}' +
+      '.solver-card-act svg{width:13px;height:13px;display:block;}' +
+      '.solver-card-act:active{transform:scale(.92);background:#2A3152;color:#fff;}' +
+      '.solver-answer-main{margin-top:2px;font:800 27px/1.06 -apple-system,"SF Pro Display","SF Pro Text",system-ui,sans-serif;letter-spacing:.005em;color:var(--sv-card-main);text-align:center;overflow-wrap:anywhere;word-break:break-word;}' +
+      '#solver-answer-card.is-multi .solver-answer-main{font-size:21px;}' +
+      '#solver-answer-card.is-long .solver-answer-main{font-size:19px;}' +
+      '#solver-answer-card.is-text .solver-answer-main{font:700 14.5px/1.3 -apple-system,"SF Pro Text",system-ui,sans-serif;color:var(--sv-card-main);text-align:left;display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden;}' +
+      '#solver-answer-card.is-error .solver-answer-main{font:600 13.5px/1.36 -apple-system,"SF Pro Text",system-ui,sans-serif;color:var(--sv-card-main);text-align:left;-webkit-line-clamp:8;}' +
+      '.solver-answer-body{margin-top:3px;font:600 12px/1.28 -apple-system,"SF Pro Text",system-ui,sans-serif;color:var(--sv-body);text-align:center;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}' +
+      '.solver-answer-explain{margin-top:5px;font:400 10.5px/1.38 -apple-system,"SF Pro Text",system-ui,sans-serif;color:var(--sv-muted);text-align:left;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;}' +
+      '.solver-answer-verify{margin-top:7px;padding:5px 8px;border-radius:9px;border:1px solid rgba(75,211,162,.42);background:rgba(16,44,36,.72);color:#4BD3A2;font:600 11px/1.24 -apple-system,"SF Pro Text",system-ui,sans-serif;text-align:center;}' +
+      '[data-solver-glass="1"] #solver-answer-card .solver-card-brand{color:var(--sv-glass-brand);text-shadow:0 1px 5px rgba(0,0,0,.35);}' +
+      '[data-solver-glass="1"] #solver-answer-card .solver-answer-main,[data-solver-glass="1"] #solver-answer-card .solver-answer-body,[data-solver-glass="1"] #solver-answer-card .solver-answer-explain{text-shadow:0 1px 6px rgba(0,0,0,.36);}' +
+      '[data-solver-glass="1"] #solver-answer-card .solver-answer-body{color:#EFEFF2;}' +
+      '[data-solver-glass="1"] #solver-answer-card .solver-answer-explain{color:#D8D8DE;}' +
+      '[data-solver-glass="1"] #solver-answer-card .solver-card-act{background:rgba(255,255,255,.16);border-color:rgba(255,255,255,.42);color:#fff;box-shadow:inset 0 1px 1px rgba(255,255,255,.30);}' +
+      '[data-solver-glass="1"] #solver-answer-card .solver-card-act:active{background:rgba(255,255,255,.26);color:#fff;}' +
+      '#solver-answer-card .solver-card-act.is-done{color:#5FE0B4;border-color:rgba(75,211,162,.58);}' +
+      '[data-solver-glass="1"] #solver-answer-card .solver-answer-verify{border-color:rgba(150,235,204,.58);background:rgba(16,44,36,.48);color:#A8F2D8;text-shadow:0 1px 4px rgba(0,0,0,.3);}' +
+      '[data-solver-ghost="1"] #solver-answer-card{opacity:.93;}' +
+      /* bottom-sheet settings: compact and thumb-friendly */
+      '#solver-settings-panel{position:fixed;left:6px;right:6px;bottom:calc(8px + env(safe-area-inset-bottom));margin:0 auto;width:auto;max-width:400px;max-height:74vh;max-height:min(74dvh,620px);overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;touch-action:pan-y;scrollbar-width:none;color:var(--sv-ink);border-radius:22px;padding:0 12px 10px;z-index:2147483647;background:linear-gradient(180deg,#161A2C 0%,#0E111D 100%);border:1px solid #2C3352;box-shadow:0 24px 60px rgba(0,0,0,.58),0 6px 18px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.06);animation:solverPanelIn .26s cubic-bezier(.2,.9,.25,1.08);}' +
+      '[data-solver-glass="1"] #solver-settings-panel{border:1px solid rgba(255,255,255,.52);background:radial-gradient(90% 45% at 88% 0%,rgba(255,255,255,.16),transparent 55%) padding-box,radial-gradient(70% 40% at 8% 100%,rgba(255,255,255,.07),transparent 60%) padding-box,linear-gradient(165deg,rgba(36,36,41,.54) 0%,rgba(18,18,22,.66) 52%,rgba(10,10,12,.80) 100%) padding-box;-webkit-backdrop-filter:blur(16px) brightness(.62) saturate(.94);backdrop-filter:blur(16px) brightness(.62) saturate(.94);box-shadow:0 0 0 1px rgba(0,0,0,.55),0 24px 60px rgba(0,0,0,.42),0 6px 18px rgba(0,0,0,.22),inset 0 1px 1px rgba(255,255,255,.50),inset 1px 0 1px rgba(255,255,255,.26),inset 0 -1px 1px rgba(255,255,255,.14);--sv-body:#F0F2F8;--sv-muted:#E2E5EF;--sv-faint:#C4CADB;--sv-stroke:rgba(255,255,255,.14);--sv-stroke2:rgba(255,255,255,.24);--sv-card:rgba(14,14,17,.36);--sv-card2:rgba(12,12,15,.26);--sv-soft:rgba(255,255,255,.10);--sv-soft2:rgba(255,255,255,.15);--sv-input-bg:rgba(10,10,12,.40);text-shadow:0 1px 2px rgba(0,0,0,.35);}' +
       '#solver-settings-panel::-webkit-scrollbar{display:none;}' +
       '#solver-settings-panel button{font-family:inherit;-webkit-appearance:none;appearance:none;}' +
       '#solver-settings-panel a{color:var(--sv-accent);text-decoration:none;font-weight:600;}' +
       '#solver-settings-panel a:active{opacity:.72;}' +
-      '.solver-head{display:flex;align-items:center;gap:10px;margin:0 -14px 10px;padding:13px 14px 11px;position:sticky;top:0;z-index:6;background:linear-gradient(180deg,#141829 0%,#111421 100%);border-bottom:1px solid #252B45;border-radius:26px 26px 0 0;}' +
-      '[data-solver-glass="1"] .solver-head{background:linear-gradient(180deg,#18181B 0%,#111113 100%);border-bottom-color:rgba(255,255,255,.10);}' +
-      '.solver-logo{width:36px;height:36px;border-radius:12px;flex:0 0 36px;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(145deg,#2B2B34,#0A0A0F);border:1px solid #3A3A46;box-shadow:0 6px 14px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.10);}' +
-      '.solver-logo svg{width:20px;height:20px;display:block;}' +
+      '.solver-head{display:flex;align-items:center;gap:8px;margin:0 -12px 5px;padding:9px 12px 8px;position:sticky;top:0;z-index:6;background:linear-gradient(180deg,#171B2D 0%,#121524 100%);border-bottom:1px solid var(--sv-stroke);border-radius:22px 22px 0 0;}' +
+      '[data-solver-glass="1"] .solver-head{background:linear-gradient(180deg,rgba(24,24,28,.97) 0%,rgba(16,16,19,.95) 100%);-webkit-backdrop-filter:blur(10px) brightness(.72) saturate(.94);backdrop-filter:blur(10px) brightness(.72) saturate(.94);border-bottom-color:rgba(255,255,255,.14);box-shadow:inset 0 1px 0 rgba(255,255,255,.24);}' +
+      '.solver-logo{width:28px;height:28px;border-radius:9px;flex:0 0 28px;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(145deg,#2B2B34,#0A0A0F);border:1px solid #3A3A46;box-shadow:0 4px 10px rgba(0,0,0,.30),inset 0 1px 0 rgba(255,255,255,.12);}' +
+      '.solver-logo svg{width:16px;height:16px;display:block;}' +
       '.solver-head-txt{min-width:0;flex:1;}' +
-      '.solver-brand{font:800 17px/1.1 -apple-system,"SF Pro Display",system-ui,sans-serif;letter-spacing:-.2px;color:#F4F6FD;}' +
-      '.solver-sub{font:500 11.5px/1.2 system-ui,sans-serif;color:#9CA4C8;margin-top:3px;}' +
-      '.solver-ver{padding:4px 8px;border-radius:999px;background:#1D2244;border:1px solid #343B5D;font:600 10px system-ui,sans-serif;color:#A4ABFF;white-space:nowrap;}' +
-      '.solver-close{width:32px;height:32px;border-radius:50%;border:1px solid #252B45;background:#1C2137;color:#C8CDE4;display:flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 32px;padding:0;margin-left:2px;transition:background .15s,transform .12s;}' +
-      '.solver-close svg{width:15px;height:15px;display:block;}' +
-      '.solver-close:active{transform:scale(.92);background:#262C48;color:#fff;}' +
-      '.solver-summary{display:flex;align-items:center;gap:9px;margin:0 0 4px;padding:9px 11px;border-radius:16px;background:#15192B;border:1px solid #252B45;box-shadow:inset 0 1px 0 rgba(255,255,255,.04);}' +
-      '.solver-summary-dot{width:8px;height:8px;flex:0 0 8px;border-radius:50%;background:#4BD3A2;box-shadow:0 0 8px rgba(75,211,162,.55);}' +
-      '.solver-summary.is-fallback .solver-summary-dot{background:#F0B45C;box-shadow:0 0 8px rgba(240,180,92,.45);}' +
+      '.solver-brand{font:800 15px/1.1 -apple-system,"SF Pro Display",system-ui,sans-serif;letter-spacing:-.2px;color:var(--sv-ink);}' +
+      '.solver-sub{font:500 10px/1.2 system-ui,sans-serif;color:var(--sv-muted);margin-top:2px;}' +
+      '.solver-ver{padding:3px 7px;border-radius:999px;background:var(--sv-accent-soft);border:1px solid var(--sv-stroke2);font:600 9px system-ui,sans-serif;color:var(--sv-accent);white-space:nowrap;}' +
+      '.solver-close{width:28px;height:28px;border-radius:50%;border:1px solid var(--sv-stroke);background:var(--sv-soft);color:var(--sv-body);display:flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 28px;padding:0;margin-left:1px;transition:background .15s,transform .12s;}' +
+      '.solver-close svg{width:13px;height:13px;display:block;}' +
+      '.solver-close:active{transform:scale(.92);background:var(--sv-soft2);color:#fff;}' +
+      '.solver-summary{display:flex;align-items:center;gap:7px;margin:0 0 2px;padding:6px 9px;border-radius:13px;background:var(--sv-card);border:1px solid var(--sv-stroke);box-shadow:inset 0 1px 0 rgba(255,255,255,.05);}' +
+      '.solver-summary-dot{width:6px;height:6px;flex:0 0 6px;border-radius:50%;background:var(--sv-success);box-shadow:0 0 7px rgba(75,211,162,.55);}' +
+      '.solver-summary.is-fallback .solver-summary-dot{background:var(--sv-warning);box-shadow:0 0 7px rgba(240,180,92,.45);}' +
       '.solver-summary-body{min-width:0;flex:1;}' +
-      '.solver-summary-title{font:700 12px/1.2 system-ui,sans-serif;color:#F4F6FD;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
-      '.solver-summary-sub{font:500 10.5px/1.35 system-ui,sans-serif;color:#9CA4C8;margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}' +
-      '.solver-summary-badge{font:700 9px/1 system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase;padding:5px 8px;border-radius:999px;white-space:nowrap;border:1px solid rgba(75,211,162,.34);color:#4BD3A2;background:rgba(75,211,162,.10);}' +
-      '.solver-summary-badge.is-fallback{border-color:rgba(240,180,92,.36);color:#F0B45C;background:rgba(240,180,92,.10);}' +
-      '.solver-sec{display:flex;align-items:center;gap:8px;margin:14px 2px 7px;font:700 10.5px/1.2 system-ui,sans-serif;letter-spacing:.09em;text-transform:uppercase;color:#9CA4C8;}' +
-      '.solver-sec:before{content:"";width:5px;height:5px;border-radius:50%;background:linear-gradient(135deg,#5A5FEA,#C2A7FF);flex:0 0 5px;box-shadow:0 0 0 3px rgba(90,95,234,.12);}' +
-      '.solver-sec:after{content:"";flex:1;height:1px;background:#252B45;}' +
-      '.solver-card{background:#15192B;border:1px solid #252B45;border-radius:16px;overflow:hidden;box-shadow:inset 0 1px 0 rgba(255,255,255,.04);}' +
-      '[data-solver-glass="1"] .solver-card,[data-solver-glass="1"] .solver-summary,[data-solver-glass="1"] .solver-prov,[data-solver-glass="1"] .solver-model,[data-solver-glass="1"] .solver-model-details,[data-solver-glass="1"] .solver-seg{background:rgba(255,255,255,.055);border-color:rgba(255,255,255,.10);}' +
-      '[data-solver-glass="1"] .solver-head .solver-close,[data-solver-glass="1"] .solver-viewhead .solver-close,[data-solver-glass="1"] .solver-back,[data-solver-glass="1"] .solver-key-eye{background:rgba(255,255,255,.10);border-color:rgba(255,255,255,.18);}' +
-      '.solver-providers{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}' +
-      '.solver-prov{position:relative;display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:14px;border:1px solid #252B45;background:#15192B;color:#C8CDE4;font:600 12.5px system-ui,sans-serif;text-align:left;cursor:pointer;box-shadow:inset 0 1px 0 rgba(255,255,255,.04);transition:background .16s,border-color .16s,box-shadow .16s,transform .12s,-webkit-tap-highlight-color .1s;min-height:50px;min-width:0;}' +
+      '.solver-summary-title{font:650 11.5px/1.2 system-ui,sans-serif;color:var(--sv-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
+      '.solver-summary-sub{font:500 9.5px/1.25 system-ui,sans-serif;color:var(--sv-muted);margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
+      '.solver-summary-badge{font:700 8px/1 system-ui,sans-serif;letter-spacing:.05em;text-transform:uppercase;padding:4px 6px;border-radius:999px;white-space:nowrap;border:1px solid rgba(75,211,162,.34);color:var(--sv-success);background:rgba(75,211,162,.10);}' +
+      '.solver-summary-badge.is-fallback{border-color:rgba(240,180,92,.36);color:var(--sv-warning);background:rgba(240,180,92,.10);}' +
+      '.solver-sec{display:flex;align-items:center;gap:6px;margin:10px 2px 5px;font:700 9.5px/1.2 system-ui,sans-serif;letter-spacing:.08em;text-transform:uppercase;color:var(--sv-muted);}' +
+      '.solver-sec:before{content:"";width:4px;height:4px;border-radius:50%;background:linear-gradient(135deg,#5A5FEA,#C2A7FF);flex:0 0 4px;box-shadow:0 0 0 2px rgba(90,95,234,.13);}' +
+      '.solver-sec:after{content:"";flex:1;height:1px;background:var(--sv-stroke);}' +
+      '.solver-mini{margin:7px 2px 4px;font:700 9px/1.2 system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase;color:var(--sv-muted);}' +
+      '.solver-card{background:var(--sv-card);border:1px solid var(--sv-stroke);border-radius:13px;overflow:hidden;box-shadow:inset 0 1px 0 rgba(255,255,255,.05);}' +
+      '.solver-providers{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;}' +
+      '.solver-prov{position:relative;display:flex;align-items:center;gap:7px;padding:7px 8px;border-radius:12px;border:1px solid var(--sv-stroke);background:var(--sv-card);color:var(--sv-body);font:600 11.5px system-ui,sans-serif;text-align:left;cursor:pointer;box-shadow:inset 0 1px 0 rgba(255,255,255,.05);transition:background .16s,border-color .16s,box-shadow .16s,transform .12s;min-height:42px;min-width:0;}' +
       '.solver-prov:active{transform:scale(.97);}' +
-      '.solver-prov-ico{width:28px;height:28px;border-radius:9px;flex:0 0 28px;display:flex;align-items:center;justify-content:center;background:#1D2244;color:#C2A7FF;}' +
-      '.solver-prov-ico svg{width:16px;height:16px;display:block;}' +
-      '.solver-prov-txt{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;line-height:1.15;}' +
-      '.solver-prov-name{font:600 12.5px/1.2 system-ui,sans-serif;color:#EEF1FB;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
-      '.solver-prov-sub{font:500 9.5px/1.2 system-ui,sans-serif;color:#9CA4C8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
-      '.solver-prov-check{width:14px;height:14px;flex:0 0 14px;color:#C2A7FF;opacity:0;transition:opacity .16s;}' +
-      '.solver-prov-check svg{width:14px;height:14px;display:block;}' +
-      '.solver-prov.solver-chip-active{color:#fff;border-color:rgba(164,171,255,.62);background:linear-gradient(135deg,rgba(90,95,234,.28),rgba(139,92,246,.16));box-shadow:0 6px 16px rgba(90,95,234,.16),inset 0 1px 0 rgba(255,255,255,.10);}' +
+      '.solver-prov-ico{width:24px;height:24px;border-radius:8px;flex:0 0 24px;display:flex;align-items:center;justify-content:center;background:var(--sv-accent-soft);color:var(--sv-accent2);}' +
+      '.solver-prov-ico svg{width:14px;height:14px;display:block;}' +
+      '.solver-prov-txt{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px;line-height:1.15;}' +
+      '.solver-prov-name{font:600 11.5px/1.2 system-ui,sans-serif;color:var(--sv-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
+      '.solver-prov-sub{font:500 8.5px/1.2 system-ui,sans-serif;color:var(--sv-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
+      '.solver-prov-check{width:13px;height:13px;flex:0 0 13px;color:var(--sv-accent);opacity:0;transition:opacity .16s;}' +
+      '.solver-prov-check svg{width:13px;height:13px;display:block;}' +
+      '.solver-prov.solver-chip-active{color:#fff;border-color:rgba(164,171,255,.64);background:linear-gradient(135deg,rgba(90,95,234,.34),rgba(139,92,246,.18));box-shadow:0 5px 14px rgba(90,95,234,.16),inset 0 1px 0 rgba(255,255,255,.12);}' +
       '.solver-prov.solver-chip-active .solver-prov-name{color:#fff;}' +
-      '.solver-prov.solver-chip-active .solver-prov-sub{color:#C7CCFF;}' +
+      '.solver-prov.solver-chip-active .solver-prov-sub{color:#D6D9FF;}' +
       '.solver-prov.solver-chip-active .solver-prov-check{opacity:1;}' +
-      '.solver-models{display:flex;flex-direction:column;gap:7px;margin:0 0 2px;}' +
+      '.solver-models{display:flex;flex-direction:column;gap:5px;margin:0 0 1px;}' +
       '.solver-model-item{display:flex;flex-direction:column;}' +
-      '.solver-model{display:flex;align-items:center;gap:9px;width:100%;padding:9px 11px;border-radius:13px;border:1px solid #252B45;background:#15192B;color:#C8CDE4;text-align:left;cursor:pointer;transition:background .16s,border-color .16s,box-shadow .16s,transform .12s;}' +
+      '.solver-model{display:flex;align-items:center;gap:7px;width:100%;padding:7px 9px;border-radius:11px;border:1px solid var(--sv-stroke);background:var(--sv-card);color:var(--sv-body);text-align:left;cursor:pointer;transition:background .16s,border-color .16s,box-shadow .16s,transform .12s;}' +
       '.solver-model:active{transform:scale(.985);}' +
-      '.solver-model-txt{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;line-height:1.2;}' +
-      '.solver-model-name{font:650 12.5px/1.25 system-ui,sans-serif;color:#EEF1FB;}' +
-      '.solver-model-note{font:500 10.5px/1.3 system-ui,sans-serif;color:#9CA4C8;}' +
-      '.solver-model-free{font:700 8.5px/1 system-ui,sans-serif;letter-spacing:.04em;text-transform:uppercase;padding:4px 6px;border-radius:999px;border:1px solid rgba(75,211,162,.28);color:#4BD3A2;background:rgba(75,211,162,.09);white-space:nowrap;flex:0 0 auto;}' +
-      '.solver-model.solver-chip-active{border-color:rgba(164,171,255,.62);background:linear-gradient(135deg,rgba(90,95,234,.26),rgba(139,92,246,.15));box-shadow:0 6px 16px rgba(90,95,234,.15),inset 0 1px 0 rgba(255,255,255,.10);}' +
+      '.solver-model-txt{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px;line-height:1.2;}' +
+      '.solver-model-name{font:650 11.5px/1.22 system-ui,sans-serif;color:var(--sv-ink);}' +
+      '.solver-model-note{font:500 9.5px/1.28 system-ui,sans-serif;color:var(--sv-muted);}' +
+      '.solver-model-free{font:700 7.5px/1 system-ui,sans-serif;letter-spacing:.04em;text-transform:uppercase;padding:3px 5px;border-radius:999px;border:1px solid rgba(75,211,162,.28);color:var(--sv-success);background:rgba(75,211,162,.09);white-space:nowrap;flex:0 0 auto;}' +
+      '.solver-model.solver-chip-active{border-color:rgba(164,171,255,.64);background:linear-gradient(135deg,rgba(90,95,234,.30),rgba(139,92,246,.16));box-shadow:0 5px 14px rgba(90,95,234,.15),inset 0 1px 0 rgba(255,255,255,.12);}' +
       '.solver-model.solver-chip-active .solver-model-name{color:#fff;}' +
-      '.solver-model-more{align-self:flex-start;margin:0 0 0 2px;padding:3px 6px 5px;border:none;background:none;color:#A4ABFF;font:600 11px/1.3 system-ui,sans-serif;cursor:pointer;}' +
+      '.solver-model-more{align-self:flex-start;margin:0 0 0 2px;padding:2px 4px 3px;border:none;background:none;color:var(--sv-accent);font:600 10px/1.25 system-ui,sans-serif;cursor:pointer;}' +
       '.solver-model-more:active{opacity:.6;}' +
-      '.solver-model-details{margin:0 2px 5px;padding:8px 10px;border-radius:11px;border:1px solid #252B45;background:#111421;}' +
-      '.solver-model-details-text{font:500 11.5px/1.45 system-ui,sans-serif;color:#C8CDE4;}' +
-      '.solver-model-meta{margin-top:5px;font:500 10.5px/1.35 system-ui,sans-serif;color:#9CA4C8;}' +
-      '.solver-limits{padding:0 11px 9px;}' +
-      '.solver-limit-row{display:flex;align-items:baseline;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px solid #252B45;font:500 11px/1.3 system-ui,sans-serif;color:#9CA4C8;}' +
+      '.solver-model-details{margin:0 2px 3px;padding:6px 8px;border-radius:9px;border:1px solid var(--sv-stroke);background:var(--sv-card2);}' +
+      '.solver-model-details-text{font:500 10px/1.4 system-ui,sans-serif;color:var(--sv-body);}' +
+      '.solver-model-meta{margin-top:4px;font:500 9.5px/1.32 system-ui,sans-serif;color:var(--sv-muted);}' +
+      '.solver-limits{padding:0 9px 7px;}' +
+      '.solver-limit-row{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:5px 0;border-bottom:1px solid var(--sv-stroke);font:500 10px/1.28 system-ui,sans-serif;color:var(--sv-muted);}' +
       '.solver-limit-row:last-of-type{border-bottom:none;}' +
-      '.solver-limit-row b{font:650 11.5px/1.3 system-ui,sans-serif;color:#EEF1FB;text-align:right;overflow-wrap:anywhere;}' +
-      '.solver-limit-msg{margin:7px 0 0;padding:7px 9px;border-radius:10px;border:1px solid rgba(240,180,92,.32);background:rgba(240,180,92,.09);font:600 11px/1.4 system-ui,sans-serif;color:#F0B45C;}' +
-      '.solver-limit-note{margin:6px 0 0;font:500 10.5px/1.4 system-ui,sans-serif;color:#9CA4C8;}' +
-      '#solver-limit-refresh{margin-top:8px;width:100%;justify-content:center;padding:8px 10px;font-size:11.5px;}' +
-      '.solver-note{margin:7px 3px 0;font:500 11px/1.45 system-ui,sans-serif;color:#9CA4C8;}' +
-      '.solver-field{padding:10px 12px 11px;}' +
-      '.solver-field + .solver-field{border-top:1px solid #252B45;}' +
-      '.solver-field label{display:block;font:600 10px system-ui,sans-serif;letter-spacing:.08em;text-transform:uppercase;color:#9CA4C8;margin-bottom:6px;}' +
-      '#solver-settings-panel input{width:100%;padding:10px 11px;border-radius:12px;border:1px solid #343B5D;background:#0C101C;color:#F4F6FD;font:16px system-ui,sans-serif;outline:none;-webkit-appearance:none;appearance:none;transition:border-color .15s,box-shadow .15s;}' +
-      '#solver-settings-panel input::placeholder{color:#6E779A;}' +
-      '#solver-settings-panel input:focus{border-color:rgba(164,171,255,.72);box-shadow:0 0 0 3px rgba(139,92,246,.18);}' +
-      '[data-solver-glass="1"] #solver-settings-panel input{background:rgba(10,10,12,.55);border-color:rgba(255,255,255,.16);}' +
-      '.solver-key-row{display:flex;align-items:center;gap:8px;}' +
+      '.solver-limit-row b{font:650 10.5px/1.28 system-ui,sans-serif;color:var(--sv-ink);text-align:right;overflow-wrap:anywhere;}' +
+      '.solver-limit-msg{margin:5px 0 0;padding:6px 8px;border-radius:9px;border:1px solid rgba(240,180,92,.32);background:rgba(240,180,92,.09);font:600 10px/1.35 system-ui,sans-serif;color:var(--sv-warning);}' +
+      '.solver-limit-note{margin:4px 0 0;font:500 9.5px/1.36 system-ui,sans-serif;color:var(--sv-muted);}' +
+      '#solver-limit-refresh{margin-top:6px;width:100%;justify-content:center;padding:6px 8px;font-size:10px;}' +
+      '.solver-note{margin:5px 2px 0;font:500 9.5px/1.38 system-ui,sans-serif;color:var(--sv-muted);}' +
+      '.solver-field{padding:8px 10px 9px;}' +
+      '.solver-field + .solver-field{border-top:1px solid var(--sv-stroke);}' +
+      '.solver-field label{display:block;font:600 9px system-ui,sans-serif;letter-spacing:.07em;text-transform:uppercase;color:var(--sv-muted);margin-bottom:5px;}' +
+      '#solver-settings-panel input{width:100%;padding:8px 9px;border-radius:10px;border:1px solid var(--sv-stroke2);background:var(--sv-input-bg);color:var(--sv-ink);text-shadow:none;font:16px system-ui,sans-serif;outline:none;-webkit-appearance:none;appearance:none;transition:border-color .15s,box-shadow .15s;}' +
+      '#solver-settings-panel input::placeholder{color:var(--sv-faint);opacity:.85;}' +
+      '#solver-settings-panel input:focus{border-color:rgba(164,171,255,.76);box-shadow:0 0 0 3px rgba(139,92,246,.18);}' +
+      '.solver-key-row{display:flex;align-items:center;gap:6px;}' +
       '#solver-settings-panel .solver-key-row input{flex:1;width:auto;min-width:0;}' +
-      '.solver-keys{padding:2px 11px;margin-bottom:7px;}' +
+      '.solver-keys{padding:2px 9px;margin-bottom:5px;}' +
       '.solver-keys:empty{display:none;}' +
-      '.solver-key-empty{padding:9px 0;font:500 11px/1.35 system-ui,sans-serif;color:#9CA4C8;}' +
-      '.solver-key-item{display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid #252B45;}' +
+      '.solver-key-empty{padding:7px 0;font:500 10px/1.3 system-ui,sans-serif;color:var(--sv-muted);}' +
+      '.solver-key-item{display:flex;align-items:center;gap:7px;padding:6px 0;border-bottom:1px solid var(--sv-stroke);}' +
       '.solver-key-item:last-child{border-bottom:none;}' +
-      '.solver-key-item-txt{flex:1;min-width:0;font:600 11.5px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:#C8CDE4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
-      '.solver-key-remove{border:none;background:none;color:#F28D95;font:600 11px/1.3 system-ui,sans-serif;padding:4px 2px;cursor:pointer;flex:0 0 auto;}' +
+      '.solver-key-item-txt{flex:1;min-width:0;font:600 10.5px/1.28 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--sv-body);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
+      '.solver-key-remove{border:none;background:none;color:var(--sv-danger);font:600 10px/1.25 system-ui,sans-serif;padding:4px 2px;cursor:pointer;flex:0 0 auto;}' +
       '.solver-key-remove:active{opacity:.6;}' +
-      '.solver-key-eye{width:40px;height:40px;border-radius:12px;border:1px solid #343B5D;background:#111421;color:#9CA4C8;display:flex;align-items:center;justify-content:center;flex:0 0 40px;padding:0;cursor:pointer;transition:background .15s,color .15s;}' +
-      '.solver-key-eye svg{width:17px;height:17px;display:block;}' +
-      '.solver-key-eye:active{background:#262C48;color:#fff;}' +
-      '.solver-key-state{display:flex;align-items:center;gap:7px;margin:8px 3px 0;font:500 11px/1.35 system-ui,sans-serif;color:#9CA4C8;}' +
-      '.solver-key-state-dot{width:7px;height:7px;border-radius:50%;flex:0 0 7px;background:#F0B45C;box-shadow:0 0 7px rgba(240,180,92,.40);}' +
+      '.solver-key-eye{width:34px;height:34px;border-radius:10px;border:1px solid var(--sv-stroke2);background:var(--sv-card2);color:var(--sv-muted);display:flex;align-items:center;justify-content:center;flex:0 0 34px;padding:0;cursor:pointer;transition:background .15s,color .15s;}' +
+      '.solver-key-eye svg{width:15px;height:15px;display:block;}' +
+      '.solver-key-eye:active{background:var(--sv-soft2);color:#fff;}' +
+      '.solver-key-state{display:flex;align-items:center;gap:6px;margin:6px 2px 0;font:500 10px/1.32 system-ui,sans-serif;color:var(--sv-muted);}' +
+      '.solver-key-state-dot{width:6px;height:6px;border-radius:50%;flex:0 0 6px;background:var(--sv-warning);box-shadow:0 0 6px rgba(240,180,92,.40);}' +
       '.solver-key-state.is-saved{color:#9FE8CC;}' +
-      '.solver-key-state.is-saved .solver-key-state-dot{background:#4BD3A2;box-shadow:0 0 7px rgba(75,211,162,.50);}' +
-      '.solver-key-state.is-dirty{color:#F0B45C;}' +
-      '.solver-key-state.is-dirty .solver-key-state-dot{background:#F0B45C;box-shadow:0 0 7px rgba(240,180,92,.50);}' +
-      '.solver-key-state.is-empty{color:#9CA4C8;}' +
-      '.solver-row{display:flex;align-items:center;gap:10px;width:100%;padding:10px 12px;background:transparent;border:none;color:#C8CDE4;font:600 13px system-ui,sans-serif;text-align:left;cursor:pointer;transition:background .15s;margin:0;}' +
-      '.solver-row:active{background:rgba(255,255,255,.05);}' +
-      '.solver-ico{width:28px;height:28px;border-radius:9px;flex:0 0 28px;display:flex;align-items:center;justify-content:center;background:#1D2244;color:#C2A7FF;}' +
-      '.solver-ico svg{width:16px;height:16px;display:block;}' +
-      '.solver-row-txt{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;text-align:left;}' +
-      '.solver-row-title{font:600 13px/1.25 system-ui,sans-serif;color:#EEF1FB;}' +
-      '.solver-row-sub{font:500 10.5px/1.3 system-ui,sans-serif;color:#9CA4C8;}' +
-      '#solver-ghost-state{margin-left:auto;font:600 12px system-ui,sans-serif;color:#9CA4C8;white-space:nowrap;}' +
-      '.solver-chev{width:16px;height:16px;color:#838CB2;display:flex;align-items:center;justify-content:center;flex:0 0 16px;}' +
-      '.solver-chev svg{width:15px;height:15px;display:block;}' +
-      '.solver-toggle-row{display:flex;align-items:center;gap:10px;width:100%;padding:10px 12px;background:transparent;border:none;color:#C8CDE4;font:500 13px system-ui,sans-serif;text-align:left;cursor:pointer;margin:0;transition:background .15s;}' +
-      '.solver-row + .solver-row,.solver-toggle-row + .solver-toggle-row,.solver-row + .solver-toggle-row,.solver-toggle-row + .solver-row{border-top:1px solid #252B45;}' +
-      '.solver-row:active,.solver-toggle-row:active{background:rgba(255,255,255,.05);}' +
-      '[data-solver-glass="1"] .solver-row + .solver-row,[data-solver-glass="1"] .solver-toggle-row + .solver-toggle-row,[data-solver-glass="1"] .solver-row + .solver-toggle-row,[data-solver-glass="1"] .solver-toggle-row + .solver-row,[data-solver-glass="1"] .solver-limit-row,[data-solver-glass="1"] .solver-field + .solver-field,[data-solver-glass="1"] .solver-key-item{border-color:rgba(255,255,255,.08);}' +
-      '.solver-switch{margin-left:auto;width:42px;height:25px;border-radius:999px;background:#262C48;position:relative;flex:0 0 42px;transition:background .2s;box-shadow:inset 0 1px 2px rgba(0,0,0,.30);}' +
-      '.solver-switch-knob{position:absolute;top:2px;left:2px;width:21px;height:21px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.36);transition:transform .22s cubic-bezier(.3,1.2,.4,1);}' +
+      '.solver-key-state.is-saved .solver-key-state-dot{background:var(--sv-success);box-shadow:0 0 6px rgba(75,211,162,.50);}' +
+      '.solver-key-state.is-dirty{color:var(--sv-warning);}' +
+      '.solver-key-state.is-dirty .solver-key-state-dot{background:var(--sv-warning);box-shadow:0 0 6px rgba(240,180,92,.50);}' +
+      '.solver-key-state.is-empty{color:var(--sv-muted);}' +
+      '.solver-row{display:flex;align-items:center;gap:8px;width:100%;padding:8px 10px;background:transparent;border:none;color:var(--sv-body);font:600 12px system-ui,sans-serif;text-align:left;cursor:pointer;transition:background .15s;margin:0;}' +
+      '.solver-row:active{background:rgba(255,255,255,.06);}' +
+      '.solver-ico{width:24px;height:24px;border-radius:8px;flex:0 0 24px;display:flex;align-items:center;justify-content:center;background:var(--sv-accent-soft);color:var(--sv-accent2);}' +
+      '.solver-ico svg{width:14px;height:14px;display:block;}' +
+      '.solver-row-txt{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px;text-align:left;}' +
+      '.solver-row-title{font:600 12px/1.22 system-ui,sans-serif;color:var(--sv-ink);}' +
+      '.solver-row-sub{font:500 9.5px/1.26 system-ui,sans-serif;color:var(--sv-muted);}' +
+      '#solver-ghost-state{margin-left:auto;font:600 10.5px system-ui,sans-serif;color:var(--sv-muted);white-space:nowrap;}' +
+      '.solver-chev{width:14px;height:14px;color:var(--sv-faint);display:flex;align-items:center;justify-content:center;flex:0 0 14px;}' +
+      '.solver-chev svg{width:13px;height:13px;display:block;}' +
+      '.solver-toggle-row{display:flex;align-items:center;gap:8px;width:100%;padding:8px 10px;background:transparent;border:none;color:var(--sv-body);font:500 12px system-ui,sans-serif;text-align:left;cursor:pointer;margin:0;transition:background .15s;}' +
+      '.solver-row + .solver-row,.solver-toggle-row + .solver-toggle-row,.solver-row + .solver-toggle-row,.solver-toggle-row + .solver-row{border-top:1px solid var(--sv-stroke);}' +
+      '.solver-row:active,.solver-toggle-row:active{background:rgba(255,255,255,.06);}' +
+      '.solver-switch{margin-left:auto;width:38px;height:22px;border-radius:999px;background:var(--sv-soft2);position:relative;flex:0 0 38px;transition:background .2s;box-shadow:inset 0 1px 2px rgba(0,0,0,.30);}' +
+      '.solver-switch-knob{position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.36);transition:transform .22s cubic-bezier(.3,1.2,.4,1);}' +
       '.solver-toggle-row.solver-chip-active .solver-switch{background:linear-gradient(135deg,#5A5FEA,#8B5CF6);}' +
-      '.solver-toggle-row.solver-chip-active .solver-switch-knob{transform:translateX(17px);}' +
-      '.solver-seg{display:flex;background:#111421;border:1px solid #252B45;border-radius:13px;padding:3px;gap:3px;}' +
-      '.solver-seg-btn{flex:1;padding:8px 0;border-radius:10px;border:none;background:transparent;color:#9CA4C8;font:600 12px system-ui,sans-serif;cursor:pointer;transition:all .18s;margin:0;min-height:34px;}' +
-      '.solver-seg-btn.solver-chip-active{background:linear-gradient(135deg,#5A5FEA,#7C5CE6);color:#fff;box-shadow:0 4px 12px rgba(90,95,234,.28),inset 0 1px 0 rgba(255,255,255,.20);}' +
-      '#solver-thinking-hint{margin:7px 3px 0;font:500 11px/1.45 system-ui,sans-serif;color:#9CA4C8;}' +
-      '.solver-back{width:34px;height:34px;border-radius:50%;border:1px solid #252B45;background:#1C2137;color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 34px;padding:0;}' +
-      '.solver-back svg{width:17px;height:17px;display:block;}' +
+      '.solver-toggle-row.solver-chip-active .solver-switch-knob{transform:translateX(16px);}' +
+      '.solver-seg{display:flex;background:var(--sv-card2);border:1px solid var(--sv-stroke);border-radius:11px;padding:2px;gap:2px;}' +
+      '.solver-seg-btn{flex:1;padding:6px 0;border-radius:9px;border:none;background:transparent;color:var(--sv-muted);font:600 11px system-ui,sans-serif;cursor:pointer;transition:all .18s;margin:0;min-height:29px;}' +
+      '.solver-seg-btn.solver-chip-active{background:linear-gradient(135deg,#5A5FEA,#7C5CE6);color:#fff;box-shadow:0 3px 10px rgba(90,95,234,.28),inset 0 1px 0 rgba(255,255,255,.20);}' +
+      '#solver-thinking-hint{margin:5px 2px 0;font:500 9.5px/1.36 system-ui,sans-serif;color:var(--sv-muted);}' +
+      '.solver-back{width:30px;height:30px;border-radius:50%;border:1px solid var(--sv-stroke);background:var(--sv-soft);color:var(--sv-ink);display:flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 30px;padding:0;}' +
+      '.solver-back svg{width:15px;height:15px;display:block;}' +
       '.solver-back:active{transform:scale(.93);}' +
-      '.solver-viewhead{display:flex;align-items:center;gap:10px;margin:0 -14px 4px;padding:13px 14px 11px;position:sticky;top:0;z-index:6;background:linear-gradient(180deg,#141829 0%,#111421 100%);border-bottom:1px solid #252B45;border-radius:26px 26px 0 0;}' +
-      '[data-solver-glass="1"] .solver-viewhead{background:linear-gradient(180deg,#18181B 0%,#111113 100%);border-bottom-color:rgba(255,255,255,.10);}' +
+      '.solver-viewhead{display:flex;align-items:center;gap:8px;margin:0 -12px 4px;padding:9px 12px 8px;position:sticky;top:0;z-index:6;background:linear-gradient(180deg,#171B2D 0%,#121524 100%);border-bottom:1px solid var(--sv-stroke);border-radius:22px 22px 0 0;}' +
+      '[data-solver-glass="1"] .solver-viewhead{background:linear-gradient(180deg,rgba(24,24,28,.97) 0%,rgba(16,16,19,.95) 100%);-webkit-backdrop-filter:blur(10px) brightness(.72) saturate(.94);backdrop-filter:blur(10px) brightness(.72) saturate(.94);border-bottom-color:rgba(255,255,255,.14);box-shadow:inset 0 1px 0 rgba(255,255,255,.24);}' +
       '.solver-viewhead .solver-close{margin-left:auto;}' +
-      '.solver-viewtitle{font:800 16px/1.1 -apple-system,"SF Pro Display",system-ui,sans-serif;color:#F4F6FD;}' +
-      '.solver-viewsub{font:500 11px/1.2 system-ui,sans-serif;color:#9CA4C8;margin-top:3px;}' +
-      '.solver-ghost-hero{display:flex;align-items:center;gap:11px;margin-top:12px;padding:11px 12px;border-radius:16px;background:#15192B;border:1px solid #252B45;box-shadow:inset 0 1px 0 rgba(255,255,255,.04);}' +
-      '[data-solver-glass="1"] .solver-ghost-hero{background:rgba(255,255,255,.055);border-color:rgba(255,255,255,.10);}' +
-      '.solver-ghost-preview{width:44px;height:44px;border-radius:14px;flex:0 0 44px;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(145deg,#2B2B34,#0A0A0F);border:1px solid #3A3A46;box-shadow:0 6px 14px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.10);}' +
-      '.solver-ghost-preview svg{width:24px;height:24px;display:block;}' +
-      '.solver-ghost-hero-t{font:700 12.5px/1.25 system-ui,sans-serif;color:#F4F6FD;}' +
-      '.solver-ghost-hero-d{font:500 11px/1.4 system-ui,sans-serif;color:#9CA4C8;margin-top:3px;}' +
-      '.solver-actions{position:sticky;bottom:-14px;z-index:5;display:flex;gap:8px;margin:14px -14px -14px;padding:11px 14px 14px;background:linear-gradient(180deg,rgba(13,16,28,0) 0%,rgba(13,16,28,.92) 32%,rgba(13,16,28,.99) 100%);border-radius:0 0 26px 26px;}' +
-      '[data-solver-glass="1"] .solver-actions{background:linear-gradient(180deg,rgba(15,15,17,0) 0%,rgba(15,15,17,.92) 32%,rgba(15,15,17,.98) 100%);}' +
-      '.solver-primary{flex:1.25;display:flex;align-items:center;justify-content:center;gap:6px;padding:11px 8px;border-radius:13px;border:none;background:linear-gradient(135deg,#5A5FEA,#8B5CF6);color:#fff;font:700 14px system-ui,sans-serif;box-shadow:0 8px 20px rgba(90,95,234,.30),inset 0 1px 0 rgba(255,255,255,.24);cursor:pointer;transition:transform .15s;}' +
-      '.solver-primary svg{width:16px;height:16px;display:block;}' +
+      '.solver-viewtitle{font:800 14px/1.1 -apple-system,"SF Pro Display",system-ui,sans-serif;color:var(--sv-ink);}' +
+      '.solver-viewsub{font:500 10px/1.2 system-ui,sans-serif;color:var(--sv-muted);margin-top:2px;}' +
+      '.solver-ghost-hero{display:flex;align-items:center;gap:9px;margin-top:8px;padding:8px 10px;border-radius:13px;background:var(--sv-card);border:1px solid var(--sv-stroke);box-shadow:inset 0 1px 0 rgba(255,255,255,.05);}' +
+      '.solver-ghost-preview{width:36px;height:36px;border-radius:11px;flex:0 0 36px;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(145deg,#2B2B34,#0A0A0F);border:1px solid #3A3A46;box-shadow:0 5px 12px rgba(0,0,0,.30),inset 0 1px 0 rgba(255,255,255,.12);}' +
+      '.solver-ghost-preview svg{width:20px;height:20px;display:block;}' +
+      '.solver-ghost-hero-t{font:700 11.5px/1.24 system-ui,sans-serif;color:var(--sv-ink);}' +
+      '.solver-ghost-hero-d{font:500 10px/1.36 system-ui,sans-serif;color:var(--sv-muted);margin-top:2px;}' +
+      '.solver-actions{position:sticky;bottom:-10px;z-index:5;display:flex;gap:6px;margin:10px -12px -10px;padding:8px 12px 10px;background:linear-gradient(180deg,rgba(14,17,29,0) 0%,rgba(14,17,29,.92) 34%,rgba(14,17,29,.99) 100%);border-radius:0 0 22px 22px;}' +
+      '[data-solver-glass="1"] .solver-actions{background:linear-gradient(180deg,rgba(14,14,16,0) 0%,rgba(14,14,16,.94) 32%,rgba(14,14,16,.99) 100%);}' +
+      '.solver-primary{flex:1.2;display:flex;align-items:center;justify-content:center;gap:5px;padding:9px 8px;border-radius:11px;border:none;background:linear-gradient(135deg,#5A5FEA,#8B5CF6);color:#fff;font:700 13px system-ui,sans-serif;box-shadow:0 6px 16px rgba(90,95,234,.28),inset 0 1px 0 rgba(255,255,255,.22);cursor:pointer;transition:transform .15s;}' +
+      '.solver-primary svg{width:15px;height:15px;display:block;}' +
       '.solver-primary:active{transform:scale(.97);}' +
-      '.solver-secondary{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;padding:11px 6px;border-radius:13px;border:1px solid #343B5D;background:#15192B;color:#C8CDE4;font:600 12px system-ui,sans-serif;cursor:pointer;transition:transform .15s;}' +
-      '.solver-secondary svg{width:15px;height:15px;display:block;flex:0 0 15px;}' +
+      '.solver-secondary{flex:1;display:flex;align-items:center;justify-content:center;gap:5px;padding:9px 6px;border-radius:11px;border:1px solid var(--sv-stroke2);background:var(--sv-card);color:var(--sv-body);font:600 11.5px system-ui,sans-serif;cursor:pointer;transition:transform .15s;}' +
+      '.solver-secondary svg{width:14px;height:14px;display:block;flex:0 0 14px;}' +
       '.solver-secondary:active{transform:scale(.97);}' +
-      '@media (max-width:350px){#solver-settings-panel{right:6px;left:6px;width:auto;padding:0 11px 12px;bottom:calc(140px + env(safe-area-inset-bottom));max-height:calc(100vh - 158px - env(safe-area-inset-bottom));max-height:calc(100dvh - 158px - env(safe-area-inset-bottom));}.solver-head,.solver-viewhead{margin-left:-11px;margin-right:-11px;padding-left:12px;padding-right:12px;}.solver-actions{margin-left:-11px;margin-right:-11px;margin-bottom:-12px;padding-left:11px;padding-right:11px;padding-bottom:12px;}.solver-prov{padding:7px 8px;gap:6px;min-height:46px;}.solver-prov-ico{width:24px;height:24px;flex-basis:24px;border-radius:8px;}.solver-prov-ico svg{width:14px;height:14px;}.solver-prov-name{font-size:11.5px;}.solver-prov-sub{font-size:9px;}.solver-prov-check{width:12px;height:12px;flex-basis:12px;}.solver-seg-btn{font-size:11.5px;}}' +
-      /* toast */
-      '#solver-toast{position:fixed;left:50%;bottom:calc(98px + env(safe-area-inset-bottom));transform:translateX(-50%);display:flex;align-items:center;gap:8px;max-width:calc(100vw - 28px);padding:9px 14px 9px 11px;border-radius:999px;background:linear-gradient(160deg,#1C2137,#111421);border:1px solid #343B5D;box-shadow:0 14px 34px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.07);color:#F4F6FD;font:600 12.5px/1.32 system-ui,sans-serif;z-index:2147483647;animation:solverToastIn .22s cubic-bezier(.2,.9,.25,1.1);pointer-events:none;}' +
-      '[data-solver-glass="1"] #solver-toast{border:1px solid transparent;background:radial-gradient(90% 80% at 15% 0%,rgba(255,255,255,.10),transparent 50%) padding-box,linear-gradient(160deg,rgba(31,31,34,.82) 0%,rgba(17,17,19,.88) 100%) padding-box,linear-gradient(135deg,rgba(255,255,255,.52) 0%,rgba(255,255,255,.14) 55%,rgba(216,216,220,.32) 100%) border-box;-webkit-backdrop-filter:blur(20px) saturate(1.12);backdrop-filter:blur(20px) saturate(1.12);box-shadow:0 0 0 1px rgba(0,0,0,.50),0 14px 34px rgba(0,0,0,.34),inset 0 1px 0 rgba(255,255,255,.20);}' +
+      '@media (max-width:350px){#solver-settings-panel{left:4px;right:4px;bottom:calc(6px + env(safe-area-inset-bottom));padding:0 10px 9px;max-height:76vh;max-height:min(78dvh,560px);}.solver-head,.solver-viewhead{margin-left:-10px;margin-right:-10px;padding-left:10px;padding-right:10px;}.solver-actions{margin-left:-10px;margin-right:-10px;margin-bottom:-9px;padding-left:10px;padding-right:10px;padding-bottom:9px;}.solver-prov{padding:6px 7px;gap:6px;min-height:40px;}.solver-prov-ico{width:22px;height:22px;flex-basis:22px;}.solver-prov-name{font-size:11px;}.solver-prov-sub{font-size:8px;}.solver-seg-btn{font-size:10.5px;}}' +
+      /* toast + blocked notice */
+      '#solver-toast{position:fixed;left:50%;bottom:calc(98px + env(safe-area-inset-bottom));transform:translateX(-50%);display:flex;align-items:center;gap:7px;max-width:calc(100vw - 24px);padding:8px 13px 8px 10px;border-radius:999px;background:linear-gradient(160deg,#1C2137,#111421);border:1px solid #343B5D;box-shadow:0 14px 34px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.07);color:#F4F6FD;font:600 12px/1.3 system-ui,sans-serif;z-index:2147483647;animation:solverToastIn .22s cubic-bezier(.2,.9,.25,1.1);pointer-events:none;}' +
+      '[data-solver-panel="1"] #solver-toast{bottom:auto;top:calc(12px + env(safe-area-inset-top));}' +
+      '[data-solver-glass="1"] #solver-toast{border:1px solid rgba(255,255,255,.54);background:radial-gradient(90% 80% at 15% 0%,rgba(255,255,255,.18),transparent 50%) padding-box,linear-gradient(160deg,rgba(42,42,47,.44) 0%,rgba(18,18,22,.58) 100%) padding-box;-webkit-backdrop-filter:blur(14px) brightness(.64) saturate(.94);backdrop-filter:blur(14px) brightness(.64) saturate(.94);box-shadow:0 0 0 1px rgba(0,0,0,.50),0 14px 34px rgba(0,0,0,.34),inset 0 1px 1px rgba(255,255,255,.46);}' +
       '#solver-toast.solver-toast-error{border-color:rgba(242,141,149,.55);background:linear-gradient(160deg,#2B1820,#150F14);}' +
-      '[data-solver-glass="1"] #solver-toast.solver-toast-error{border:1px solid transparent;background:linear-gradient(160deg,rgba(43,24,32,.90),rgba(21,15,20,.93)) padding-box,linear-gradient(135deg,rgba(242,141,149,.68),rgba(242,141,149,.20) 55%,rgba(242,141,149,.44)) border-box;}' +
+      '[data-solver-glass="1"] #solver-toast.solver-toast-error{border:1px solid rgba(255,190,196,.72);background:radial-gradient(90% 80% at 15% 0%,rgba(255,255,255,.14),transparent 50%) padding-box,linear-gradient(160deg,rgba(48,26,34,.50) 0%,rgba(22,15,20,.66) 100%) padding-box;-webkit-backdrop-filter:blur(14px) brightness(.64) saturate(.94);backdrop-filter:blur(14px) brightness(.64) saturate(.94);}' +
       '#solver-toast>span:last-child{overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;text-align:left;overflow-wrap:anywhere;}' +
-      '.solver-toast-dot{width:8px;height:8px;border-radius:50%;background:#4BD3A2;flex:0 0 8px;box-shadow:0 0 8px rgba(75,211,162,.55);}' +
-      '#solver-toast.solver-toast-error .solver-toast-dot{background:#F28D95;box-shadow:0 0 8px rgba(242,141,149,.55);}' +
-      /* blocking / access-closed notice */
-      '#solver-blocked-notice{position:fixed;left:50%;bottom:calc(152px + env(safe-area-inset-bottom));transform:translateX(-50%);width:min(352px,calc(100vw - 28px));padding:15px 16px 12px;border-radius:22px;z-index:2147483647;background:radial-gradient(120% 80% at 100% 0%,rgba(242,141,149,.14),transparent 55%),linear-gradient(165deg,#261820 0%,#120E13 100%);border:1px solid rgba(242,141,149,.48);box-shadow:0 22px 54px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.14);color:#fff;animation:solverToastIn .24s cubic-bezier(.2,.9,.25,1.1);}' +
-      '[data-solver-glass="1"] #solver-blocked-notice{border:1px solid transparent;background:radial-gradient(120% 80% at 100% 0%,rgba(242,141,149,.12),transparent 55%) padding-box,linear-gradient(165deg,rgba(31,23,27,.86) 0%,rgba(16,13,16,.92) 100%) padding-box,linear-gradient(135deg,rgba(242,141,149,.62) 0%,rgba(242,141,149,.18) 55%,rgba(242,141,149,.40) 100%) border-box;-webkit-backdrop-filter:blur(24px) saturate(1.12);backdrop-filter:blur(24px) saturate(1.12);box-shadow:0 0 0 1px rgba(0,0,0,.52),0 22px 54px rgba(0,0,0,.46),inset 0 1px 0 rgba(255,255,255,.18);}' +
-      '#solver-blocked-notice .solver-blocked-head{display:flex;align-items:center;gap:11px;margin-bottom:8px;}' +
-      '#solver-blocked-notice .solver-blocked-ico{width:34px;height:34px;border-radius:11px;flex:0 0 34px;display:flex;align-items:center;justify-content:center;background:rgba(242,141,149,.18);border:1px solid rgba(242,141,149,.34);color:#F28D95;}' +
-      '#solver-blocked-notice .solver-blocked-ico svg{width:19px;height:19px;display:block;}' +
-      '#solver-blocked-notice .solver-blocked-title{font:800 15px/1.15 -apple-system,"SF Pro Display",system-ui,sans-serif;color:#F4F6FD;}' +
-      '#solver-blocked-notice .solver-blocked-sub{font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.12em;text-transform:uppercase;color:#F28D95;margin-top:3px;}' +
-      '#solver-blocked-notice .solver-blocked-text{font:500 13px/1.45 system-ui,sans-serif;color:#F4E8EA;white-space:pre-line;overflow-wrap:anywhere;}' +
-      '#solver-blocked-notice .solver-blocked-later{display:block;width:100%;margin-top:12px;padding:10px 14px;border-radius:13px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.08);color:#F4F6FD;font:700 13px system-ui,sans-serif;cursor:pointer;text-align:center;-webkit-appearance:none;appearance:none;transition:transform .12s,background .12s;}' +
-      '#solver-blocked-notice .solver-blocked-later:active{transform:scale(.98);background:rgba(255,255,255,.14);}' +
-      '#solver-blocked-notice .solver-blocked-hint{margin-top:7px;font:500 10.5px system-ui,sans-serif;color:#9CA4C8;text-align:center;}' +
+      '.solver-toast-dot{width:7px;height:7px;border-radius:50%;background:#4BD3A2;flex:0 0 7px;box-shadow:0 0 7px rgba(75,211,162,.55);}' +
+      '#solver-toast.solver-toast-error .solver-toast-dot{background:#F28D95;box-shadow:0 0 7px rgba(242,141,149,.55);}' +
+      '#solver-blocked-notice{position:fixed;left:50%;bottom:calc(100px + env(safe-area-inset-bottom));transform:translateX(-50%);width:min(340px,calc(100vw - 24px));padding:13px 14px 11px;border-radius:20px;z-index:2147483647;background:radial-gradient(120% 80% at 100% 0%,rgba(242,141,149,.14),transparent 55%),linear-gradient(165deg,#261820 0%,#120E13 100%);border:1px solid rgba(242,141,149,.48);box-shadow:0 22px 54px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.14);color:#fff;animation:solverToastIn .24s cubic-bezier(.2,.9,.25,1.1);}' +
+      '[data-solver-glass="1"] #solver-blocked-notice{border:1px solid rgba(255,190,196,.68);background:radial-gradient(120% 80% at 100% 0%,rgba(255,188,194,.13),transparent 55%) padding-box,linear-gradient(165deg,rgba(46,28,34,.52) 0%,rgba(20,15,18,.66) 100%) padding-box;-webkit-backdrop-filter:blur(16px) brightness(.64) saturate(.94);backdrop-filter:blur(16px) brightness(.64) saturate(.94);box-shadow:0 0 0 1px rgba(0,0,0,.52),0 22px 54px rgba(0,0,0,.44),inset 0 1px 1px rgba(255,255,255,.44),inset 1px 0 1px rgba(255,255,255,.22);}' +
+      '#solver-blocked-notice .solver-blocked-head{display:flex;align-items:center;gap:10px;margin-bottom:7px;}' +
+      '#solver-blocked-notice .solver-blocked-ico{width:32px;height:32px;border-radius:10px;flex:0 0 32px;display:flex;align-items:center;justify-content:center;background:rgba(242,141,149,.18);border:1px solid rgba(242,141,149,.34);color:#F28D95;}' +
+      '#solver-blocked-notice .solver-blocked-ico svg{width:18px;height:18px;display:block;}' +
+      '#solver-blocked-notice .solver-blocked-title{font:800 14px/1.15 -apple-system,"SF Pro Display",system-ui,sans-serif;color:#F4F6FD;}' +
+      '#solver-blocked-notice .solver-blocked-sub{font:700 9.5px/1.2 system-ui,sans-serif;letter-spacing:.11em;text-transform:uppercase;color:#F28D95;margin-top:2px;}' +
+      '#solver-blocked-notice .solver-blocked-text{font:500 12.5px/1.42 system-ui,sans-serif;color:#F4E8EA;white-space:pre-line;overflow-wrap:anywhere;}' +
+      '#solver-blocked-notice .solver-blocked-later{display:block;width:100%;margin-top:10px;padding:9px 12px;border-radius:12px;border:1px solid rgba(255,255,255,.20);background:rgba(255,255,255,.10);color:#F4F6FD;font:700 12.5px system-ui,sans-serif;cursor:pointer;text-align:center;-webkit-appearance:none;appearance:none;transition:transform .12s,background .12s;}' +
+      '#solver-blocked-notice .solver-blocked-later:active{transform:scale(.98);background:rgba(255,255,255,.16);}' +
+      '#solver-blocked-notice .solver-blocked-hint{margin-top:6px;font:500 9.5px system-ui,sans-serif;color:#C7CCDE;text-align:center;}' +
       '#solver-snow{position:fixed;top:0;left:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483640;display:block;}' +
-      '@keyframes solverPanelIn{from{opacity:0;transform:translateY(14px) scale(.97);}to{opacity:1;transform:none;}}' +
+      '@keyframes solverPanelIn{from{opacity:0;transform:translateY(18px) scale(.985);}to{opacity:1;transform:none;}}' +
       '@keyframes solverCardIn{from{opacity:0;transform:translate(-50%,-8px) scale(.96);}to{opacity:1;transform:translate(-50%,0) scale(1);}}' +
       '@keyframes solverSpin{to{transform:rotate(360deg);}}' +
       '@keyframes solverPulse{0%,100%{transform:scale(1);}50%{transform:scale(.96);}}' +
@@ -3720,7 +3753,7 @@
       dragStart.curBottom = nb;
       var gearEl = document.getElementById('solver-gear-btn');
       if (gearEl) {
-        gearEl.style.right = (nr + 9) + 'px';
+        gearEl.style.right = (nr + 10) + 'px';
         gearEl.style.bottom = gearBottomOffset(nb) + 'px';
       }
     });
@@ -3772,20 +3805,22 @@
         '</div>' +
         '<div class="solver-sec">Підключення</div>' +
         '<div class="solver-providers">' +
-          '<button type="button" data-provider="gemini" class="solver-prov"><span class="solver-prov-ico">' + ICON.spark + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Gemini</span><span class="solver-prov-sub">Безкоштовно</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
-          '<button type="button" data-provider="groq" class="solver-prov"><span class="solver-prov-ico">' + ICON.wave + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Groq</span><span class="solver-prov-sub">Швидко</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
-          '<button type="button" data-provider="openrouter" class="solver-prov"><span class="solver-prov-ico">' + ICON.cloud + '</span><span class="solver-prov-txt"><span class="solver-prov-name">OpenRouter</span><span class="solver-prov-sub">Багато моделей</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
-          '<button type="button" data-provider="custom" class="solver-prov"><span class="solver-prov-ico">' + ICON.code + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Інший</span><span class="solver-prov-sub">URL + модель</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
+          '<button type="button" data-provider="gemini" class="solver-prov"><span class="solver-prov-ico">' + ICON.spark + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Gemini</span><span class="solver-prov-sub">≈30/день</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
+          '<button type="button" data-provider="groq" class="solver-prov"><span class="solver-prov-ico">' + ICON.wave + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Groq</span><span class="solver-prov-sub">≈40–60/день</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
+          '<button type="button" data-provider="openrouter" class="solver-prov"><span class="solver-prov-ico">' + ICON.cloud + '</span><span class="solver-prov-txt"><span class="solver-prov-name">OpenRouter</span><span class="solver-prov-sub">≈25–50/день</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
+          '<button type="button" data-provider="custom" class="solver-prov"><span class="solver-prov-ico">' + ICON.code + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Інший</span><span class="solver-prov-sub">свій API</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
         '</div>' +
         '<div class="solver-sec" id="solver-model-sec">Модель</div>' +
         '<div class="solver-models" id="solver-model-chips"></div>' +
-        '<div class="solver-sec" id="solver-limits-sec">Ліміти й залишок</div>' +
+        '<div class="solver-sec" id="solver-limits-sec">Ліміти й витрата</div>' +
         '<div class="solver-card solver-limits" id="solver-limits">' +
           '<div class="solver-limit-row"><span>Модель</span><b id="solver-limit-model">—</b></div>' +
-          '<div class="solver-limit-row"><span>Ліміт</span><b id="solver-limit-cap">—</b></div>' +
-          '<div class="solver-limit-row"><span>Сьогодні з цього пристрою</span><b id="solver-limit-today">0 зап.</b></div>' +
+          '<div class="solver-limit-row"><span>Оцінка ліміту</span><b id="solver-limit-cap">—</b></div>' +
+          '<div class="solver-limit-row"><span>Витрата на питання</span><b id="solver-limit-tokens">—</b></div>' +
+          '<div class="solver-limit-row"><span>Сьогодні з цього пристрою</span><b id="solver-limit-today">0 запитів</b></div>' +
           '<div class="solver-limit-row" id="solver-limit-live-row" style="display:none"><span>OpenRouter зараз</span><b id="solver-limit-live">—</b></div>' +
           '<div class="solver-limit-msg" id="solver-limit-pause" style="display:none"></div>' +
+          '<div class="solver-limit-note" id="solver-limit-shared"></div>' +
           '<div class="solver-limit-note" id="solver-limit-reset"></div>' +
           '<div class="solver-limit-note" id="solver-limit-note"></div>' +
           '<button type="button" id="solver-limit-refresh" class="solver-secondary" style="display:none">Оновити залишок OpenRouter</button>' +
@@ -3800,32 +3835,32 @@
           '</div>' +
           '<div class="solver-key-state" id="solver-key-state"><span class="solver-key-state-dot"></span><span id="solver-key-state-text">Ключ не вказано — без нього Solver не відповідатиме</span></div>' +
           '<div class="solver-note" id="solver-key-link-row" style="display:none"><a id="solver-key-link" href="#" target="_blank" rel="noopener">Де взяти ключ</a></div>' +
-          '<div class="solver-note" id="solver-connection-note">Зберігається лише на цьому пристрої. Запити йдуть напряму до провайдера.</div>' +
+          '<div class="solver-note" id="solver-connection-note">Ключі зберігаються лише на цьому пристрої; запити йдуть напряму до провайдера.</div>' +
         '</div>' +
-        '<div class="solver-sec">Пошук в інтернеті (Exa)</div>' +
+        '<div class="solver-sec">Пошук (Exa)</div>' +
         '<div class="solver-card">' +
           '<div class="solver-field"><label>Ключ Exa (необов’язково)</label><div class="solver-key-row"><input id="solver-exa-key-input" type="password" placeholder="Вставте ключ Exa; у пошук іде лише текст питання" autocapitalize="off" autocorrect="off" spellcheck="false"><button type="button" id="solver-exa-key-eye" class="solver-key-eye" aria-label="Показати ключ Exa">' + ICON.eye + '</button></div></div>' +
-          '<button type="button" data-exa-auto="1" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Використовувати Exa</span><span class="solver-row-sub">Вимкнений перемикач лишає ключ, але вимикає пошук</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
+          '<button type="button" data-exa-auto="1" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Використовувати Exa</span><span class="solver-row-sub">Другий запит до моделі; вимкнення зберігає ключ</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
         '</div>' +
         '<div class="solver-key-state" id="solver-exa-state"><span class="solver-key-state-dot"></span><span id="solver-exa-state-text" style="flex:1">Ключ Exa не додано</span><button type="button" id="solver-exa-clear" class="solver-key-remove" style="display:none">Видалити</button></div>' +
-        '<div class="solver-note">Необов’язково: Exa лише перевіряє відповідь за результатами пошуку. Ключ зберігається на пристрої й не надсилається на сервер Solver.</div>' +
-        '<div class="solver-sec">Вигляд</div>' +
+        '<div class="solver-note">Exa лише перевіряє відповідь за текстом питання; ключ зберігається на пристрої. Starter: $10 кредитів/міс (не накопичуються) ≈ 1 400 пошуків auto/міс (≈45/день); перевірка додає другий запит до моделі.</div>' +
+        '<div class="solver-sec">Вигляд і відповідь</div>' +
         '<div class="solver-card">' +
-          '<button type="button" data-effect="glass" class="solver-toggle-row"><span class="solver-ico">' + ICON.spark + '</span><span class="solver-row-txt"><span class="solver-row-title">Рідке скло</span><span class="solver-row-sub">Напівпрозорі поверхні з розмиттям фону</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
-          '<button type="button" data-effect="snow" class="solver-toggle-row"><span class="solver-ico">' + ICON.snow + '</span><span class="solver-row-txt"><span class="solver-row-title">Сніг</span><span class="solver-row-sub">Легкі сніжинки на фоні, не заважають дотикам</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
+          '<button type="button" data-effect="glass" class="solver-toggle-row"><span class="solver-ico">' + ICON.spark + '</span><span class="solver-row-txt"><span class="solver-row-title">Рідке скло</span><span class="solver-row-sub">Прозорий блюр і світлі блиски по краях</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
+          '<button type="button" data-effect="snow" class="solver-toggle-row"><span class="solver-ico">' + ICON.snow + '</span><span class="solver-row-txt"><span class="solver-row-title">Сніг</span><span class="solver-row-sub">Легкі сніжинки, не заважають дотикам</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
         '</div>' +
-        '<div class="solver-sec">Відповідь</div>' +
+        '<div class="solver-mini">Автоприховування</div>' +
         '<div class="solver-seg">' +
           '<button type="button" data-autohide="0" class="solver-seg-btn">Не ховати</button>' +
           '<button type="button" data-autohide="10" class="solver-seg-btn">10 с</button>' +
           '<button type="button" data-autohide="25" class="solver-seg-btn">25 с</button>' +
           '<button type="button" data-autohide="60" class="solver-seg-btn">60 с</button>' +
         '</div>' +
-        '<div class="solver-note" id="solver-autohide-hint">Відповідь зникає сама, щоб не висіти на екрані під час тесту.</div>' +
-        '<div class="solver-card" style="margin-top:8px">' +
+        '<div class="solver-note" id="solver-autohide-hint">Відповідь зникне сама — її можна показати знову тапом.</div>' +
+        '<div class="solver-card" style="margin-top:6px">' +
           '<button type="button" data-behavior="explain" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Коротке пояснення</span><span class="solver-row-sub">Показувати пояснення під відповіддю</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
         '</div>' +
-        '<div class="solver-sec">Глибина аналізу</div>' +
+        '<div class="solver-mini">Глибина аналізу</div>' +
         '<div class="solver-seg">' +
           '<button type="button" data-thinking="fast" class="solver-seg-btn">Швидкий</button>' +
           '<button type="button" data-thinking="standard" class="solver-seg-btn">Стандарт</button>' +
@@ -3853,14 +3888,14 @@
           '<div class="solver-ghost-preview">' + ICON.spark + '</div>' +
           '<div><div class="solver-ghost-hero-t">Відповідь видно, навіть коли кнопка майже невидима</div><div class="solver-ghost-hero-d">Кнопка ховається на звичайній прозорості, під час роботи стає помітнішою, а відповідь показується в окремій картці.</div></div>' +
         '</div>' +
-        '<div class="solver-sec">Приховати зайве</div>' +
+        '<div class="solver-mini">Приховати зайве</div>' +
         '<div class="solver-card">' +
           '<button type="button" data-ghost-toggle="on" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Ghost Mode</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
           '<button type="button" data-ghost-toggle="gear" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Ховати кнопку налаштувань</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
           '<button type="button" data-ghost-toggle="toast" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Без спливаючих підказок</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
           '<button type="button" data-ghost-toggle="highlight" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Не підсвічувати відповіді</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
         '</div>' +
-        '<div class="solver-sec">Прозорість кнопки</div>' +
+        '<div class="solver-mini">Прозорість кнопки</div>' +
         '<div class="solver-seg">' +
           '<button type="button" data-ghost-opacity="1" class="solver-seg-btn">100%</button>' +
           '<button type="button" data-ghost-opacity="0.5" class="solver-seg-btn">50%</button>' +
@@ -3868,8 +3903,9 @@
           '<button type="button" data-ghost-opacity="0.15" class="solver-seg-btn">15%</button>' +
           '<button type="button" data-ghost-opacity="0.05" class="solver-seg-btn">5%</button>' +
         '</div>' +
-        '<div class="solver-note">Швидке перемикання: утримуй кнопку ~0,7 с (якщо не увімкнено копіювання довгим натисканням). Подвійний тап приховує кнопку майже повністю.</div>' +
+        '<div class="solver-note">Утримуй кнопку ~0,7 с для Ghost Mode (якщо не увімкнено копіювання). Подвійний тап приховує кнопку майже повністю.</div>' +
       '</div>';
+
     document.body.appendChild(panel);
 
     ['pointerdown', 'mousedown', 'touchstart'].forEach(function (ev) {
@@ -4131,6 +4167,7 @@
     applySnow();
     applyGhost();
     applyStarPos();
+    document.documentElement.setAttribute('data-solver-panel', '0');
   }
   statsPing();
   buildButton();
