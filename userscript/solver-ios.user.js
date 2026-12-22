@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.9.3
-// @description  Плаваюча кнопка на сторінці тесту: читає питання і варіанти зі сторінки та показує літеру правильної відповіді. Працює на вашому API-ключі.
+// @version      0.10.0
+// @description  Плаваюча кнопка та картка відповіді на сторінці тесту: читає питання і варіанти зі сторінки та показує правильну відповідь. Працює на вашому API-ключі.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
 // @match        https://naurok.ua/*
@@ -26,7 +26,7 @@
   var SOLVER_TOKEN = '';
   // Має збігатися з @version у шапці: сервер показує цю версію в адмінці й
   // може заблокувати старі скрипти, вимагаючи перевстановити актуальний.
-  var SCRIPT_VERSION = '0.9.3';
+  var SCRIPT_VERSION = '0.10.0';
 
   // Anonymous usage statistics (same dashboard as Android): a random install
   // id kept in localStorage, install/daily-open pings. No question contents
@@ -115,9 +115,11 @@
   var LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
   var CYRILLIC_LETTERS = ['А', 'Б', 'В', 'Г', 'Д', 'Е', 'Є', 'Ж', 'З', 'И', 'І', 'Ї', 'Й', 'К', 'Л', 'М', 'Н', 'О', 'П', 'Р', 'С', 'Т', 'У', 'Ф', 'Х', 'Ц', 'Ч', 'Ш', 'Щ', 'Ь', 'Ю', 'Я'];
 
-  var lastAnswerState = null;
-  var btn, label, answerDetail, busy = false, gateBusy = false, revertTimer = null;
-  var SOLVER_UI_SELECTOR = '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-toast,#solver-blocked-notice';
+  var lastAnswerText = '';
+  var answerCard = null;
+  var btn, busy = false, gateBusy = false, revertTimer = null;
+  var btnDimmed = false;
+  var SOLVER_UI_SELECTOR = '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-answer-card,#solver-toast,#solver-blocked-notice,#solver-snow';
 
   function normalize(s) {
     return (s || '').replace(/\s+/g, ' ').trim();
@@ -485,66 +487,196 @@
     if (allowLater) blockedNoticeTimer = setTimeout(hideBlockedNotice, 12000);
   }
 
-  // Show the answer inside the floating control. `letter` is the answer
-  // letter(s) ("B" or "B, C"); `text` is the option text (optional). For open
-  // questions without a letter, the text itself becomes the main label.
-  function setPill(letter, text) {
-    if (!btn || !label) return;
-    var letterVal = String(letter == null ? '' : letter).trim();
-    var textVal = normalize(text || '');
-    if (!letterVal && textVal) {
-      // A text option that happens to start with a letter ("A ...", "B ...")
-      // may arrive as `letter`; keep it readable instead of treating it as a letter.
-      if (letterVal.length > 6 || (letterVal.length > 2 && !/^[A-H](?:\s*[,;]\s*[A-H])+$/i.test(letterVal))) {
-        textVal = normalize(letterVal + (textVal ? ' ' + textVal : ''));
-        letterVal = '';
+  // ---- Answer card: one clean rounded card that matches Solver 2.2.0 ----
+  // No nested frames and no extra «Відповідь» caption: a tiny brand star,
+  // a quiet copy/close pair, the answer itself and an optional Exa pill.
+  function copyTextToClipboard(text) {
+    var value = String(text == null ? '' : text);
+    if (!value) return Promise.resolve(false);
+    function legacyCopy() {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = value;
+        ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;top:-1000px;left:-1000px;opacity:0;';
+        document.body.appendChild(ta);
+        ta.select();
+        try { ta.setSelectionRange(0, value.length); } catch (e2) {}
+        var ok = false;
+        try { ok = document.execCommand('copy'); } catch (e3) {}
+        if (ta.parentNode) ta.parentNode.removeChild(ta);
+        return !!ok;
+      } catch (e) { return false; }
+    }
+    if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(value).then(function () { return true; }, function () { return legacyCopy(); });
+    }
+    return Promise.resolve(legacyCopy());
+  }
+
+  function pulseCopyFeedback() {
+    if (!btn) return;
+    btn.classList.remove('solver-copy-flash');
+    try { void btn.offsetWidth; } catch (e) {}
+    btn.classList.add('solver-copy-flash');
+    setTimeout(function () { if (btn) btn.classList.remove('solver-copy-flash'); }, 600);
+  }
+
+  function copyLastAnswer() {
+    if (!lastAnswerText) {
+      if (!ghostHideToast()) showToast('Ще немає відповіді для копіювання', 2500, true);
+      return;
+    }
+    copyTextToClipboard(lastAnswerText).then(function (ok) {
+      if (ok) {
+        pulseCopyFeedback();
+        if (!ghostHideToast()) showToast('Скопійовано', 2000);
+      } else if (!ghostHideToast()) {
+        showToast('Не вдалося скопіювати. Спробуйте виділити текст вручну.', 3200, true);
       }
-    }
-    var textOnly = false;
-    if (!letterVal && textVal) {
-      letterVal = textVal.length > 44 ? textVal.slice(0, 42) + '…' : textVal;
-      textVal = '';
-      textOnly = true;
-    }
-    label.textContent = letterVal;
-    if (answerDetail) {
-      if (textVal && letterVal && !textOnly) {
-        answerDetail.textContent = textVal.length > 64 ? textVal.slice(0, 62) + '…' : textVal;
-        answerDetail.style.display = '';
-      } else {
-        answerDetail.textContent = '';
-        answerDetail.style.display = 'none';
-      }
-    }
-    btn.classList.remove('solver-busy');
-    btn.classList.add('solver-pill');
-    btn.classList.toggle('solver-text-only', textOnly);
-    var len = letterVal.length;
-    label.style.fontSize = textOnly ? '' : (len <= 2 ? '27px' : (len <= 6 ? '20px' : (len <= 14 ? '16px' : '14px')));
-    btn.setAttribute('aria-label', 'Solver: відповідь ' + letterVal);
+    });
+  }
+
+  function hideAnswerCard() {
+    if (revertTimer) { clearTimeout(revertTimer); revertTimer = null; }
+    var old = document.getElementById('solver-answer-card');
+    if (old && old.parentNode) old.parentNode.removeChild(old);
+    answerCard = null;
     applyGhost();
   }
 
-  function revertPill() {
-    if (label) { label.textContent = ''; label.style.fontSize = ''; }
-    if (answerDetail) { answerDetail.textContent = ''; answerDetail.style.display = 'none'; }
-    if (btn) {
-      btn.classList.remove('solver-pill', 'solver-text-only');
-      btn.setAttribute('aria-label', 'Solver: отримати відповідь');
+  function showAnswerCard(opts) {
+    opts = opts || {};
+    if (!document.body) return;
+    hideAnswerCard();
+    var isError = !!opts.isError;
+    var verified = !!opts.verified;
+    var letter = normalize(opts.letter || '');
+    var text = normalize(opts.text || '');
+    var explanation = showExplanationOn() ? normalize(opts.explanation || '') : '';
+    var message = normalize(opts.message || '');
+    if (isError && !message) message = text || 'Не вдалося отримати відповідь.';
+    var copyValue = normalize(opts.copyText != null ? opts.copyText : (text || letter));
+
+    var card = document.createElement('div');
+    card.id = 'solver-answer-card';
+    card.className = 'solver-ui' + (isError ? ' is-error' : '') + (verified ? ' is-verified' : '');
+    card.setAttribute('role', isError ? 'alert' : 'status');
+    card.setAttribute('aria-live', 'polite');
+
+    var top = document.createElement('div');
+    top.className = 'solver-card-top';
+    var brand = document.createElement('span');
+    brand.className = 'solver-card-brand';
+    brand.innerHTML = ICON.spark;
+    top.appendChild(brand);
+    var spacer = document.createElement('span');
+    spacer.className = 'solver-card-sp';
+    top.appendChild(spacer);
+
+    var copyBtn = null;
+    if (!isError && copyValue) {
+      copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'solver-card-act';
+      copyBtn.setAttribute('data-card-copy', '1');
+      copyBtn.setAttribute('aria-label', 'Копіювати відповідь');
+      copyBtn.innerHTML = ICON.copy;
+      copyBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        copyTextToClipboard(copyValue).then(function (ok) {
+          if (ok) {
+            copyBtn.innerHTML = ICON.check;
+            copyBtn.classList.add('is-done');
+            pulseCopyFeedback();
+            if (!ghostHideToast()) showToast('Скопійовано', 2000);
+            setTimeout(function () {
+              if (copyBtn) {
+                copyBtn.innerHTML = ICON.copy;
+                copyBtn.classList.remove('is-done');
+              }
+            }, 1500);
+          } else if (!ghostHideToast()) {
+            showToast('Не вдалося скопіювати. Спробуйте ще раз.', 3000, true);
+          }
+        });
+      });
+      top.appendChild(copyBtn);
     }
-    if (revertTimer) { clearTimeout(revertTimer); revertTimer = null; }
-    lastAnswerState = null;
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'solver-card-act solver-card-close';
+    closeBtn.setAttribute('data-card-close', '1');
+    closeBtn.setAttribute('aria-label', 'Закрити');
+    closeBtn.innerHTML = ICON.close;
+    closeBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      hideAnswerCard();
+    });
+    top.appendChild(closeBtn);
+    card.appendChild(top);
+
+    var main = document.createElement('div');
+    main.className = 'solver-answer-main';
+    if (isError) {
+      card.classList.add('is-text', 'is-error-text');
+      main.textContent = message;
+      card.appendChild(main);
+    } else if (letter) {
+      card.classList.add('is-letter');
+      if (letter.length > 8) card.classList.add('is-long');
+      else if (letter.length > 2 || /[,;•]/.test(letter)) card.classList.add('is-multi');
+      main.textContent = letter;
+      card.appendChild(main);
+      if (text) {
+        var body = document.createElement('div');
+        body.className = 'solver-answer-body';
+        body.textContent = text;
+        card.appendChild(body);
+      }
+    } else {
+      card.classList.add('is-text');
+      main.textContent = text || message;
+      card.appendChild(main);
+    }
+
+    if (!isError && explanation) {
+      var explain = document.createElement('div');
+      explain.className = 'solver-answer-explain';
+      explain.textContent = explanation;
+      card.appendChild(explain);
+    }
+    if (verified) {
+      var verify = document.createElement('div');
+      verify.className = 'solver-answer-verify';
+      verify.textContent = '✓ Перевірено з пошуком (Exa)';
+      card.appendChild(verify);
+    }
+    ['pointerdown', 'mousedown', 'touchstart', 'click'].forEach(function (ev) {
+      card.addEventListener(ev, function (e) { e.stopPropagation(); }, { passive: true });
+    });
+    document.body.appendChild(card);
+    answerCard = card;
+    var ms = opts.autoHideMs != null ? opts.autoHideMs : autoRevertMs();
+    if (ms > 0) revertTimer = setTimeout(hideAnswerCard, ms);
     applyGhost();
+  }
+
+  function showErrorCard(message, ms) {
+    showAnswerCard({ isError: true, message: message, autoHideMs: ms == null ? 9000 : ms });
+  }
+
+  function rememberAnswerText(ans, letter) {
+    var t = ans && ans.text ? normalize(ans.text) : '';
+    if (!t && letter) t = normalize(letter);
+    if (t) lastAnswerText = t;
   }
 
   function setBusy(on) {
     if (!btn) return;
     if (on) {
-      btn.classList.remove('solver-pill', 'solver-text-only');
       btn.classList.add('solver-busy');
       btn.setAttribute('aria-busy', 'true');
-      if (label) { label.textContent = ''; label.style.fontSize = ''; }
-      if (answerDetail) { answerDetail.textContent = ''; answerDetail.style.display = 'none'; }
     } else {
       btn.classList.remove('solver-busy');
       btn.removeAttribute('aria-busy');
@@ -570,11 +702,6 @@
     } catch (e) {}
     if (v <= 0) return 0;
     return Math.max(5, Math.min(120, v)) * 1000;
-  }
-  function scheduleRevert() {
-    if (revertTimer) { clearTimeout(revertTimer); revertTimer = null; }
-    var ms = autoRevertMs();
-    if (ms > 0) revertTimer = setTimeout(revertPill, ms);
   }
 
   var markedEls = [];
@@ -608,10 +735,10 @@
       });
     }
     targets.forEach(function (target, i) {
-      target.style.outline = '2.5px solid #12B76A';
+      target.style.outline = '2.5px solid #4BD3A2';
       target.style.outlineOffset = '2px';
-      target.style.background = 'rgba(18,183,106,.14)';
-      target.style.boxShadow = '0 0 0 6px rgba(18,183,106,.10)';
+      target.style.background = 'rgba(75,211,162,.14)';
+      target.style.boxShadow = '0 0 0 6px rgba(75,211,162,.10)';
       if (i === 0 && target.scrollIntoView) target.scrollIntoView({ block: 'center', behavior: 'smooth' });
       markedEls.push(target);
     });
@@ -2337,6 +2464,8 @@
     if (!candidates.length && !canUsePremium) return Promise.reject(new Error('provider incomplete'));
     var idx = 0;
     var attempted = 0;
+    var lastErr = null;
+    var lastStatusErr = null;
     var deadline = Date.now() + 90000;
     function premiumFallback(ownError) {
       if (!premiumActive()) return Promise.reject(ownError || new Error('provider incomplete'));
@@ -2365,6 +2494,8 @@
         }).catch(function (err) {
           var now = Date.now();
           var st = err && err.status;
+          if (st) lastStatusErr = err;
+          else lastErr = err;
           if (st === 429 || st === 402) {
             var until = (err && err.untilMs) || (st === 402 ? now + 30 * 60 * 1000 : nextResetMs(cand.prov)) || (now + 60 * 1000);
             if (until > now) setPause(cand.prov, cand.key, cand.cfg.model, until);
@@ -2377,7 +2508,7 @@
         });
       }
       var ownError = candidates.length
-        ? new Error(attempted === 0 ? 'all paused' : 'all models failed')
+        ? (attempted === 0 ? new Error('all paused') : (lastStatusErr || lastErr || new Error('all models failed')))
         : null;
       return premiumFallback(ownError);
     }
@@ -2388,30 +2519,32 @@
     if (e && e.premiumMessage) return e.premiumMessage;
     var m = String((e && e.message) || '');
     if (m === 'all models failed') {
-      return 'Не вдалося отримати відповідь: усі доступні моделі зараз недоступні. Перевірте ключі в Налаштуваннях або спробуйте пізніше.';
+      return 'Не вдалося отримати відповідь: усі доступні моделі зараз недоступні. Перевірте API-ключі в Налаштуваннях або спробуйте пізніше.';
     }
     if (m === 'all paused') {
-      return 'Усі доступні моделі тимчасово на паузі через ліміт. Спробуйте пізніше або додайте інший ключ.';
+      return 'Усі моделі тимчасово на паузі через ліміт провайдера. Спробуйте пізніше або додайте інший ключ.';
     }
-    if (m === 'Failed to fetch' || m === 'Load failed' || m === 'NetworkError when attempting to fetch resource.') {
-      return 'Немає зв’язку з провайдером. Перевірте інтернет.';
+    if (m === 'Failed to fetch' || m === 'Load failed' || m === 'NetworkError when attempting to fetch resource.' ||
+        (e && e.name === 'AbortError') || /timeout|aborted/i.test(m)) {
+      return 'Немає зв’язку з провайдером або запит перевищив час очікування. Перевірте інтернет і спробуйте ще раз.';
     }
-    if (m === 'provider incomplete') return 'Додайте API-ключ у налаштуваннях';
+    if (m === 'provider incomplete') return 'Додайте API-ключ у Налаштуваннях.';
     var code = (m.match(/\((\d{3})\)/) || [])[1] || '';
-    if (code === '401' || code === '403') return 'Ключ не підходить або немає доступу до моделі';
-    if (code === '402') return 'На ключі закінчилися кошти або ліміт';
-    if (code === '404') return 'Модель не знайдена. Перевірте ID моделі';
+    if (code === '401' || code === '403') return 'Ключ не підходить або немає доступу до цієї моделі. Перевірте ключ у Налаштуваннях.';
+    if (code === '402') return 'На ключі закінчилися кошти або ліміт. Виберіть іншу модель або перевірте баланс.';
+    if (code === '404') return 'Модель не знайдена. Виберіть іншу модель у Налаштуваннях.';
     if (code === '429') {
       var until = (e && e.untilMs) || (prov ? nextResetMs(prov) : 0);
       if (until && until > Date.now()) {
         return 'Ліміт провайдера вичерпано. Наступна спроба — о ' + clockText(until) +
           ' (через ' + formatDuration(until - Date.now()) + '). Виберіть іншу модель.';
       }
-      return 'Ліміт провайдера вичерпано. Зачекайте або змініть модель';
+      return 'Ліміт провайдера вичерпано. Зачекайте або виберіть іншу модель.';
     }
-    if (code === '400') return 'Провайдер відхилив запит. Перевірте модель';
-    if (/empty provider answer/.test(m)) return 'Модель не дала відповідь. Спробуйте іншу модель';
-    return 'Не вдалося отримати відповідь. Спробуйте ще раз';
+    if (code === '400') return 'Провайдер відхилив запит. Перевірте вибрану модель у Налаштуваннях.';
+    if (code && /^5/.test(code)) return 'Провайдер тимчасово недоступний. Спробуйте ще раз або виберіть іншу модель.';
+    if (/empty provider answer/.test(m)) return 'Модель не дала відповідь. Спробуйте ще раз або виберіть іншу модель.';
+    return 'Не вдалося отримати відповідь. Перевірте інтернет і спробуйте ще раз.';
   }
 
   // The kill switch / version block is checked through the stats endpoint;
@@ -2473,7 +2606,7 @@
     if (!useDirectProvider() && !premiumActive()) {
       var panel = document.getElementById('solver-settings-panel');
       if (panel) setPanelOpen(panel, true);
-      if (!ghostHideToast()) showToast('Спочатку додайте свій API-ключ у налаштуваннях', 4500, true);
+      if (!ghostHideToast()) showToast('Спочатку додайте API-ключ у Налаштуваннях', 4500, true);
       return;
     }
     var solveStartedMs = Date.now();
@@ -2484,13 +2617,12 @@
     var selectedText = getSelectedText();
     if (selectedText) question = selectedText;
     if ((!question || question.length < 15) && !options.length) {
-      if (!ghostHideToast()) showToast('Не знайдено питання на сторінці');
+      if (!ghostHideToast()) showToast('Не знайдено питання на сторінці. Відкрийте тест або виділіть текст питання.', 4000, true);
       return;
     }
     busy = true;
-    if (revertTimer) { clearTimeout(revertTimer); revertTimer = null; }
+    hideAnswerCard();
     clearMarked();
-    lastAnswerState = null;
     setBusy(true);
 
     var optionTexts = options.map(function (o) { return o.text; });
@@ -2502,20 +2634,15 @@
       if (cachedLetter || cachedText) {
         busy = false;
         setBusy(false);
-        lastAnswerState = {
-          question: question,
-          optionTexts: optionTexts,
-          options: options,
-          pageText: '',
-          ans: cached,
-          sig: sig,
-          searchUsed: false,
-          startedMs: solveStartedMs
-        };
-        setPill(cachedLetter, cached.text || '');
+        rememberAnswerText(cached, cachedLetter);
+        showAnswerCard({
+          letter: cachedLetter,
+          text: cached.text || '',
+          explanation: cached.explanation || '',
+          verified: false,
+          copyText: lastAnswerText
+        });
         markOption(options, cached);
-        if (!ghostHideToast()) showToast(cachedLetter ? ('Відповідь: ' + cachedLetter + (cachedText ? ' — ' + cachedText.slice(0, 80) : '')) : cachedText.slice(0, 120), 6000);
-        scheduleRevert();
         return;
       }
     }
@@ -2542,21 +2669,16 @@
         var letter = answerLetterOf(ans);
         var text = ans && ans.text ? normalize(ans.text) : '';
         if (letter || text) {
-          lastAnswerState = {
-            question: question,
-            optionTexts: optionTexts,
-            options: options,
-            pageText: page,
-            ans: ans,
-            sig: sig,
-            searchUsed: exaUsed,
-            startedMs: solveStartedMs
-          };
-          setPill(letter, ans.text || '');
+          rememberAnswerText(ans, letter);
+          showAnswerCard({
+            letter: letter,
+            text: text,
+            explanation: ans && ans.explanation ? ans.explanation : '',
+            verified: exaUsed,
+            copyText: lastAnswerText
+          });
           setCachedAnswer(sig, ans);
           markOption(options, ans);
-          if (!ghostHideToast()) showToast(letter ? ('Відповідь: ' + letter + (text ? ' — ' + text.slice(0, 80) : '')) : text.slice(0, 120), 6000);
-          scheduleRevert();
           statsAnswer('answer_success', {
             mode: 'IOS',
             durationMs: Date.now() - solveStartedMs,
@@ -2567,20 +2689,18 @@
             optionsCount: optionTexts.length
           });
         } else {
-          if (!ghostHideToast()) showToast('Не вдалося отримати відповідь', 4000, true);
-          revertPill();
+          showErrorCard('Модель не дала відповідь. Спробуйте ще раз або виберіть іншу модель.', 9000);
         }
       })
       .catch(function (e) {
         var errText = providerErrorMessage(e, selectedProvider());
-        if (!ghostHideToast()) showToast(errText, 4500, true);
+        showErrorCard(errText, 9000);
         statsAnswer('answer_error', {
           mode: 'IOS',
           durationMs: Date.now() - solveStartedMs,
           keyIndex: lastAnswerViaPremium ? 75 : providerCode(selectedProvider()),
           error: errText.slice(0, 120)
         });
-        revertPill();
       })
       .finally(function () {
         busy = false;
@@ -2644,7 +2764,8 @@
     var box = panel.querySelector('#solver-summary');
     var ah = autoRevertMs();
     var ahLabel = ah > 0 ? (Math.round(ah / 1000) + ' с') : 'не ховається';
-    var parts = [ahLabel, thinkingLabel(thinkingLevel()), ghostOn() ? 'Ghost увімк.' : 'Ghost вимк.'];
+    var parts = [ahLabel, thinkingLabel(thinkingLevel()), glassOn() ? 'Скло' : 'Щільно'];
+    if (ghostOn()) parts.push('Ghost');
     if (title) title.textContent = providerDisplayName(prov) + (cfg.model ? ' · ' + cfg.model : '');
     if (sub) {
       if (directReady) {
@@ -2703,7 +2824,7 @@
           liveEl.textContent = q.remaining + ' із ' + q.limit +
             (q.keys > 1 ? ' (на ' + q.keys + ' ключі)' : '') +
             ' · о ' + clockText(q.at) + ' за київським часом';
-          liveEl.style.color = q.remaining > 0 ? '#86EFAC' : '#FCD34D';
+          liveEl.style.color = q.remaining > 0 ? '#4BD3A2' : '#F0B45C';
         } else {
           liveRow.style.display = 'none';
         }
@@ -2754,6 +2875,9 @@
   function refreshExaControls(panel) {
     if (!panel) return;
     var key = exaKey();
+    var exaInput = panel.querySelector('#solver-exa-key-input');
+    var typed = exaInput ? exaInput.value.trim() : '';
+    var hasKey = !!key || !!typed;
     var state = panel.querySelector('#solver-exa-state');
     var text = panel.querySelector('#solver-exa-state-text');
     var clearBtn = panel.querySelector('#solver-exa-clear');
@@ -2762,6 +2886,9 @@
       if (key) {
         state.className = 'solver-key-state is-saved';
         text.textContent = 'Ключ Exa додано · ' + maskKey(key);
+      } else if (typed) {
+        state.className = 'solver-key-state is-dirty';
+        text.textContent = 'Новий ключ Exa — натисніть «Зберегти», щоб додати';
       } else {
         state.className = 'solver-key-state is-empty';
         text.textContent = 'Ключ Exa не додано — перевірка з пошуком вимкнена';
@@ -2770,10 +2897,10 @@
     if (clearBtn) clearBtn.style.display = key ? 'inline-block' : 'none';
     var toggle = panel.querySelector('[data-exa-auto]');
     if (toggle) {
-      toggle.disabled = !key;
-      toggle.style.opacity = key ? '' : '0.45';
-      toggle.setAttribute('aria-disabled', key ? 'false' : 'true');
-      if (key && exaAutoOn()) toggle.classList.add('solver-chip-active');
+      toggle.disabled = !hasKey;
+      toggle.style.opacity = hasKey ? '' : '0.45';
+      toggle.setAttribute('aria-disabled', hasKey ? 'false' : 'true');
+      if (hasKey && exaAutoOn()) toggle.classList.add('solver-chip-active');
       else toggle.classList.remove('solver-chip-active');
     }
   }
@@ -2935,8 +3062,12 @@
     refreshLimitsPanel(panel, prov, cfg, isCustom);
     var saveLabel = panel.querySelector('#solver-save-label');
     if (saveLabel) saveLabel.textContent = 'Зберегти';
+    var inputs = panel.querySelectorAll('input');
+    inputs.forEach(function (inp) { inp.setAttribute('autocomplete', 'off'); });
     var deleteBtn = panel.querySelector('#solver-delete-key');
     if (deleteBtn) deleteBtn.style.display = providerKeys(prov).length ? 'flex' : 'none';
+    refreshEffectControls(panel);
+    refreshBehaviorControls(panel);
     refreshGhostControls(panel);
     refreshThinkingControls(panel);
     refreshAutoHideControls(panel);
@@ -2963,6 +3094,7 @@
     if (!panel) return;
     panel.style.display = open ? 'block' : 'none';
     if (open) {
+      hideAnswerCard();
       var keyInp = panel.querySelector('#solver-or-key-input');
       if (keyInp) keyInp.value = '';
       var exaInpOpen = panel.querySelector('#solver-exa-key-input');
@@ -2978,6 +3110,15 @@
     }
   }
 
+  function lsFlag(key, def) {
+    try {
+      var v = localStorage.getItem(key);
+      return v === null ? def : v === '1';
+    } catch (e) { return def; }
+  }
+  function lsSetFlag(key, on) {
+    try { localStorage.setItem(key, on ? '1' : '0'); } catch (e) {}
+  }
   function ghostOn() {
     try { return localStorage.getItem('solver_ghost') === '1'; } catch (e) { return false; }
   }
@@ -2996,30 +3137,176 @@
   function ghostHideToast() {
     return ghostOn() && ghostFlag('solver_ghost_toast', true);
   }
+  function glassOn() {
+    try { return localStorage.getItem('solver_glass') !== '0'; } catch (e) { return true; }
+  }
+  function snowOn() {
+    try { return localStorage.getItem('solver_snow') !== '0'; } catch (e) { return true; }
+  }
+  function doubleTapHideOn() {
+    try { return localStorage.getItem('solver_double_tap_hide') !== '0'; } catch (e) { return true; }
+  }
+  function copyAnswerOnLongPress() { return lsFlag('solver_copy_answer_long', false); }
+  function showExplanationOn() { return lsFlag('solver_show_explanation', false); }
+
+  function applyGlass() {
+    var root = document.documentElement;
+    if (root) root.setAttribute('data-solver-glass', glassOn() ? '1' : '0');
+  }
+
+  // Very light snow: a single fixed, click-through canvas with 24 tiny
+  // pre-computed flakes. Turning the setting off removes the canvas and
+  // cancels the animation loop completely.
+  var snowCanvas = null, snowRaf = null, snowFlakes = null;
+  var snowW = 0, snowH = 0, snowDpr = 1, snowReduced = false, snowResizeBound = false;
+  function buildSnowFlakes() {
+    if (snowFlakes) return snowFlakes;
+    var seed = 20261221;
+    function next() {
+      seed = (seed * 1664525 + 1013904223) % 4294967296;
+      return seed / 4294967296;
+    }
+    snowFlakes = [];
+    for (var i = 0; i < 24; i++) {
+      snowFlakes.push({
+        x: 0.04 + next() * 0.92,
+        start: next(),
+        radius: 0.9 + next() * 1.4,
+        alpha: 0.15 + next() * 0.17,
+        sway: 0.012 + next() * 0.022,
+        cycles: i % 2 === 0 ? 1 : 2,
+        phase: next() * Math.PI * 2
+      });
+    }
+    return snowFlakes;
+  }
+  function sizeSnowCanvas() {
+    if (!snowCanvas) return;
+    var dpr = Math.min(2, window.devicePixelRatio || 1);
+    snowDpr = dpr;
+    snowW = window.innerWidth || document.documentElement.clientWidth || 390;
+    snowH = window.innerHeight || document.documentElement.clientHeight || 844;
+    snowCanvas.width = Math.max(1, Math.round(snowW * dpr));
+    snowCanvas.height = Math.max(1, Math.round(snowH * dpr));
+    snowCanvas.style.width = snowW + 'px';
+    snowCanvas.style.height = snowH + 'px';
+  }
+  function paintSnow(now) {
+    if (!snowCanvas) return;
+    var ctx = null;
+    try { ctx = snowCanvas.getContext('2d'); } catch (e) { return; }
+    if (!ctx) return;
+    ctx.setTransform(snowDpr, 0, 0, snowDpr, 0, 0);
+    ctx.clearRect(0, 0, snowW, snowH);
+    var t = ((now || 0) % 18000) / 18000;
+    if (snowReduced) t = 0.42;
+    var flakes = buildSnowFlakes();
+    for (var i = 0; i < flakes.length; i++) {
+      var f = flakes[i];
+      var ph = (t + f.start) % 1;
+      var y = (ph * 1.10 - 0.05) * snowH;
+      var x = f.x * snowW + Math.sin(ph * Math.PI * 2 * f.cycles + f.phase) * f.sway * snowW;
+      ctx.beginPath();
+      ctx.fillStyle = 'rgba(174,184,234,' + f.alpha.toFixed(3) + ')';
+      ctx.arc(x, y, f.radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  function stopSnow() {
+    if (snowRaf) {
+      try { cancelAnimationFrame(snowRaf); } catch (e) {}
+      snowRaf = null;
+    }
+    if (snowCanvas && snowCanvas.parentNode) snowCanvas.parentNode.removeChild(snowCanvas);
+    snowCanvas = null;
+  }
+  function startSnowLoop() {
+    if (snowRaf) {
+      try { cancelAnimationFrame(snowRaf); } catch (e) {}
+      snowRaf = null;
+    }
+    if (!snowCanvas || snowReduced) return;
+    function tick(now) {
+      if (!snowCanvas) { snowRaf = null; return; }
+      if (!document.hidden) paintSnow(now);
+      snowRaf = requestAnimationFrame(tick);
+    }
+    snowRaf = requestAnimationFrame(tick);
+  }
+  function applySnow() {
+    if (!snowOn()) { stopSnow(); return; }
+    if (!document.body) return;
+    if (!snowCanvas || !snowCanvas.parentNode) {
+      snowCanvas = document.createElement('canvas');
+      snowCanvas.id = 'solver-snow';
+      snowCanvas.setAttribute('aria-hidden', 'true');
+      snowCanvas.style.cssText = 'position:fixed;top:0;left:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483640;display:block;';
+      document.body.appendChild(snowCanvas);
+    }
+    try {
+      snowReduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (e) { snowReduced = false; }
+    if (!snowResizeBound) {
+      snowResizeBound = true;
+      window.addEventListener('resize', function () {
+        if (snowCanvas) {
+          sizeSnowCanvas();
+          paintSnow((window.performance && performance.now) ? performance.now() : Date.now());
+        }
+      });
+    }
+    sizeSnowCanvas();
+    paintSnow((window.performance && performance.now) ? performance.now() : Date.now());
+    if (!snowReduced) startSnowLoop();
+  }
+
   function applyGhost() {
     var on = ghostOn();
     var b = document.getElementById('solver-star-btn');
     if (b) {
-      var op = on ? ghostOpacity() : 1;
-      b.style.opacity = on ? String(op) : '';
+      var base = on ? ghostOpacity() : 1;
+      if (btnDimmed) base = Math.max(0.08, Math.min(0.16, base * 0.16));
+      var active = b.classList.contains('solver-busy') || !!document.getElementById('solver-answer-card');
+      if (on && active && !btnDimmed) base = Math.max(base, 0.72);
+      b.style.opacity = String(base);
       if (on) b.classList.add('solver-ghost');
       else b.classList.remove('solver-ghost');
-      // When the resting button is almost invisible in Ghost Mode, keeping the
-      // answer at that same 5–15% opacity makes it unreadable (opacity fades
-      // the text together with the background, so contrast collapses). While
-      // an answer is shown the control switches to a small neutral glass chip
-      // with a readable floor of 72%; afterwards it returns to the chosen
-      // low opacity. No toast and no highlight are shown in this mode.
-      var answering = b.classList.contains('solver-pill') || b.classList.contains('solver-busy');
-      if (on && answering) {
-        b.style.opacity = String(Math.max(op, 0.72));
-        b.classList.add('solver-ghost-answer');
-      } else {
-        b.classList.remove('solver-ghost-answer');
-      }
+      if (btnDimmed) b.classList.add('solver-dimmed');
+      else b.classList.remove('solver-dimmed');
     }
     var g = document.getElementById('solver-gear-btn');
     if (g) g.style.display = (on && ghostFlag('solver_ghost_gear', true)) ? 'none' : 'flex';
+    var root = document.documentElement;
+    if (root) root.setAttribute('data-solver-ghost', on ? '1' : '0');
+  }
+
+  function toggleDimmed() {
+    if (!doubleTapHideOn()) return;
+    btnDimmed = !btnDimmed;
+    applyGhost();
+  }
+
+  function refreshEffectControls(panel) {
+    if (!panel) return;
+    panel.querySelectorAll('[data-effect]').forEach(function (row) {
+      var k = row.getAttribute('data-effect');
+      var active = k === 'glass' ? glassOn() : (k === 'snow' ? snowOn() : false);
+      if (active) row.classList.add('solver-chip-active');
+      else row.classList.remove('solver-chip-active');
+    });
+    refreshPanelSummary(panel);
+  }
+  function refreshBehaviorControls(panel) {
+    if (!panel) return;
+    panel.querySelectorAll('[data-behavior]').forEach(function (row) {
+      var k = row.getAttribute('data-behavior');
+      var active = k === 'doubletap'
+        ? doubleTapHideOn()
+        : (k === 'copy' ? copyAnswerOnLongPress() : (k === 'explain' ? showExplanationOn() : false));
+      if (active) row.classList.add('solver-chip-active');
+      else row.classList.remove('solver-chip-active');
+    });
+    refreshPanelSummary(panel);
   }
   function refreshAutoHideControls(panel) {
     if (!panel) return;
@@ -3048,7 +3335,7 @@
   }
   function toggleGhost() {
     var now = !ghostOn();
-    try { localStorage.setItem('solver_ghost', now ? '1' : '0'); } catch (e) {}
+    lsSetFlag('solver_ghost', now);
     applyGhost();
     if (!now) showToast('Ghost Mode вимкнено', 2000);
     else if (!ghostHideToast()) showToast('Ghost Mode увімкнено', 2000);
@@ -3090,6 +3377,8 @@
     shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5.2c0 4.5-2.9 8.1-7 9.8-4.1-1.7-7-5.3-7-9.8V6l7-3z"/><path d="M12 8.2v4.6"/><circle cx="12" cy="15.9" r=".9" fill="currentColor" stroke="none"/></svg>',
     sliders: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M4 7.5h9M17.5 7.5H20M4 16.5h2.5M11 16.5h9"/><circle cx="15.2" cy="7.5" r="2.3"/><circle cx="8.8" cy="16.5" r="2.3"/></svg>',
     check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.6l4.4 4.4L19 7.4"/></svg>',
+    copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="10" height="10" rx="2.2"/><path d="M15.5 8.5V6.8A2.3 2.3 0 0 0 13.2 4.5H6.8A2.3 2.3 0 0 0 4.5 6.8v6.4a2.3 2.3 0 0 0 2.3 2.3h1.7"/></svg>',
+    snow: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 3.2v17.6M4.4 7.6l15.2 8.8M19.6 7.6L4.4 16.4M9.4 5.2L12 7.4l2.6-2.2M9.4 18.8L12 16.6l2.6 2.2"/></svg>',
     chev: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5.5l6.5 6.5L9 18.5"/></svg>',
     back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5.5L8.5 12 15 18.5"/></svg>',
     cloud: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.2 18.5h9.3a4 4 0 0 0 .7-7.94A5.6 5.6 0 0 0 6.3 9.6 4.5 4.5 0 0 0 7.2 18.5z"/></svg>',
@@ -3111,192 +3400,227 @@
       document.head.appendChild(style);
     }
     style.textContent =
-      '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-toast,#solver-blocked-notice{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;-webkit-tap-highlight-color:transparent;}' +
-      '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-blocked-notice{box-sizing:border-box;}' +
-      '#solver-settings-panel *,#solver-star-btn *,#solver-gear-btn *,#solver-blocked-notice *{box-sizing:border-box;}' +
-      /* floating button */
-      '#solver-star-btn{position:fixed;right:16px;bottom:calc(24px + env(safe-area-inset-bottom));width:60px;height:60px;padding:0;margin:0;border-radius:999px;border:1px solid rgba(255,255,255,.24);background:linear-gradient(155deg,rgba(48,57,86,.86),rgba(15,18,30,.92));color:#fff;display:flex;align-items:center;justify-content:center;gap:8px;z-index:2147483647;cursor:pointer;overflow:hidden;backdrop-filter:blur(20px) saturate(1.6);-webkit-backdrop-filter:blur(20px) saturate(1.6);box-shadow:0 14px 34px rgba(8,12,30,.36),0 2px 8px rgba(8,12,30,.20),inset 0 1px 0 rgba(255,255,255,.28),inset 0 -1px 0 rgba(255,255,255,.06);touch-action:none;user-select:none;-webkit-user-select:none;transition:transform .18s cubic-bezier(.3,1.4,.4,1),opacity .22s ease,width .22s ease,height .22s ease,border-radius .22s ease,background .2s ease,box-shadow .2s ease;}' +
-      '#solver-star-btn:active{transform:scale(.93);}' +
-      '#solver-star-btn .solver-mark{width:38px;height:38px;border-radius:50%;flex:0 0 38px;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(145deg,#FF7A45,#FF3D6E);box-shadow:0 5px 14px rgba(255,80,90,.38),inset 0 1px 0 rgba(255,255,255,.45);transition:width .22s ease,height .22s ease,flex-basis .22s ease,background .2s ease,box-shadow .2s ease;}' +
-      '#solver-star-btn .solver-mark svg{width:21px;height:21px;display:block;}' +
-      '#solver-star-btn #solver-answer{display:none;flex-direction:column;align-items:flex-start;justify-content:center;min-width:0;text-align:left;}' +
-      '#solver-label{font:800 27px/1 -apple-system,"SF Pro Display",system-ui,sans-serif;letter-spacing:.01em;color:#fff;}' +
-      '#solver-answer-detail{display:none;margin-top:3px;font:600 11.5px/1.25 system-ui,sans-serif;color:rgba(255,255,255,.86);max-width:min(42vw,220px);overflow:hidden;}' +
-      '#solver-star-btn.solver-pill #solver-answer-detail{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;}' +
-      '#solver-star-btn .solver-spinner{display:none;position:absolute;width:26px;height:26px;border-radius:50%;border:2.6px solid rgba(255,255,255,.22);border-top-color:#fff;animation:solverSpin .75s linear infinite;}' +
-      /* answer pill */
-      '#solver-star-btn.solver-pill{width:auto;height:auto;min-height:56px;padding:7px 17px 7px 9px;max-width:76vw;border-radius:999px;background:linear-gradient(135deg,#FF6A3D 0%,#FF3D6E 100%);border-color:rgba(255,255,255,.36);box-shadow:0 14px 32px rgba(255,75,95,.38),inset 0 1px 0 rgba(255,255,255,.42);}' +
-      '#solver-star-btn.solver-pill #solver-answer{display:flex;}' +
-      '#solver-star-btn.solver-pill .solver-mark{width:36px;height:36px;flex-basis:36px;background:rgba(255,255,255,.20);box-shadow:inset 0 1px 0 rgba(255,255,255,.42);}' +
-      '#solver-star-btn.solver-pill .solver-mark svg{width:19px;height:19px;}' +
-      '#solver-star-btn.solver-text-only{padding:11px 16px 11px 13px;max-width:70vw;}' +
-      '#solver-star-btn.solver-text-only .solver-mark{display:none;}' +
-      '#solver-star-btn.solver-text-only #solver-label{font:700 13.5px/1.28 system-ui,sans-serif;letter-spacing:0;white-space:normal;text-align:left;}' +
-      /* busy */
-      '#solver-star-btn.solver-busy .solver-mark{opacity:0;transform:scale(.6);}' +
+      '#solver-star-btn,#solver-gear-btn,#solver-settings-panel,#solver-answer-card,#solver-toast,#solver-blocked-notice{--sv-bg:#090B12;--sv-card:#15192B;--sv-card2:#111421;--sv-soft:#1C2137;--sv-soft2:#262C48;--sv-stroke:#252B45;--sv-stroke2:#343B5D;--sv-ink:#F4F6FD;--sv-body:#C8CDE4;--sv-muted:#9CA4C8;--sv-faint:#838CB2;--sv-accent:#A4ABFF;--sv-accent2:#C2A7FF;--sv-accent-fill:#5A5FEA;--sv-accent-deep:#C7CCFF;--sv-accent-soft:#1D2244;--sv-accent-soft2:#262C5C;--sv-success:#4BD3A2;--sv-success-soft:#102C24;--sv-warning:#F0B45C;--sv-warning-soft:#2E2515;--sv-danger:#F28D95;--sv-danger-soft:#341B22;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;-webkit-tap-highlight-color:transparent;box-sizing:border-box;}' +
+      '#solver-settings-panel *,#solver-star-btn *,#solver-gear-btn *,#solver-answer-card *,#solver-toast *,#solver-blocked-notice *{box-sizing:border-box;}' +
+      /* floating button: Solver 2.2.0 logo — charcoal squircle, white star */
+      '#solver-star-btn{position:fixed;right:16px;bottom:calc(24px + env(safe-area-inset-bottom));width:60px;height:60px;padding:0;margin:0;border-radius:19px;border:1px solid #3A3A46;background:linear-gradient(155deg,#2B2B34 0%,#0A0A0F 100%);color:#fff;display:flex;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;overflow:hidden;box-shadow:0 14px 30px rgba(0,0,0,.42),0 3px 8px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.10);touch-action:none;user-select:none;-webkit-user-select:none;transition:transform .18s cubic-bezier(.3,1.4,.4,1),opacity .26s ease,background .2s ease,box-shadow .2s ease,border-color .2s ease;}' +
+      '#solver-star-btn:active{transform:scale(.94);}' +
+      '#solver-star-btn .solver-mark{width:34px;height:34px;border-radius:0;flex:0 0 34px;display:flex;align-items:center;justify-content:center;color:#fff;background:none;box-shadow:none;transition:opacity .18s ease,transform .18s ease;}' +
+      '#solver-star-btn .solver-mark svg{width:27px;height:27px;display:block;}' +
+      '#solver-star-btn .solver-spinner{display:none;position:absolute;top:5px;right:5px;bottom:5px;left:5px;border-radius:14px;border:1.5px solid rgba(164,171,255,.20);border-top-color:#A4ABFF;border-right-color:rgba(164,171,255,.55);animation:solverSpin .8s linear infinite;pointer-events:none;}' +
+      '#solver-star-btn.solver-busy .solver-mark{opacity:.38;transform:scale(.86);}' +
       '#solver-star-btn.solver-busy .solver-spinner{display:block;}' +
-      /* ghost (stealth) mode */
-      '#solver-star-btn.solver-ghost{box-shadow:none;border-color:rgba(255,255,255,.26);transition:transform .18s cubic-bezier(.3,1.4,.4,1),opacity .22s ease,width .22s ease,height .22s ease,border-radius .22s ease,background .2s ease;}' +
-      '#solver-star-btn.solver-ghost .solver-mark{box-shadow:none;}' +
-      '#solver-star-btn.solver-ghost-answer.solver-pill,#solver-star-btn.solver-ghost-answer.solver-busy{background:linear-gradient(155deg,rgba(40,48,74,.82),rgba(13,16,26,.90));border-color:rgba(255,255,255,.22);backdrop-filter:blur(22px) saturate(1.5);-webkit-backdrop-filter:blur(22px) saturate(1.5);box-shadow:0 10px 26px rgba(8,12,30,.28),inset 0 1px 0 rgba(255,255,255,.20);}' +
-      '#solver-star-btn.solver-ghost-answer.solver-pill .solver-mark{background:rgba(255,255,255,.16);box-shadow:none;color:rgba(255,255,255,.94);}' +
-      '#solver-star-btn.solver-ghost-answer .solver-spinner{border-color:rgba(255,255,255,.18);border-top-color:rgba(255,255,255,.95);}' +
+      '#solver-star-btn.solver-busy{animation:solverPulse 1.3s ease-in-out infinite;}' +
+      '#solver-star-btn::after{content:"";position:absolute;top:4px;right:4px;bottom:4px;left:4px;border-radius:15px;border:1.5px solid rgba(255,255,255,.9);opacity:0;pointer-events:none;}' +
+      '#solver-star-btn.solver-copy-flash::after{animation:solverCopyFlash .52s ease-out;}' +
+      '[data-solver-glass="1"] #solver-star-btn{border:1px solid transparent;background:radial-gradient(90% 70% at 16% 8%,rgba(255,255,255,.16),transparent 46%) padding-box,radial-gradient(80% 70% at 86% 94%,rgba(255,255,255,.06),transparent 50%) padding-box,linear-gradient(155deg,rgba(43,43,46,.62) 0%,rgba(21,21,23,.70) 100%) padding-box,linear-gradient(135deg,rgba(255,255,255,.78) 0%,rgba(255,255,255,.20) 50%,rgba(255,255,255,.52) 100%) border-box;-webkit-backdrop-filter:blur(22px) saturate(1.12);backdrop-filter:blur(22px) saturate(1.12);box-shadow:0 0 0 1px rgba(0,0,0,.55),0 14px 30px rgba(0,0,0,.34),0 3px 8px rgba(0,0,0,.20),inset 0 1px 0 rgba(255,255,255,.22);}' +
+      '#solver-star-btn.solver-ghost{box-shadow:none;}' +
+      '[data-solver-glass="1"] #solver-star-btn.solver-ghost{box-shadow:0 0 0 1px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.18);}' +
       /* gear */
-      '#solver-gear-btn{position:fixed;right:24px;bottom:calc(96px + env(safe-area-inset-bottom));width:44px;height:44px;padding:0;margin:0;border-radius:50%;border:1px solid rgba(255,255,255,.18);background:linear-gradient(160deg,rgba(48,57,86,.76),rgba(15,18,30,.86));backdrop-filter:blur(18px) saturate(1.6);-webkit-backdrop-filter:blur(18px) saturate(1.6);color:#E4E9F7;display:flex;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;box-shadow:0 8px 22px rgba(8,12,30,.28),inset 0 1px 0 rgba(255,255,255,.22);touch-action:manipulation;transition:transform .16s ease;}' +
-      '#solver-gear-btn svg{width:19px;height:19px;display:block;}' +
+      '#solver-gear-btn{position:fixed;right:24px;bottom:calc(96px + env(safe-area-inset-bottom));width:42px;height:42px;padding:0;margin:0;border-radius:50%;border:1px solid #343B5D;background:linear-gradient(160deg,#1C2137,#111421);color:#C8CDE4;display:flex;align-items:center;justify-content:center;z-index:2147483647;cursor:pointer;box-shadow:0 8px 20px rgba(0,0,0,.34),inset 0 1px 0 rgba(255,255,255,.08);touch-action:manipulation;transition:transform .16s ease,background .16s,color .16s,border-color .16s,opacity .26s ease;}' +
+      '#solver-gear-btn svg{width:18px;height:18px;display:block;}' +
       '#solver-gear-btn:active{transform:scale(.92);}' +
-      '#solver-gear-btn.solver-gear-active{border-color:rgba(255,150,110,.65);background:linear-gradient(160deg,rgba(66,50,70,.92),rgba(22,18,32,.94));color:#FFD3C2;box-shadow:0 10px 26px rgba(8,12,30,.36),0 0 0 3px rgba(255,120,90,.16),inset 0 1px 0 rgba(255,255,255,.28);}' +
-      /* liquid-glass panel */
-      '#solver-settings-panel{position:fixed;right:10px;left:auto;bottom:calc(148px + env(safe-area-inset-bottom));width:min(378px,calc(100vw - 20px));max-height:calc(100vh - 170px);max-height:calc(100dvh - 170px);overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;scrollbar-width:none;color:#fff;border-radius:30px;padding:0 15px 15px;z-index:2147483647;background:radial-gradient(120% 58% at 100% 0%,rgba(255,120,85,.16),transparent 58%),radial-gradient(100% 55% at 0% 100%,rgba(92,140,255,.13),transparent 60%),linear-gradient(168deg,rgba(36,43,68,.988) 0%,rgba(21,25,40,.993) 48%,rgba(12,14,24,.997) 100%);backdrop-filter:blur(28px) saturate(1.6);-webkit-backdrop-filter:blur(28px) saturate(1.6);border:1px solid rgba(255,255,255,.16);box-shadow:0 28px 70px rgba(6,10,28,.5),0 4px 16px rgba(6,10,28,.28),inset 0 1px 0 rgba(255,255,255,.24),inset 0 -1px 0 rgba(255,255,255,.05);animation:solverPanelIn .30s cubic-bezier(.2,.9,.25,1.08);}' +
+      '#solver-gear-btn.solver-gear-active{border-color:rgba(164,171,255,.62);color:#fff;background:linear-gradient(160deg,#262C5C,#1D2244);box-shadow:0 8px 22px rgba(0,0,0,.36),0 0 0 3px rgba(139,92,246,.16),inset 0 1px 0 rgba(255,255,255,.12);}' +
+      '[data-solver-glass="1"] #solver-gear-btn{border:1px solid transparent;background:radial-gradient(90% 70% at 18% 8%,rgba(255,255,255,.12),transparent 48%) padding-box,linear-gradient(160deg,rgba(43,43,46,.62) 0%,rgba(21,21,23,.72) 100%) padding-box,linear-gradient(135deg,rgba(255,255,255,.60) 0%,rgba(255,255,255,.14) 52%,rgba(255,255,255,.40) 100%) border-box;-webkit-backdrop-filter:blur(18px) saturate(1.12);backdrop-filter:blur(18px) saturate(1.12);color:#F4F4F6;box-shadow:0 0 0 1px rgba(0,0,0,.50),0 8px 20px rgba(0,0,0,.30),inset 0 1px 0 rgba(255,255,255,.20);}' +
+      '[data-solver-glass="1"] #solver-gear-btn.solver-gear-active{border-color:rgba(164,171,255,.70);background:linear-gradient(160deg,rgba(38,44,92,.86),rgba(29,34,68,.92));box-shadow:0 8px 22px rgba(0,0,0,.36),0 0 0 3px rgba(139,92,246,.18),inset 0 1px 0 rgba(255,255,255,.16);}' +
+      /* answer card: one clean rounded card, no caption/nested frame */
+      '#solver-answer-card{--sv-card-rim:rgba(164,171,255,.34);--sv-glass-rim-a:rgba(255,255,255,.62);--sv-glass-rim-m:rgba(255,255,255,.16);--sv-glass-rim-b:rgba(216,216,220,.42);--sv-card-main:#C7CCFF;--sv-glass-main:#FAFAFB;--sv-card-brand:#A4ABFF;--sv-glass-brand:#F4F4F6;position:fixed;top:calc(10px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);width:auto;min-width:136px;max-width:min(300px,calc(100vw - 24px));max-height:calc(100vh - 28px - env(safe-area-inset-top));max-height:calc(100dvh - 28px - env(safe-area-inset-top));overflow-y:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding:8px 14px 10px;border-radius:18px;background:linear-gradient(180deg,#15192B 0%,#111421 100%);border:1px solid var(--sv-card-rim);color:#F4F6FD;box-shadow:0 18px 42px rgba(0,0,0,.48),0 4px 12px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.07);z-index:2147483647;animation:solverCardIn .22s cubic-bezier(.2,.9,.25,1.08);pointer-events:auto;-webkit-user-select:none;user-select:none;}' +
+      '#solver-answer-card::-webkit-scrollbar{display:none;}' +
+      '#solver-answer-card.is-error{--sv-card-rim:rgba(242,141,149,.55);--sv-glass-rim-a:rgba(242,141,149,.72);--sv-glass-rim-m:rgba(242,141,149,.20);--sv-glass-rim-b:rgba(242,141,149,.48);--sv-card-brand:#F28D95;--sv-glass-brand:#F28D95;}' +
+      '#solver-answer-card.is-verified{--sv-card-rim:rgba(75,211,162,.42);--sv-glass-rim-a:rgba(75,211,162,.68);--sv-glass-rim-m:rgba(75,211,162,.24);--sv-glass-rim-b:rgba(75,211,162,.46);--sv-card-brand:#4BD3A2;--sv-glass-brand:#4BD3A2;}' +
+      '#solver-answer-card.is-text{--sv-card-main:#F4F6FD;}' +
+      '[data-solver-glass="1"] #solver-answer-card{border:1px solid transparent;background:radial-gradient(120% 90% at 8% 0%,rgba(255,255,255,.12),transparent 42%) padding-box,radial-gradient(100% 80% at 92% 100%,rgba(255,255,255,.05),transparent 50%) padding-box,linear-gradient(180deg,rgba(31,31,34,.78) 0%,rgba(17,17,19,.84) 100%) padding-box,linear-gradient(135deg,var(--sv-glass-rim-a) 0%,var(--sv-glass-rim-m) 52%,var(--sv-glass-rim-b) 100%) border-box;-webkit-backdrop-filter:blur(26px) saturate(1.12);backdrop-filter:blur(26px) saturate(1.12);box-shadow:0 0 0 1px rgba(0,0,0,.58),0 18px 44px rgba(0,0,0,.40),0 4px 12px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.30);color:#FAFAFB;--sv-card-main:#FAFAFB;}' +
+      '.solver-card-top{display:flex;align-items:center;gap:4px;min-height:28px;}' +
+      '.solver-card-brand{width:13px;height:13px;flex:0 0 13px;display:flex;align-items:center;justify-content:center;color:var(--sv-card-brand);}' +
+      '.solver-card-brand svg{width:13px;height:13px;display:block;}' +
+      '.solver-card-sp{flex:1;min-width:4px;}' +
+      '.solver-card-act{width:28px;height:28px;margin:0;padding:0;border-radius:50%;border:1px solid #252B45;background:#1C2137;color:#9CA4C8;display:flex;align-items:center;justify-content:center;cursor:pointer;-webkit-appearance:none;appearance:none;transition:background .15s,color .15s,transform .12s;flex:0 0 28px;touch-action:manipulation;}' +
+      '.solver-card-act svg{width:14px;height:14px;display:block;}' +
+      '.solver-card-act:active{transform:scale(.92);background:#262C48;color:#fff;}' +
+
+      '.solver-answer-main{margin-top:3px;font:800 28px/1.08 -apple-system,"SF Pro Display","SF Pro Text",system-ui,sans-serif;letter-spacing:.005em;color:var(--sv-card-main);text-align:center;overflow-wrap:anywhere;word-break:break-word;}' +
+      '#solver-answer-card.is-multi .solver-answer-main{font-size:22px;}' +
+      '#solver-answer-card.is-long .solver-answer-main{font-size:20px;}' +
+      '#solver-answer-card.is-text .solver-answer-main{font:700 15px/1.32 -apple-system,"SF Pro Text",system-ui,sans-serif;color:var(--sv-card-main);text-align:left;display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden;}' +
+      '#solver-answer-card.is-error .solver-answer-main{font:600 14px/1.38 -apple-system,"SF Pro Text",system-ui,sans-serif;color:var(--sv-card-main);text-align:left;-webkit-line-clamp:8;}' +
+      '.solver-answer-body{margin-top:4px;font:600 12.5px/1.3 -apple-system,"SF Pro Text",system-ui,sans-serif;color:#C8CDE4;text-align:center;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}' +
+      '.solver-answer-explain{margin-top:6px;font:400 11px/1.4 -apple-system,"SF Pro Text",system-ui,sans-serif;color:#9CA4C8;text-align:left;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;}' +
+      '.solver-answer-verify{margin-top:8px;padding:6px 10px;border-radius:10px;border:1px solid rgba(75,211,162,.42);background:rgba(16,44,36,.72);color:#4BD3A2;font:600 11.5px/1.25 -apple-system,"SF Pro Text",system-ui,sans-serif;text-align:center;}' +
+      '[data-solver-glass="1"] #solver-answer-card .solver-card-brand{color:var(--sv-glass-brand);}' +
+      '[data-solver-glass="1"] #solver-answer-card .solver-answer-body{color:#E2E2E5;}' +
+      '[data-solver-glass="1"] #solver-answer-card .solver-answer-explain{color:#CCCCD1;}' +
+      '[data-solver-glass="1"] #solver-answer-card .solver-card-act{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.24);color:#E2E2E5;}' +
+      '[data-solver-glass="1"] #solver-answer-card .solver-card-act:active{background:rgba(255,255,255,.20);color:#fff;}' +
+      '#solver-answer-card .solver-card-act.is-done{color:#4BD3A2;border-color:rgba(75,211,162,.46);}' +
+      '[data-solver-glass="1"] #solver-answer-card .solver-answer-verify{border-color:rgba(75,211,162,.48);background:rgba(16,44,36,.55);color:#6FD3A0;}' +
+      '[data-solver-ghost="1"] #solver-answer-card{opacity:.94;}' +
+      /* settings panel */
+      '#solver-settings-panel{position:fixed;right:10px;left:auto;bottom:calc(148px + env(safe-area-inset-bottom));width:min(372px,calc(100vw - 20px));max-height:calc(100vh - 168px - env(safe-area-inset-bottom));max-height:calc(100dvh - 168px - env(safe-area-inset-bottom));overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;touch-action:pan-y;scrollbar-width:none;color:var(--sv-ink);border-radius:26px;padding:0 14px 14px;z-index:2147483647;background:linear-gradient(180deg,#141829 0%,#0D101C 100%);border:1px solid #343B5D;box-shadow:0 28px 68px rgba(0,0,0,.58),0 6px 18px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.07);animation:solverPanelIn .28s cubic-bezier(.2,.9,.25,1.08);}' +
+      '[data-solver-glass="1"] #solver-settings-panel{border:1px solid transparent;background:radial-gradient(120% 50% at 100% 0%,rgba(255,255,255,.08),transparent 55%) padding-box,radial-gradient(100% 50% at 0% 100%,rgba(255,255,255,.04),transparent 55%) padding-box,linear-gradient(168deg,rgba(24,24,27,.85) 0%,rgba(15,15,17,.90) 54%,rgba(11,11,13,.94) 100%) padding-box,linear-gradient(135deg,rgba(255,255,255,.46) 0%,rgba(255,255,255,.12) 55%,rgba(255,255,255,.28) 100%) border-box;-webkit-backdrop-filter:blur(30px) saturate(1.12);backdrop-filter:blur(30px) saturate(1.12);box-shadow:0 0 0 1px rgba(0,0,0,.55),0 28px 68px rgba(0,0,0,.46),0 6px 18px rgba(0,0,0,.26),inset 0 1px 0 rgba(255,255,255,.18);}' +
       '#solver-settings-panel::-webkit-scrollbar{display:none;}' +
-      '#solver-settings-panel:before{content:"";position:absolute;left:14%;right:14%;top:0;height:1px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.75),transparent);pointer-events:none;}' +
-      '@keyframes solverPanelIn{from{opacity:0;transform:translateY(16px) scale(.96);}to{opacity:1;transform:none;}}' +
-      '@keyframes solverSpin{to{transform:rotate(360deg);}}' +
-      '@keyframes solverPulse{0%,100%{transform:scale(1);opacity:1;}50%{transform:scale(.94);opacity:.82;}}' +
-      '#solver-star-btn.solver-ghost.solver-busy{animation:solverPulse 1.1s ease-in-out infinite;}' +
       '#solver-settings-panel button{font-family:inherit;-webkit-appearance:none;appearance:none;}' +
-      '.solver-head{display:flex;align-items:center;gap:11px;margin:0 -15px 10px;padding:15px 15px 12px;position:sticky;top:0;z-index:6;background:linear-gradient(180deg,rgba(32,38,60,.998) 0%,rgba(27,32,52,.988) 100%);border-bottom:1px solid rgba(255,255,255,.07);border-radius:30px 30px 0 0;box-shadow:0 8px 18px rgba(6,10,24,.18);}' +
-      '.solver-logo{width:42px;height:42px;border-radius:14px;flex:0 0 42px;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(145deg,#FF7A45,#FF3D6E);box-shadow:0 10px 22px rgba(255,80,90,.32),inset 0 1px 0 rgba(255,255,255,.45);}' +
-      '.solver-logo svg{width:23px;height:23px;display:block;}' +
+      '#solver-settings-panel a{color:var(--sv-accent);text-decoration:none;font-weight:600;}' +
+      '#solver-settings-panel a:active{opacity:.72;}' +
+      '.solver-head{display:flex;align-items:center;gap:10px;margin:0 -14px 10px;padding:13px 14px 11px;position:sticky;top:0;z-index:6;background:linear-gradient(180deg,#141829 0%,#111421 100%);border-bottom:1px solid #252B45;border-radius:26px 26px 0 0;}' +
+      '[data-solver-glass="1"] .solver-head{background:linear-gradient(180deg,#18181B 0%,#111113 100%);border-bottom-color:rgba(255,255,255,.10);}' +
+      '.solver-logo{width:36px;height:36px;border-radius:12px;flex:0 0 36px;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(145deg,#2B2B34,#0A0A0F);border:1px solid #3A3A46;box-shadow:0 6px 14px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.10);}' +
+      '.solver-logo svg{width:20px;height:20px;display:block;}' +
       '.solver-head-txt{min-width:0;flex:1;}' +
-      '.solver-brand{font:800 18px/1.1 -apple-system,"SF Pro Display",system-ui,sans-serif;letter-spacing:-.2px;color:#fff;}' +
-      '.solver-sub{font:500 12px/1.2 system-ui,sans-serif;color:rgba(214,222,242,.62);margin-top:3px;}' +
-      '.solver-ver{padding:5px 9px;border-radius:999px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.11);font:600 10.5px system-ui,sans-serif;color:rgba(226,232,248,.76);white-space:nowrap;}' +
-      '.solver-close{width:36px;height:36px;border-radius:50%;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.07);color:#DCE4F5;display:flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 36px;padding:0;margin-left:2px;transition:background .15s,transform .12s;}' +
-      '.solver-close svg{width:17px;height:17px;display:block;}' +
-      '.solver-close:active{transform:scale(.92);background:rgba(255,255,255,.13);}' +
-      '.solver-summary{display:flex;align-items:center;gap:10px;margin:2px 2px 4px;padding:10px 12px;border-radius:17px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.085);box-shadow:inset 0 1px 0 rgba(255,255,255,.05);}' +
-      '.solver-summary-dot{width:9px;height:9px;flex:0 0 9px;border-radius:50%;background:#4ADE80;box-shadow:0 0 10px rgba(74,222,128,.65);}' +
-      '.solver-summary.is-fallback .solver-summary-dot{background:#FBBF24;box-shadow:0 0 10px rgba(251,191,36,.5);}' +
+      '.solver-brand{font:800 17px/1.1 -apple-system,"SF Pro Display",system-ui,sans-serif;letter-spacing:-.2px;color:#F4F6FD;}' +
+      '.solver-sub{font:500 11.5px/1.2 system-ui,sans-serif;color:#9CA4C8;margin-top:3px;}' +
+      '.solver-ver{padding:4px 8px;border-radius:999px;background:#1D2244;border:1px solid #343B5D;font:600 10px system-ui,sans-serif;color:#A4ABFF;white-space:nowrap;}' +
+      '.solver-close{width:32px;height:32px;border-radius:50%;border:1px solid #252B45;background:#1C2137;color:#C8CDE4;display:flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 32px;padding:0;margin-left:2px;transition:background .15s,transform .12s;}' +
+      '.solver-close svg{width:15px;height:15px;display:block;}' +
+      '.solver-close:active{transform:scale(.92);background:#262C48;color:#fff;}' +
+      '.solver-summary{display:flex;align-items:center;gap:9px;margin:0 0 4px;padding:9px 11px;border-radius:16px;background:#15192B;border:1px solid #252B45;box-shadow:inset 0 1px 0 rgba(255,255,255,.04);}' +
+      '.solver-summary-dot{width:8px;height:8px;flex:0 0 8px;border-radius:50%;background:#4BD3A2;box-shadow:0 0 8px rgba(75,211,162,.55);}' +
+      '.solver-summary.is-fallback .solver-summary-dot{background:#F0B45C;box-shadow:0 0 8px rgba(240,180,92,.45);}' +
       '.solver-summary-body{min-width:0;flex:1;}' +
-      '.solver-summary-title{font:700 12.5px/1.2 system-ui,sans-serif;color:#F4F7FF;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
-      '.solver-summary-sub{font:500 10.5px/1.35 system-ui,sans-serif;color:rgba(190,202,228,.65);margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}' +
-      '.solver-summary-badge{font:700 9.5px/1 system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase;padding:5px 8px;border-radius:999px;white-space:nowrap;border:1px solid rgba(74,222,128,.35);color:#86EFAC;background:rgba(74,222,128,.10);}' +
-      '.solver-summary-badge.is-fallback{border-color:rgba(251,191,36,.35);color:#FCD34D;background:rgba(251,191,36,.10);}' +
-      '.solver-summary-badge.is-server{border-color:rgba(103,232,249,.30);color:#67E8F9;background:rgba(34,211,238,.09);}' +
-      '.solver-sec{display:flex;align-items:center;gap:9px;margin:15px 4px 8px;font:700 10.5px system-ui,sans-serif;letter-spacing:.13em;text-transform:uppercase;color:rgba(190,202,228,.64);}' +
-      '.solver-sec:before{content:"";width:5px;height:5px;border-radius:50%;background:linear-gradient(135deg,#FF7A45,#FF3D6E);box-shadow:0 0 8px rgba(255,90,70,.55);flex:0 0 5px;}' +
-      '.solver-sec:after{content:"";flex:1;height:1px;background:rgba(255,255,255,.09);}' +
-      '.solver-card{background:rgba(255,255,255,.055);border:1px solid rgba(255,255,255,.09);border-radius:20px;overflow:hidden;box-shadow:inset 0 1px 0 rgba(255,255,255,.06);}' +
+      '.solver-summary-title{font:700 12px/1.2 system-ui,sans-serif;color:#F4F6FD;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
+      '.solver-summary-sub{font:500 10.5px/1.35 system-ui,sans-serif;color:#9CA4C8;margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}' +
+      '.solver-summary-badge{font:700 9px/1 system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase;padding:5px 8px;border-radius:999px;white-space:nowrap;border:1px solid rgba(75,211,162,.34);color:#4BD3A2;background:rgba(75,211,162,.10);}' +
+      '.solver-summary-badge.is-fallback{border-color:rgba(240,180,92,.36);color:#F0B45C;background:rgba(240,180,92,.10);}' +
+      '.solver-sec{display:flex;align-items:center;gap:8px;margin:14px 2px 7px;font:700 10.5px/1.2 system-ui,sans-serif;letter-spacing:.09em;text-transform:uppercase;color:#9CA4C8;}' +
+      '.solver-sec:before{content:"";width:5px;height:5px;border-radius:50%;background:linear-gradient(135deg,#5A5FEA,#C2A7FF);flex:0 0 5px;box-shadow:0 0 0 3px rgba(90,95,234,.12);}' +
+      '.solver-sec:after{content:"";flex:1;height:1px;background:#252B45;}' +
+      '.solver-card{background:#15192B;border:1px solid #252B45;border-radius:16px;overflow:hidden;box-shadow:inset 0 1px 0 rgba(255,255,255,.04);}' +
+      '[data-solver-glass="1"] .solver-card,[data-solver-glass="1"] .solver-summary,[data-solver-glass="1"] .solver-prov,[data-solver-glass="1"] .solver-model,[data-solver-glass="1"] .solver-model-details,[data-solver-glass="1"] .solver-seg{background:rgba(255,255,255,.055);border-color:rgba(255,255,255,.10);}' +
+      '[data-solver-glass="1"] .solver-head .solver-close,[data-solver-glass="1"] .solver-viewhead .solver-close,[data-solver-glass="1"] .solver-back,[data-solver-glass="1"] .solver-key-eye{background:rgba(255,255,255,.10);border-color:rgba(255,255,255,.18);}' +
       '.solver-providers{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}' +
+      '.solver-prov{position:relative;display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:14px;border:1px solid #252B45;background:#15192B;color:#C8CDE4;font:600 12.5px system-ui,sans-serif;text-align:left;cursor:pointer;box-shadow:inset 0 1px 0 rgba(255,255,255,.04);transition:background .16s,border-color .16s,box-shadow .16s,transform .12s,-webkit-tap-highlight-color .1s;min-height:50px;min-width:0;}' +
+      '.solver-prov:active{transform:scale(.97);}' +
+      '.solver-prov-ico{width:28px;height:28px;border-radius:9px;flex:0 0 28px;display:flex;align-items:center;justify-content:center;background:#1D2244;color:#C2A7FF;}' +
+      '.solver-prov-ico svg{width:16px;height:16px;display:block;}' +
+      '.solver-prov-txt{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;line-height:1.15;}' +
+      '.solver-prov-name{font:600 12.5px/1.2 system-ui,sans-serif;color:#EEF1FB;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
+      '.solver-prov-sub{font:500 9.5px/1.2 system-ui,sans-serif;color:#9CA4C8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
+      '.solver-prov-check{width:14px;height:14px;flex:0 0 14px;color:#C2A7FF;opacity:0;transition:opacity .16s;}' +
+      '.solver-prov-check svg{width:14px;height:14px;display:block;}' +
+      '.solver-prov.solver-chip-active{color:#fff;border-color:rgba(164,171,255,.62);background:linear-gradient(135deg,rgba(90,95,234,.28),rgba(139,92,246,.16));box-shadow:0 6px 16px rgba(90,95,234,.16),inset 0 1px 0 rgba(255,255,255,.10);}' +
+      '.solver-prov.solver-chip-active .solver-prov-name{color:#fff;}' +
+      '.solver-prov.solver-chip-active .solver-prov-sub{color:#C7CCFF;}' +
+      '.solver-prov.solver-chip-active .solver-prov-check{opacity:1;}' +
       '.solver-models{display:flex;flex-direction:column;gap:7px;margin:0 0 2px;}' +
-      '.solver-model{display:flex;align-items:center;gap:9px;width:100%;padding:10px 12px;border-radius:15px;border:1px solid rgba(255,255,255,.09);background:rgba(255,255,255,.045);color:#D5DDEE;text-align:left;cursor:pointer;transition:background .16s,border-color .16s,box-shadow .16s,transform .12s;-webkit-tap-highlight-color:transparent;}' +
+      '.solver-model-item{display:flex;flex-direction:column;}' +
+      '.solver-model{display:flex;align-items:center;gap:9px;width:100%;padding:9px 11px;border-radius:13px;border:1px solid #252B45;background:#15192B;color:#C8CDE4;text-align:left;cursor:pointer;transition:background .16s,border-color .16s,box-shadow .16s,transform .12s;}' +
       '.solver-model:active{transform:scale(.985);}' +
       '.solver-model-txt{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;line-height:1.2;}' +
-      '.solver-model-name{font:650 12.5px/1.25 system-ui,sans-serif;color:#E8EDF9;}' +
-      '.solver-model-note{font:500 10.5px/1.3 system-ui,sans-serif;color:rgba(190,202,228,.58);}' +
-      '.solver-model-free{font:700 9px/1 system-ui,sans-serif;letter-spacing:.04em;text-transform:uppercase;padding:4px 6px;border-radius:999px;border:1px solid rgba(74,222,128,.28);color:#86EFAC;background:rgba(74,222,128,.09);white-space:nowrap;flex:0 0 auto;}' +
-      '.solver-model.solver-chip-active{border-color:rgba(255,150,110,.66);background:linear-gradient(135deg,rgba(255,106,61,.22),rgba(255,61,110,.13));box-shadow:0 8px 18px rgba(255,80,80,.14),inset 0 1px 0 rgba(255,255,255,.14);}' +
+      '.solver-model-name{font:650 12.5px/1.25 system-ui,sans-serif;color:#EEF1FB;}' +
+      '.solver-model-note{font:500 10.5px/1.3 system-ui,sans-serif;color:#9CA4C8;}' +
+      '.solver-model-free{font:700 8.5px/1 system-ui,sans-serif;letter-spacing:.04em;text-transform:uppercase;padding:4px 6px;border-radius:999px;border:1px solid rgba(75,211,162,.28);color:#4BD3A2;background:rgba(75,211,162,.09);white-space:nowrap;flex:0 0 auto;}' +
+      '.solver-model.solver-chip-active{border-color:rgba(164,171,255,.62);background:linear-gradient(135deg,rgba(90,95,234,.26),rgba(139,92,246,.15));box-shadow:0 6px 16px rgba(90,95,234,.15),inset 0 1px 0 rgba(255,255,255,.10);}' +
       '.solver-model.solver-chip-active .solver-model-name{color:#fff;}' +
-      '.solver-model-item{display:flex;flex-direction:column;gap:0;}' +
-      '.solver-model-more{align-self:flex-start;margin:0 0 0 4px;padding:2px 6px 6px;border:none;background:none;color:#FFB18F;font:600 11px/1.3 system-ui,sans-serif;cursor:pointer;-webkit-tap-highlight-color:transparent;}' +
+      '.solver-model-more{align-self:flex-start;margin:0 0 0 2px;padding:3px 6px 5px;border:none;background:none;color:#A4ABFF;font:600 11px/1.3 system-ui,sans-serif;cursor:pointer;}' +
       '.solver-model-more:active{opacity:.6;}' +
-      '.solver-model-details{margin:0 2px 6px;padding:9px 11px;border-radius:13px;border:1px solid rgba(255,255,255,.08);background:rgba(8,10,20,.35);}' +
-      '.solver-model-details-text{font:500 11.5px/1.45 system-ui,sans-serif;color:rgba(216,224,242,.86);}' +
-      '.solver-model-meta{margin-top:6px;font:500 10.5px/1.35 system-ui,sans-serif;color:rgba(190,202,228,.62);}' +
-      '.solver-limits{padding:0 12px 10px;}' +
-      '.solver-limit-row{display:flex;align-items:baseline;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.06);font:500 11px/1.3 system-ui,sans-serif;color:rgba(190,202,228,.64);}' +
+      '.solver-model-details{margin:0 2px 5px;padding:8px 10px;border-radius:11px;border:1px solid #252B45;background:#111421;}' +
+      '.solver-model-details-text{font:500 11.5px/1.45 system-ui,sans-serif;color:#C8CDE4;}' +
+      '.solver-model-meta{margin-top:5px;font:500 10.5px/1.35 system-ui,sans-serif;color:#9CA4C8;}' +
+      '.solver-limits{padding:0 11px 9px;}' +
+      '.solver-limit-row{display:flex;align-items:baseline;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px solid #252B45;font:500 11px/1.3 system-ui,sans-serif;color:#9CA4C8;}' +
       '.solver-limit-row:last-of-type{border-bottom:none;}' +
-      '.solver-limit-row b{font:650 11.5px/1.3 system-ui,sans-serif;color:#E8EDF9;text-align:right;}' +
-      '.solver-limit-msg{margin:7px 0 0;padding:8px 10px;border-radius:11px;border:1px solid rgba(251,191,36,.3);background:rgba(251,191,36,.08);font:600 11px/1.4 system-ui,sans-serif;color:#FCD34D;}' +
-      '.solver-limit-note{margin:6px 0 0;font:500 10.5px/1.4 system-ui,sans-serif;color:rgba(190,202,228,.58);}' +
+      '.solver-limit-row b{font:650 11.5px/1.3 system-ui,sans-serif;color:#EEF1FB;text-align:right;overflow-wrap:anywhere;}' +
+      '.solver-limit-msg{margin:7px 0 0;padding:7px 9px;border-radius:10px;border:1px solid rgba(240,180,92,.32);background:rgba(240,180,92,.09);font:600 11px/1.4 system-ui,sans-serif;color:#F0B45C;}' +
+      '.solver-limit-note{margin:6px 0 0;font:500 10.5px/1.4 system-ui,sans-serif;color:#9CA4C8;}' +
       '#solver-limit-refresh{margin-top:8px;width:100%;justify-content:center;padding:8px 10px;font-size:11.5px;}' +
-      '.solver-prov{position:relative;display:flex;align-items:center;gap:8px;padding:10px;border-radius:16px;border:1px solid rgba(255,255,255,.09);background:rgba(255,255,255,.05);color:#D5DDEE;font:600 13px system-ui,sans-serif;text-align:left;cursor:pointer;box-shadow:inset 0 1px 0 rgba(255,255,255,.06);transition:background .16s,border-color .16s,box-shadow .16s,transform .12s;-webkit-tap-highlight-color:transparent;min-height:60px;min-width:0;}' +
-      '.solver-prov:active{transform:scale(.97);}' +
-      '.solver-prov-ico{width:30px;height:30px;border-radius:10px;flex:0 0 30px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.08);}' +
-      '.solver-prov-ico svg{width:17px;height:17px;display:block;}' +
-      '.solver-prov-txt{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;line-height:1.15;}' +
-      '.solver-prov-name{font:600 12.5px/1.2 system-ui,sans-serif;color:#E8EDF9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
-      '.solver-prov-sub{font:500 10px/1.2 system-ui,sans-serif;color:rgba(190,202,228,.55);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
-      '.solver-prov-check{width:15px;height:15px;flex:0 0 15px;color:#FFB18F;opacity:0;transition:opacity .16s;}' +
-      '.solver-prov-check svg{width:15px;height:15px;display:block;}' +
-      '.solver-prov.solver-chip-active{color:#fff;border-color:rgba(255,150,110,.66);background:linear-gradient(135deg,rgba(255,106,61,.24),rgba(255,61,110,.15));box-shadow:0 8px 20px rgba(255,80,80,.16),inset 0 1px 0 rgba(255,255,255,.16);}' +
-      '.solver-prov.solver-chip-active .solver-prov-name{color:#fff;}' +
-      '.solver-prov.solver-chip-active .solver-prov-sub{color:rgba(255,224,210,.78);}' +
-      '.solver-prov.solver-chip-active .solver-prov-check{opacity:1;}' +
-      '.solver-note{margin:8px 4px 0;font:500 12px/1.45 system-ui,sans-serif;color:rgba(196,206,228,.62);}' +
-      '.solver-field{padding:11px 14px 12px;}' +
-      '.solver-field + .solver-field{border-top:1px solid rgba(255,255,255,.06);}' +
-      '.solver-field label{display:block;font:600 10px system-ui,sans-serif;letter-spacing:.09em;text-transform:uppercase;color:rgba(190,202,228,.62);margin-bottom:6px;}' +
-      '#solver-settings-panel input{width:100%;padding:11px 12px;border-radius:13px;border:1px solid rgba(255,255,255,.11);background:rgba(8,10,20,.48);color:#fff;font:16px system-ui,sans-serif;outline:none;-webkit-appearance:none;appearance:none;transition:border-color .15s,box-shadow .15s;box-shadow:inset 0 1px 2px rgba(0,0,0,.25);}' +
-      '#solver-settings-panel input::placeholder{color:rgba(190,202,228,.38);}' +
-      '#solver-settings-panel input:focus{border-color:rgba(255,140,105,.8);box-shadow:0 0 0 3px rgba(255,120,85,.18);}' +
+      '.solver-note{margin:7px 3px 0;font:500 11px/1.45 system-ui,sans-serif;color:#9CA4C8;}' +
+      '.solver-field{padding:10px 12px 11px;}' +
+      '.solver-field + .solver-field{border-top:1px solid #252B45;}' +
+      '.solver-field label{display:block;font:600 10px system-ui,sans-serif;letter-spacing:.08em;text-transform:uppercase;color:#9CA4C8;margin-bottom:6px;}' +
+      '#solver-settings-panel input{width:100%;padding:10px 11px;border-radius:12px;border:1px solid #343B5D;background:#0C101C;color:#F4F6FD;font:16px system-ui,sans-serif;outline:none;-webkit-appearance:none;appearance:none;transition:border-color .15s,box-shadow .15s;}' +
+      '#solver-settings-panel input::placeholder{color:#6E779A;}' +
+      '#solver-settings-panel input:focus{border-color:rgba(164,171,255,.72);box-shadow:0 0 0 3px rgba(139,92,246,.18);}' +
+      '[data-solver-glass="1"] #solver-settings-panel input{background:rgba(10,10,12,.55);border-color:rgba(255,255,255,.16);}' +
       '.solver-key-row{display:flex;align-items:center;gap:8px;}' +
-      '.solver-keys{padding:2px 12px;margin-bottom:8px;}' +
-      '.solver-keys:empty{display:none;}' +
-      '.solver-key-empty{padding:10px 0;font:500 11px/1.35 system-ui,sans-serif;color:rgba(190,202,228,.58);}' +
-      '.solver-key-item{display:flex;align-items:center;gap:8px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.06);}' +
-      '.solver-key-item:last-child{border-bottom:none;}' +
-      '.solver-key-item-txt{flex:1;min-width:0;font:600 11.5px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:rgba(220,228,244,.86);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
-      '.solver-key-remove{border:none;background:none;color:#FF9A8A;font:600 11px/1.3 system-ui,sans-serif;padding:4px 2px;cursor:pointer;flex:0 0 auto;-webkit-tap-highlight-color:transparent;}' +
-      '.solver-key-remove:active{opacity:.6;}' +
       '#solver-settings-panel .solver-key-row input{flex:1;width:auto;min-width:0;}' +
-      '.solver-key-eye{width:44px;height:44px;border-radius:13px;border:1px solid rgba(255,255,255,.11);background:rgba(8,10,20,.42);color:rgba(214,222,242,.72);display:flex;align-items:center;justify-content:center;flex:0 0 44px;padding:0;cursor:pointer;transition:background .15s,color .15s;}' +
-      '.solver-key-eye svg{width:18px;height:18px;display:block;}' +
-      '.solver-key-eye:active{background:rgba(255,255,255,.10);color:#fff;}' +
-      '.solver-key-state{display:flex;align-items:center;gap:7px;margin:8px 4px 0;font:500 11.5px/1.35 system-ui,sans-serif;color:rgba(196,206,228,.66);}' +
-      '.solver-key-state-dot{width:7px;height:7px;border-radius:50%;flex:0 0 7px;background:#FBBF24;box-shadow:0 0 8px rgba(251,191,36,.45);}' +
-      '.solver-key-state.is-saved{color:rgba(190,240,210,.74);}' +
-      '.solver-key-state.is-saved .solver-key-state-dot{background:#4ADE80;box-shadow:0 0 8px rgba(74,222,128,.55);}' +
-      '.solver-key-state.is-dirty{color:rgba(253,186,116,.84);}' +
-      '.solver-key-state.is-dirty .solver-key-state-dot{background:#FB923C;box-shadow:0 0 8px rgba(251,146,60,.55);}' +
-      '.solver-row{display:flex;align-items:center;gap:11px;width:100%;padding:12px 14px;background:transparent;border:none;color:#D5DDEE;font:600 14.5px system-ui,sans-serif;text-align:left;cursor:pointer;transition:background .15s;margin:0;}' +
-      '.solver-row:active{background:rgba(255,255,255,.06);}' +
-      '.solver-ico{width:30px;height:30px;border-radius:10px;flex:0 0 30px;display:flex;align-items:center;justify-content:center;background:rgba(167,139,250,.18);color:#C4B5FD;}' +
-      '.solver-ico svg{width:17px;height:17px;display:block;}' +
+      '.solver-keys{padding:2px 11px;margin-bottom:7px;}' +
+      '.solver-keys:empty{display:none;}' +
+      '.solver-key-empty{padding:9px 0;font:500 11px/1.35 system-ui,sans-serif;color:#9CA4C8;}' +
+      '.solver-key-item{display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid #252B45;}' +
+      '.solver-key-item:last-child{border-bottom:none;}' +
+      '.solver-key-item-txt{flex:1;min-width:0;font:600 11.5px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:#C8CDE4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}' +
+      '.solver-key-remove{border:none;background:none;color:#F28D95;font:600 11px/1.3 system-ui,sans-serif;padding:4px 2px;cursor:pointer;flex:0 0 auto;}' +
+      '.solver-key-remove:active{opacity:.6;}' +
+      '.solver-key-eye{width:40px;height:40px;border-radius:12px;border:1px solid #343B5D;background:#111421;color:#9CA4C8;display:flex;align-items:center;justify-content:center;flex:0 0 40px;padding:0;cursor:pointer;transition:background .15s,color .15s;}' +
+      '.solver-key-eye svg{width:17px;height:17px;display:block;}' +
+      '.solver-key-eye:active{background:#262C48;color:#fff;}' +
+      '.solver-key-state{display:flex;align-items:center;gap:7px;margin:8px 3px 0;font:500 11px/1.35 system-ui,sans-serif;color:#9CA4C8;}' +
+      '.solver-key-state-dot{width:7px;height:7px;border-radius:50%;flex:0 0 7px;background:#F0B45C;box-shadow:0 0 7px rgba(240,180,92,.40);}' +
+      '.solver-key-state.is-saved{color:#9FE8CC;}' +
+      '.solver-key-state.is-saved .solver-key-state-dot{background:#4BD3A2;box-shadow:0 0 7px rgba(75,211,162,.50);}' +
+      '.solver-key-state.is-dirty{color:#F0B45C;}' +
+      '.solver-key-state.is-dirty .solver-key-state-dot{background:#F0B45C;box-shadow:0 0 7px rgba(240,180,92,.50);}' +
+      '.solver-key-state.is-empty{color:#9CA4C8;}' +
+      '.solver-row{display:flex;align-items:center;gap:10px;width:100%;padding:10px 12px;background:transparent;border:none;color:#C8CDE4;font:600 13px system-ui,sans-serif;text-align:left;cursor:pointer;transition:background .15s;margin:0;}' +
+      '.solver-row:active{background:rgba(255,255,255,.05);}' +
+      '.solver-ico{width:28px;height:28px;border-radius:9px;flex:0 0 28px;display:flex;align-items:center;justify-content:center;background:#1D2244;color:#C2A7FF;}' +
+      '.solver-ico svg{width:16px;height:16px;display:block;}' +
       '.solver-row-txt{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;text-align:left;}' +
-      '.solver-row-title{font:650 14px/1.2 system-ui,sans-serif;color:#EEF2FB;}' +
-      '.solver-row-sub{font:500 11px/1.25 system-ui,sans-serif;color:rgba(196,206,228,.55);}' +
-      '#solver-ghost-state{margin-left:auto;font:600 12.5px system-ui,sans-serif;color:rgba(196,206,228,.66);white-space:nowrap;}' +
-      '.solver-chev{width:16px;height:16px;color:rgba(196,206,228,.42);display:flex;align-items:center;justify-content:center;}' +
+      '.solver-row-title{font:600 13px/1.25 system-ui,sans-serif;color:#EEF1FB;}' +
+      '.solver-row-sub{font:500 10.5px/1.3 system-ui,sans-serif;color:#9CA4C8;}' +
+      '#solver-ghost-state{margin-left:auto;font:600 12px system-ui,sans-serif;color:#9CA4C8;white-space:nowrap;}' +
+      '.solver-chev{width:16px;height:16px;color:#838CB2;display:flex;align-items:center;justify-content:center;flex:0 0 16px;}' +
       '.solver-chev svg{width:15px;height:15px;display:block;}' +
-      '.solver-toggle-row{display:flex;align-items:center;gap:11px;width:100%;padding:13px 14px;background:transparent;border:none;color:#D5DDEE;font:500 14.5px system-ui,sans-serif;text-align:left;cursor:pointer;margin:0;}' +
-      '.solver-toggle-row + .solver-toggle-row{border-top:1px solid rgba(255,255,255,.06);}' +
-      '.solver-toggle-row:active{background:rgba(255,255,255,.06);}' +
-      '.solver-switch{margin-left:auto;width:46px;height:28px;border-radius:999px;background:rgba(255,255,255,.15);position:relative;flex:0 0 46px;transition:background .2s;box-shadow:inset 0 1px 2px rgba(0,0,0,.22);}' +
-      '.solver-switch-knob{position:absolute;top:2px;left:2px;width:24px;height:24px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.32);transition:transform .22s cubic-bezier(.3,1.2,.4,1);}' +
-      '.solver-toggle-row.solver-chip-active .solver-switch{background:linear-gradient(135deg,#FF6A3D,#FF3D6E);}' +
-      '.solver-toggle-row.solver-chip-active .solver-switch-knob{transform:translateX(18px);}' +
-      '.solver-seg{display:flex;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.09);border-radius:15px;padding:3px;gap:3px;box-shadow:inset 0 1px 2px rgba(0,0,0,.16);}' +
-      '.solver-seg-btn{flex:1;padding:9px 0;border-radius:12px;border:none;background:transparent;color:rgba(206,214,234,.72);font:600 12.5px system-ui,sans-serif;cursor:pointer;transition:all .18s;margin:0;}' +
-      '.solver-seg-btn.solver-chip-active{background:linear-gradient(135deg,#FF6A3D,#FF3D6E);color:#fff;box-shadow:0 5px 14px rgba(255,80,90,.38),inset 0 1px 0 rgba(255,255,255,.28);}' +
-      '#solver-thinking-hint{margin:8px 4px 0;font:500 12px/1.45 system-ui,sans-serif;color:rgba(196,206,228,.62);}' +
-      '.solver-back{width:38px;height:38px;border-radius:50%;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.07);color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 38px;padding:0;}' +
-      '.solver-back svg{width:19px;height:19px;display:block;}' +
+      '.solver-toggle-row{display:flex;align-items:center;gap:10px;width:100%;padding:10px 12px;background:transparent;border:none;color:#C8CDE4;font:500 13px system-ui,sans-serif;text-align:left;cursor:pointer;margin:0;transition:background .15s;}' +
+      '.solver-row + .solver-row,.solver-toggle-row + .solver-toggle-row,.solver-row + .solver-toggle-row,.solver-toggle-row + .solver-row{border-top:1px solid #252B45;}' +
+      '.solver-row:active,.solver-toggle-row:active{background:rgba(255,255,255,.05);}' +
+      '[data-solver-glass="1"] .solver-row + .solver-row,[data-solver-glass="1"] .solver-toggle-row + .solver-toggle-row,[data-solver-glass="1"] .solver-row + .solver-toggle-row,[data-solver-glass="1"] .solver-toggle-row + .solver-row,[data-solver-glass="1"] .solver-limit-row,[data-solver-glass="1"] .solver-field + .solver-field,[data-solver-glass="1"] .solver-key-item{border-color:rgba(255,255,255,.08);}' +
+      '.solver-switch{margin-left:auto;width:42px;height:25px;border-radius:999px;background:#262C48;position:relative;flex:0 0 42px;transition:background .2s;box-shadow:inset 0 1px 2px rgba(0,0,0,.30);}' +
+      '.solver-switch-knob{position:absolute;top:2px;left:2px;width:21px;height:21px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.36);transition:transform .22s cubic-bezier(.3,1.2,.4,1);}' +
+      '.solver-toggle-row.solver-chip-active .solver-switch{background:linear-gradient(135deg,#5A5FEA,#8B5CF6);}' +
+      '.solver-toggle-row.solver-chip-active .solver-switch-knob{transform:translateX(17px);}' +
+      '.solver-seg{display:flex;background:#111421;border:1px solid #252B45;border-radius:13px;padding:3px;gap:3px;}' +
+      '.solver-seg-btn{flex:1;padding:8px 0;border-radius:10px;border:none;background:transparent;color:#9CA4C8;font:600 12px system-ui,sans-serif;cursor:pointer;transition:all .18s;margin:0;min-height:34px;}' +
+      '.solver-seg-btn.solver-chip-active{background:linear-gradient(135deg,#5A5FEA,#7C5CE6);color:#fff;box-shadow:0 4px 12px rgba(90,95,234,.28),inset 0 1px 0 rgba(255,255,255,.20);}' +
+      '#solver-thinking-hint{margin:7px 3px 0;font:500 11px/1.45 system-ui,sans-serif;color:#9CA4C8;}' +
+      '.solver-back{width:34px;height:34px;border-radius:50%;border:1px solid #252B45;background:#1C2137;color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 34px;padding:0;}' +
+      '.solver-back svg{width:17px;height:17px;display:block;}' +
       '.solver-back:active{transform:scale(.93);}' +
-      '.solver-viewhead{display:flex;align-items:center;gap:12px;margin:0 -15px 4px;padding:15px 15px 12px;position:sticky;top:0;z-index:6;background:linear-gradient(180deg,rgba(32,38,60,.998) 0%,rgba(27,32,52,.988) 100%);border-bottom:1px solid rgba(255,255,255,.07);border-radius:30px 30px 0 0;box-shadow:0 8px 18px rgba(6,10,24,.18);}' +
+      '.solver-viewhead{display:flex;align-items:center;gap:10px;margin:0 -14px 4px;padding:13px 14px 11px;position:sticky;top:0;z-index:6;background:linear-gradient(180deg,#141829 0%,#111421 100%);border-bottom:1px solid #252B45;border-radius:26px 26px 0 0;}' +
+      '[data-solver-glass="1"] .solver-viewhead{background:linear-gradient(180deg,#18181B 0%,#111113 100%);border-bottom-color:rgba(255,255,255,.10);}' +
       '.solver-viewhead .solver-close{margin-left:auto;}' +
-      '.solver-viewtitle{font:800 18px/1.1 -apple-system,"SF Pro Display",system-ui,sans-serif;color:#fff;}' +
-      '.solver-viewsub{font:500 12px/1.2 system-ui,sans-serif;color:rgba(214,222,242,.6);margin-top:3px;}' +
-      '.solver-ghost-hero{display:flex;align-items:center;gap:12px;margin-top:14px;padding:13px 14px;border-radius:20px;background:linear-gradient(135deg,rgba(255,255,255,.09),rgba(255,255,255,.035));border:1px solid rgba(255,255,255,.11);box-shadow:inset 0 1px 0 rgba(255,255,255,.10);}' +
-      '.solver-ghost-preview{width:52px;height:52px;border-radius:50%;flex:0 0 52px;display:flex;align-items:center;justify-content:center;font:800 21px system-ui,sans-serif;color:rgba(255,255,255,.92);background:linear-gradient(155deg,rgba(48,57,86,.88),rgba(15,18,30,.94));border:1px solid rgba(255,255,255,.20);box-shadow:0 8px 18px rgba(8,12,30,.26),inset 0 1px 0 rgba(255,255,255,.2);}' +
-      '.solver-ghost-hero-t{font:700 13.5px/1.25 system-ui,sans-serif;color:#fff;}' +
-      '.solver-ghost-hero-d{font:500 12px/1.4 system-ui,sans-serif;color:rgba(200,210,232,.66);margin-top:3px;}' +
-      '.solver-actions{position:sticky;bottom:-15px;z-index:5;display:flex;gap:8px;margin:16px -15px -15px;padding:12px 15px 15px;background:linear-gradient(180deg,rgba(12,14,24,0) 0%,rgba(12,14,24,.9) 30%,rgba(12,14,24,.985) 100%);border-radius:0 0 30px 30px;}' +
-      '.solver-primary{flex:1.35;display:flex;align-items:center;justify-content:center;gap:7px;padding:12px;border-radius:15px;border:none;background:linear-gradient(135deg,#FF6A3D,#FF3D6E);color:#fff;font:700 14.5px system-ui,sans-serif;box-shadow:0 10px 24px rgba(255,80,90,.34),inset 0 1px 0 rgba(255,255,255,.30);cursor:pointer;transition:transform .15s;}' +
-      '.solver-primary svg{width:17px;height:17px;display:block;}' +
+      '.solver-viewtitle{font:800 16px/1.1 -apple-system,"SF Pro Display",system-ui,sans-serif;color:#F4F6FD;}' +
+      '.solver-viewsub{font:500 11px/1.2 system-ui,sans-serif;color:#9CA4C8;margin-top:3px;}' +
+      '.solver-ghost-hero{display:flex;align-items:center;gap:11px;margin-top:12px;padding:11px 12px;border-radius:16px;background:#15192B;border:1px solid #252B45;box-shadow:inset 0 1px 0 rgba(255,255,255,.04);}' +
+      '[data-solver-glass="1"] .solver-ghost-hero{background:rgba(255,255,255,.055);border-color:rgba(255,255,255,.10);}' +
+      '.solver-ghost-preview{width:44px;height:44px;border-radius:14px;flex:0 0 44px;display:flex;align-items:center;justify-content:center;color:#fff;background:linear-gradient(145deg,#2B2B34,#0A0A0F);border:1px solid #3A3A46;box-shadow:0 6px 14px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.10);}' +
+      '.solver-ghost-preview svg{width:24px;height:24px;display:block;}' +
+      '.solver-ghost-hero-t{font:700 12.5px/1.25 system-ui,sans-serif;color:#F4F6FD;}' +
+      '.solver-ghost-hero-d{font:500 11px/1.4 system-ui,sans-serif;color:#9CA4C8;margin-top:3px;}' +
+      '.solver-actions{position:sticky;bottom:-14px;z-index:5;display:flex;gap:8px;margin:14px -14px -14px;padding:11px 14px 14px;background:linear-gradient(180deg,rgba(13,16,28,0) 0%,rgba(13,16,28,.92) 32%,rgba(13,16,28,.99) 100%);border-radius:0 0 26px 26px;}' +
+      '[data-solver-glass="1"] .solver-actions{background:linear-gradient(180deg,rgba(15,15,17,0) 0%,rgba(15,15,17,.92) 32%,rgba(15,15,17,.98) 100%);}' +
+      '.solver-primary{flex:1.25;display:flex;align-items:center;justify-content:center;gap:6px;padding:11px 8px;border-radius:13px;border:none;background:linear-gradient(135deg,#5A5FEA,#8B5CF6);color:#fff;font:700 14px system-ui,sans-serif;box-shadow:0 8px 20px rgba(90,95,234,.30),inset 0 1px 0 rgba(255,255,255,.24);cursor:pointer;transition:transform .15s;}' +
+      '.solver-primary svg{width:16px;height:16px;display:block;}' +
       '.solver-primary:active{transform:scale(.97);}' +
-      '.solver-secondary{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;padding:12px 8px;border-radius:15px;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.055);color:rgba(214,222,242,.82);font:600 13px system-ui,sans-serif;cursor:pointer;transition:transform .15s;}' +
-      '.solver-secondary svg{width:16px;height:16px;display:block;}' +
+      '.solver-secondary{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;padding:11px 6px;border-radius:13px;border:1px solid #343B5D;background:#15192B;color:#C8CDE4;font:600 12px system-ui,sans-serif;cursor:pointer;transition:transform .15s;}' +
+      '.solver-secondary svg{width:15px;height:15px;display:block;flex:0 0 15px;}' +
       '.solver-secondary:active{transform:scale(.97);}' +
-      '@media (max-width:340px){#solver-settings-panel{right:6px;width:calc(100vw - 12px);padding:0 11px 12px;}.solver-providers{grid-template-columns:1fr;}.solver-head,.solver-viewhead{margin-left:-11px;margin-right:-11px;padding-left:12px;padding-right:12px;}.solver-actions{margin-left:-11px;margin-right:-11px;padding-left:11px;padding-right:11px;}}' +
+      '@media (max-width:350px){#solver-settings-panel{right:6px;left:6px;width:auto;padding:0 11px 12px;bottom:calc(140px + env(safe-area-inset-bottom));max-height:calc(100vh - 158px - env(safe-area-inset-bottom));max-height:calc(100dvh - 158px - env(safe-area-inset-bottom));}.solver-head,.solver-viewhead{margin-left:-11px;margin-right:-11px;padding-left:12px;padding-right:12px;}.solver-actions{margin-left:-11px;margin-right:-11px;margin-bottom:-12px;padding-left:11px;padding-right:11px;padding-bottom:12px;}.solver-prov{padding:7px 8px;gap:6px;min-height:46px;}.solver-prov-ico{width:24px;height:24px;flex-basis:24px;border-radius:8px;}.solver-prov-ico svg{width:14px;height:14px;}.solver-prov-name{font-size:11.5px;}.solver-prov-sub{font-size:9px;}.solver-prov-check{width:12px;height:12px;flex-basis:12px;}.solver-seg-btn{font-size:11.5px;}}' +
       /* toast */
-      '#solver-toast{position:fixed;left:50%;bottom:calc(104px + env(safe-area-inset-bottom));transform:translateX(-50%);display:flex;align-items:center;gap:9px;max-width:calc(100vw - 32px);padding:10px 16px 10px 12px;border-radius:999px;background:linear-gradient(160deg,rgba(44,52,80,.86),rgba(14,17,28,.93));backdrop-filter:blur(20px) saturate(1.6);-webkit-backdrop-filter:blur(20px) saturate(1.6);border:1px solid rgba(255,255,255,.16);box-shadow:0 16px 38px rgba(6,10,28,.40),inset 0 1px 0 rgba(255,255,255,.22);color:#fff;font:600 13.5px/1.32 system-ui,sans-serif;z-index:2147483647;animation:solverToastIn .24s cubic-bezier(.2,.9,.25,1.1);}' +
-      '#solver-toast.solver-toast-error{border-color:rgba(248,113,113,.45);background:linear-gradient(160deg,rgba(58,34,44,.92),rgba(18,14,22,.95));}' +
-      '#solver-toast>span:last-child{overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;text-align:left;}' +
-      '.solver-toast-dot{width:8px;height:8px;border-radius:50%;background:linear-gradient(135deg,#34D399,#10B981);flex:0 0 8px;box-shadow:0 0 10px rgba(52,211,153,.65);}' +
-      '#solver-toast.solver-toast-error .solver-toast-dot{background:linear-gradient(135deg,#FCA5A5,#F87171);box-shadow:0 0 10px rgba(248,113,113,.6);}' +
+      '#solver-toast{position:fixed;left:50%;bottom:calc(98px + env(safe-area-inset-bottom));transform:translateX(-50%);display:flex;align-items:center;gap:8px;max-width:calc(100vw - 28px);padding:9px 14px 9px 11px;border-radius:999px;background:linear-gradient(160deg,#1C2137,#111421);border:1px solid #343B5D;box-shadow:0 14px 34px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.07);color:#F4F6FD;font:600 12.5px/1.32 system-ui,sans-serif;z-index:2147483647;animation:solverToastIn .22s cubic-bezier(.2,.9,.25,1.1);pointer-events:none;}' +
+      '[data-solver-glass="1"] #solver-toast{border:1px solid transparent;background:radial-gradient(90% 80% at 15% 0%,rgba(255,255,255,.10),transparent 50%) padding-box,linear-gradient(160deg,rgba(31,31,34,.82) 0%,rgba(17,17,19,.88) 100%) padding-box,linear-gradient(135deg,rgba(255,255,255,.52) 0%,rgba(255,255,255,.14) 55%,rgba(216,216,220,.32) 100%) border-box;-webkit-backdrop-filter:blur(20px) saturate(1.12);backdrop-filter:blur(20px) saturate(1.12);box-shadow:0 0 0 1px rgba(0,0,0,.50),0 14px 34px rgba(0,0,0,.34),inset 0 1px 0 rgba(255,255,255,.20);}' +
+      '#solver-toast.solver-toast-error{border-color:rgba(242,141,149,.55);background:linear-gradient(160deg,#2B1820,#150F14);}' +
+      '[data-solver-glass="1"] #solver-toast.solver-toast-error{border:1px solid transparent;background:linear-gradient(160deg,rgba(43,24,32,.90),rgba(21,15,20,.93)) padding-box,linear-gradient(135deg,rgba(242,141,149,.68),rgba(242,141,149,.20) 55%,rgba(242,141,149,.44)) border-box;}' +
+      '#solver-toast>span:last-child{overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;text-align:left;overflow-wrap:anywhere;}' +
+      '.solver-toast-dot{width:8px;height:8px;border-radius:50%;background:#4BD3A2;flex:0 0 8px;box-shadow:0 0 8px rgba(75,211,162,.55);}' +
+      '#solver-toast.solver-toast-error .solver-toast-dot{background:#F28D95;box-shadow:0 0 8px rgba(242,141,149,.55);}' +
       /* blocking / access-closed notice */
-      '#solver-blocked-notice{position:fixed;left:50%;bottom:calc(152px + env(safe-area-inset-bottom));transform:translateX(-50%);width:min(352px,calc(100vw - 28px));padding:15px 16px 12px;border-radius:24px;z-index:2147483647;background:radial-gradient(120% 80% at 100% 0%,rgba(255,107,107,.18),transparent 55%),linear-gradient(165deg,rgba(46,25,35,.985) 0%,rgba(16,11,19,.995) 100%);border:1px solid rgba(255,135,135,.48);box-shadow:0 22px 54px rgba(4,8,20,.55),inset 0 1px 0 rgba(255,255,255,.20);backdrop-filter:blur(24px) saturate(1.4);-webkit-backdrop-filter:blur(24px) saturate(1.4);color:#fff;animation:solverToastIn .24s cubic-bezier(.2,.9,.25,1.1);}' +
+      '#solver-blocked-notice{position:fixed;left:50%;bottom:calc(152px + env(safe-area-inset-bottom));transform:translateX(-50%);width:min(352px,calc(100vw - 28px));padding:15px 16px 12px;border-radius:22px;z-index:2147483647;background:radial-gradient(120% 80% at 100% 0%,rgba(242,141,149,.14),transparent 55%),linear-gradient(165deg,#261820 0%,#120E13 100%);border:1px solid rgba(242,141,149,.48);box-shadow:0 22px 54px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.14);color:#fff;animation:solverToastIn .24s cubic-bezier(.2,.9,.25,1.1);}' +
+      '[data-solver-glass="1"] #solver-blocked-notice{border:1px solid transparent;background:radial-gradient(120% 80% at 100% 0%,rgba(242,141,149,.12),transparent 55%) padding-box,linear-gradient(165deg,rgba(31,23,27,.86) 0%,rgba(16,13,16,.92) 100%) padding-box,linear-gradient(135deg,rgba(242,141,149,.62) 0%,rgba(242,141,149,.18) 55%,rgba(242,141,149,.40) 100%) border-box;-webkit-backdrop-filter:blur(24px) saturate(1.12);backdrop-filter:blur(24px) saturate(1.12);box-shadow:0 0 0 1px rgba(0,0,0,.52),0 22px 54px rgba(0,0,0,.46),inset 0 1px 0 rgba(255,255,255,.18);}' +
       '#solver-blocked-notice .solver-blocked-head{display:flex;align-items:center;gap:11px;margin-bottom:8px;}' +
-      '#solver-blocked-notice .solver-blocked-ico{width:34px;height:34px;border-radius:12px;flex:0 0 34px;display:flex;align-items:center;justify-content:center;background:rgba(248,113,113,.22);border:1px solid rgba(255,140,140,.35);color:#FFA3A3;}' +
+      '#solver-blocked-notice .solver-blocked-ico{width:34px;height:34px;border-radius:11px;flex:0 0 34px;display:flex;align-items:center;justify-content:center;background:rgba(242,141,149,.18);border:1px solid rgba(242,141,149,.34);color:#F28D95;}' +
       '#solver-blocked-notice .solver-blocked-ico svg{width:19px;height:19px;display:block;}' +
-      '#solver-blocked-notice .solver-blocked-title{font:800 15px/1.15 -apple-system,"SF Pro Display",system-ui,sans-serif;color:#fff;}' +
-      '#solver-blocked-notice .solver-blocked-sub{font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.12em;text-transform:uppercase;color:rgba(255,190,190,.72);margin-top:3px;}' +
-      '#solver-blocked-notice .solver-blocked-text{font:500 13.5px/1.45 system-ui,sans-serif;color:#FFF1F1;white-space:pre-line;overflow-wrap:anywhere;}' +
-      '#solver-blocked-notice .solver-blocked-later{display:block;width:100%;margin-top:13px;padding:10px 14px;border-radius:14px;border:1px solid rgba(255,255,255,.20);background:rgba(255,255,255,.10);color:#FFF4F4;font:700 13.5px system-ui,sans-serif;cursor:pointer;text-align:center;-webkit-appearance:none;appearance:none;-webkit-tap-highlight-color:transparent;transition:transform .12s,background .12s;}' +
-      '#solver-blocked-notice .solver-blocked-later:active{transform:scale(.98);background:rgba(255,255,255,.16);}' +
-      '#solver-blocked-notice .solver-blocked-hint{margin-top:7px;font:500 10.5px system-ui,sans-serif;color:rgba(255,225,225,.52);text-align:center;}' +
+      '#solver-blocked-notice .solver-blocked-title{font:800 15px/1.15 -apple-system,"SF Pro Display",system-ui,sans-serif;color:#F4F6FD;}' +
+      '#solver-blocked-notice .solver-blocked-sub{font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.12em;text-transform:uppercase;color:#F28D95;margin-top:3px;}' +
+      '#solver-blocked-notice .solver-blocked-text{font:500 13px/1.45 system-ui,sans-serif;color:#F4E8EA;white-space:pre-line;overflow-wrap:anywhere;}' +
+      '#solver-blocked-notice .solver-blocked-later{display:block;width:100%;margin-top:12px;padding:10px 14px;border-radius:13px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.08);color:#F4F6FD;font:700 13px system-ui,sans-serif;cursor:pointer;text-align:center;-webkit-appearance:none;appearance:none;transition:transform .12s,background .12s;}' +
+      '#solver-blocked-notice .solver-blocked-later:active{transform:scale(.98);background:rgba(255,255,255,.14);}' +
+      '#solver-blocked-notice .solver-blocked-hint{margin-top:7px;font:500 10.5px system-ui,sans-serif;color:#9CA4C8;text-align:center;}' +
+      '#solver-snow{position:fixed;top:0;left:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483640;display:block;}' +
+      '@keyframes solverPanelIn{from{opacity:0;transform:translateY(14px) scale(.97);}to{opacity:1;transform:none;}}' +
+      '@keyframes solverCardIn{from{opacity:0;transform:translate(-50%,-8px) scale(.96);}to{opacity:1;transform:translate(-50%,0) scale(1);}}' +
+      '@keyframes solverSpin{to{transform:rotate(360deg);}}' +
+      '@keyframes solverPulse{0%,100%{transform:scale(1);}50%{transform:scale(.96);}}' +
+      '@keyframes solverCopyFlash{0%{opacity:.85;transform:scale(.92);}100%{opacity:0;transform:scale(1.06);}}' +
       '@keyframes solverToastIn{from{opacity:0;transform:translate(-50%,10px) scale(.96);}to{opacity:1;transform:translate(-50%,0) scale(1);}}';
 
     btn = document.createElement('button');
@@ -3310,29 +3634,47 @@
     var spinner = document.createElement('span');
     spinner.className = 'solver-spinner';
     btn.appendChild(spinner);
-    var answerWrap = document.createElement('span');
-    answerWrap.id = 'solver-answer';
-    label = document.createElement('span');
-    label.id = 'solver-label';
-    answerDetail = document.createElement('span');
-    answerDetail.id = 'solver-answer-detail';
-    answerWrap.appendChild(label);
-    answerWrap.appendChild(answerDetail);
-    btn.appendChild(answerWrap);
     ['pointerdown', 'mousedown', 'touchstart'].forEach(function (ev) {
       btn.addEventListener(ev, function (e) { e.stopPropagation(); }, { passive: true });
     });
+
+    var pressTimer = null;
+    var longPressed = false;
+    var draggedMoved = false;
+    var dragStart = null;
+    var lastTapAt = 0, lastTapX = 0, lastTapY = 0;
+    var singleTapTimer = null;
+
     btn.addEventListener('click', function (e) {
       e.stopPropagation();
       e.preventDefault();
       if (longPressed) { longPressed = false; return; }
       if (draggedMoved) { draggedMoved = false; return; }
-      solve();
+      var now = Date.now();
+      if (doubleTapHideOn()) {
+        var tx = typeof e.clientX === 'number' ? e.clientX : 0;
+        var ty = typeof e.clientY === 'number' ? e.clientY : 0;
+        var closeInTime = lastTapAt && (now - lastTapAt) <= 330;
+        var closeInSpace = Math.abs(tx - lastTapX) <= 32 && Math.abs(ty - lastTapY) <= 32;
+        if (closeInTime && closeInSpace) {
+          lastTapAt = 0;
+          if (singleTapTimer) { clearTimeout(singleTapTimer); singleTapTimer = null; }
+          toggleDimmed();
+          return;
+        }
+        lastTapAt = now;
+        lastTapX = tx;
+        lastTapY = ty;
+        if (singleTapTimer) clearTimeout(singleTapTimer);
+        singleTapTimer = setTimeout(function () {
+          singleTapTimer = null;
+          lastTapAt = 0;
+          solve();
+        }, 280);
+      } else {
+        solve();
+      }
     });
-    var pressTimer = null;
-    var longPressed = false;
-    var draggedMoved = false;
-    var dragStart = null;
     btn.addEventListener('pointerdown', function (e) {
       longPressed = false;
       draggedMoved = false;
@@ -3344,10 +3686,19 @@
         bottom: window.innerHeight - rect.bottom
       };
       try { btn.setPointerCapture(e.pointerId); } catch (err) {}
+      if (pressTimer) clearTimeout(pressTimer);
       pressTimer = setTimeout(function () {
+        if (draggedMoved) return;
         longPressed = true;
         pressTimer = null;
-        toggleGhost();
+        if (singleTapTimer) { clearTimeout(singleTapTimer); singleTapTimer = null; }
+        lastTapAt = 0;
+        if (copyAnswerOnLongPress()) {
+          if (lastAnswerText) copyLastAnswer();
+          else if (!ghostHideToast()) showToast('Ще немає відповіді для копіювання', 2500, true);
+        } else {
+          toggleGhost();
+        }
       }, 650);
     });
     btn.addEventListener('pointermove', function (e) {
@@ -3357,6 +3708,8 @@
       if (!draggedMoved && Math.max(Math.abs(dx), Math.abs(dy)) > 8) {
         draggedMoved = true;
         if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+        if (singleTapTimer) { clearTimeout(singleTapTimer); singleTapTimer = null; }
+        lastTapAt = 0;
       }
       if (!draggedMoved) return;
       var nr = Math.max(8, Math.min(window.innerWidth - 68, dragStart.right - dx));
@@ -3413,16 +3766,16 @@
           '<span class="solver-summary-dot"></span>' +
           '<div class="solver-summary-body">' +
             '<div class="solver-summary-title" id="solver-summary-title">Google Gemini · gemini-3.5-flash-lite</div>' +
-            '<div class="solver-summary-sub" id="solver-summary-sub">Додайте ключ · 10 с · Стандарт · Ghost вимк.</div>' +
+            '<div class="solver-summary-sub" id="solver-summary-sub">Додайте ключ · 10 с · Стандарт</div>' +
           '</div>' +
           '<span class="solver-summary-badge is-fallback" id="solver-summary-badge">Ключ</span>' +
         '</div>' +
-        '<div class="solver-sec">Провайдер</div>' +
+        '<div class="solver-sec">Підключення</div>' +
         '<div class="solver-providers">' +
-          '<button type="button" data-provider="gemini" class="solver-prov"><span class="solver-prov-ico" style="color:#FF9A6B">' + ICON.spark + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Gemini</span><span class="solver-prov-sub">Безкоштовні моделі</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
-          '<button type="button" data-provider="groq" class="solver-prov"><span class="solver-prov-ico" style="color:#7AA2FF">' + ICON.wave + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Groq</span><span class="solver-prov-sub">Швидкий · безкоштовно</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
-          '<button type="button" data-provider="openrouter" class="solver-prov"><span class="solver-prov-ico" style="color:#67E8F9">' + ICON.cloud + '</span><span class="solver-prov-txt"><span class="solver-prov-name">OpenRouter</span><span class="solver-prov-sub">Багато моделей</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
-          '<button type="button" data-provider="custom" class="solver-prov"><span class="solver-prov-ico" style="color:#FCD34D">' + ICON.code + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Інший</span><span class="solver-prov-sub">URL + модель</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
+          '<button type="button" data-provider="gemini" class="solver-prov"><span class="solver-prov-ico">' + ICON.spark + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Gemini</span><span class="solver-prov-sub">Безкоштовно</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
+          '<button type="button" data-provider="groq" class="solver-prov"><span class="solver-prov-ico">' + ICON.wave + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Groq</span><span class="solver-prov-sub">Швидко</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
+          '<button type="button" data-provider="openrouter" class="solver-prov"><span class="solver-prov-ico">' + ICON.cloud + '</span><span class="solver-prov-txt"><span class="solver-prov-name">OpenRouter</span><span class="solver-prov-sub">Багато моделей</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
+          '<button type="button" data-provider="custom" class="solver-prov"><span class="solver-prov-ico">' + ICON.code + '</span><span class="solver-prov-txt"><span class="solver-prov-name">Інший</span><span class="solver-prov-sub">URL + модель</span></span><span class="solver-prov-check">' + ICON.check + '</span></button>' +
         '</div>' +
         '<div class="solver-sec" id="solver-model-sec">Модель</div>' +
         '<div class="solver-models" id="solver-model-chips"></div>' +
@@ -3438,7 +3791,7 @@
           '<button type="button" id="solver-limit-refresh" class="solver-secondary" style="display:none">Оновити залишок OpenRouter</button>' +
         '</div>' +
         '<div id="solver-connection">' +
-          '<div class="solver-sec">Підключення</div>' +
+          '<div class="solver-sec">API-ключ</div>' +
           '<div class="solver-card solver-keys" id="solver-keys-list"></div>' +
           '<div class="solver-card">' +
             '<div class="solver-field" id="solver-model-field" style="display:none"><label>ID моделі</label><input id="solver-custom-model" type="text" placeholder="напр. gpt-4o-mini" autocapitalize="off" autocorrect="off" spellcheck="false"></div>' +
@@ -3446,24 +3799,32 @@
             '<div class="solver-field"><label id="solver-key-label">Ключ провайдера</label><div class="solver-key-row"><input id="solver-or-key-input" type="password" placeholder="Вставте ключ; можна кілька через новий рядок або кому" autocapitalize="off" autocorrect="off" spellcheck="false"><button type="button" id="solver-key-eye" class="solver-key-eye" aria-label="Показати ключ">' + ICON.eye + '</button></div></div>' +
           '</div>' +
           '<div class="solver-key-state" id="solver-key-state"><span class="solver-key-state-dot"></span><span id="solver-key-state-text">Ключ не вказано — без нього Solver не відповідатиме</span></div>' +
-          '<div class="solver-note" id="solver-key-link-row" style="display:none"><a id="solver-key-link" href="#" target="_blank" rel="noopener" style="color:#FFB18F">Де взяти ключ</a></div>' +
+          '<div class="solver-note" id="solver-key-link-row" style="display:none"><a id="solver-key-link" href="#" target="_blank" rel="noopener">Де взяти ключ</a></div>' +
           '<div class="solver-note" id="solver-connection-note">Зберігається лише на цьому пристрої. Запити йдуть напряму до провайдера.</div>' +
         '</div>' +
         '<div class="solver-sec">Пошук в інтернеті (Exa)</div>' +
         '<div class="solver-card">' +
-          '<div class="solver-field"><label>Ключ Exa (необов\'язково)</label><div class="solver-key-row"><input id="solver-exa-key-input" type="password" placeholder="Вставте ключ Exa; у пошук іде лише текст питання" autocapitalize="off" autocorrect="off" spellcheck="false"><button type="button" id="solver-exa-key-eye" class="solver-key-eye" aria-label="Показати ключ Exa">' + ICON.eye + '</button></div></div>' +
+          '<div class="solver-field"><label>Ключ Exa (необов’язково)</label><div class="solver-key-row"><input id="solver-exa-key-input" type="password" placeholder="Вставте ключ Exa; у пошук іде лише текст питання" autocapitalize="off" autocorrect="off" spellcheck="false"><button type="button" id="solver-exa-key-eye" class="solver-key-eye" aria-label="Показати ключ Exa">' + ICON.eye + '</button></div></div>' +
           '<button type="button" data-exa-auto="1" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Використовувати Exa</span><span class="solver-row-sub">Вимкнений перемикач лишає ключ, але вимикає пошук</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
         '</div>' +
         '<div class="solver-key-state" id="solver-exa-state"><span class="solver-key-state-dot"></span><span id="solver-exa-state-text" style="flex:1">Ключ Exa не додано</span><button type="button" id="solver-exa-clear" class="solver-key-remove" style="display:none">Видалити</button></div>' +
-        '<div class="solver-note">Необов\'язково: Exa лише допомагає перевірити відповідь за результатами пошуку. Якщо перемикач вимкнено, ключ залишається на пристрої, але пошук не використовується. Ключ зберігається на пристрої; ключі провайдера й Exa не надсилаються на сервер Solver. Exa Starter — безкоштовно $10/міс (скидається 1-го числа).</div>' +
-        '<div class="solver-sec">Автоприховування відповіді</div>' +
+        '<div class="solver-note">Необов’язково: Exa лише перевіряє відповідь за результатами пошуку. Ключ зберігається на пристрої й не надсилається на сервер Solver.</div>' +
+        '<div class="solver-sec">Вигляд</div>' +
+        '<div class="solver-card">' +
+          '<button type="button" data-effect="glass" class="solver-toggle-row"><span class="solver-ico">' + ICON.spark + '</span><span class="solver-row-txt"><span class="solver-row-title">Рідке скло</span><span class="solver-row-sub">Напівпрозорі поверхні з розмиттям фону</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
+          '<button type="button" data-effect="snow" class="solver-toggle-row"><span class="solver-ico">' + ICON.snow + '</span><span class="solver-row-txt"><span class="solver-row-title">Сніг</span><span class="solver-row-sub">Легкі сніжинки на фоні, не заважають дотикам</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
+        '</div>' +
+        '<div class="solver-sec">Відповідь</div>' +
         '<div class="solver-seg">' +
           '<button type="button" data-autohide="0" class="solver-seg-btn">Не ховати</button>' +
           '<button type="button" data-autohide="10" class="solver-seg-btn">10 с</button>' +
           '<button type="button" data-autohide="25" class="solver-seg-btn">25 с</button>' +
           '<button type="button" data-autohide="60" class="solver-seg-btn">60 с</button>' +
         '</div>' +
-        '<div class="solver-note" id="solver-autohide-hint">Відповідь зникає сама, щоб не висіти на екрані під час тесту — її можна показати знову одним тапом.</div>' +
+        '<div class="solver-note" id="solver-autohide-hint">Відповідь зникає сама, щоб не висіти на екрані під час тесту.</div>' +
+        '<div class="solver-card" style="margin-top:8px">' +
+          '<button type="button" data-behavior="explain" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Коротке пояснення</span><span class="solver-row-sub">Показувати пояснення під відповіддю</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
+        '</div>' +
         '<div class="solver-sec">Глибина аналізу</div>' +
         '<div class="solver-seg">' +
           '<button type="button" data-thinking="fast" class="solver-seg-btn">Швидкий</button>' +
@@ -3471,13 +3832,15 @@
           '<button type="button" data-thinking="deep" class="solver-seg-btn">Глибокий</button>' +
         '</div>' +
         '<div id="solver-thinking-hint">Баланс швидкості й точності — на щодень.</div>' +
-        '<div class="solver-sec">Режим для тестів</div>' +
+        '<div class="solver-sec">Поведінка</div>' +
         '<div class="solver-card">' +
+          '<button type="button" data-behavior="doubletap" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Приховування кнопки</span><span class="solver-row-sub">2 рази — приховати, ще 2 — повернути</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
+          '<button type="button" data-behavior="copy" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Копіювати відповідь</span><span class="solver-row-sub">Довге натискання на кнопку копіює останню відповідь</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
           '<button type="button" data-open-ghost="1" class="solver-row"><span class="solver-ico">' + ICON.ghost + '</span><span class="solver-row-txt"><span class="solver-row-title">Ghost Mode</span><span class="solver-row-sub">Непомітна кнопка та відповідь</span></span><span id="solver-ghost-state">Вимк.</span><span class="solver-chev">' + ICON.chev + '</span></button>' +
         '</div>' +
         '<div class="solver-actions" id="solver-actions">' +
-          '<button id="solver-save-key" type="button" class="solver-primary">' + ICON.check + '<span id="solver-save-label">Готово</span></button>' +
-          '<button id="solver-delete-key" type="button" class="solver-secondary" style="display:none">' + ICON.trash + '<span>Видалити всі ключі</span></button>' +
+          '<button id="solver-save-key" type="button" class="solver-primary">' + ICON.check + '<span id="solver-save-label">Зберегти</span></button>' +
+          '<button id="solver-delete-key" type="button" class="solver-secondary" style="display:none" aria-label="Видалити всі ключі">' + ICON.trash + '<span>Видалити всі</span></button>' +
         '</div>' +
       '</div>' +
       '<div id="solver-ghost-view" style="display:none">' +
@@ -3487,15 +3850,15 @@
           '<button type="button" class="solver-close" data-close-panel="1" aria-label="Закрити налаштування">' + ICON.close + '</button>' +
         '</div>' +
         '<div class="solver-ghost-hero">' +
-          '<div class="solver-ghost-preview">B</div>' +
-          '<div><div class="solver-ghost-hero-t">Відповідь видно, навіть коли кнопка майже невидима</div><div class="solver-ghost-hero-d">Кнопка ховається на звичайній прозорості, а під час відповіді стає читабельною — без яскравих блискітів і підказок.</div></div>' +
+          '<div class="solver-ghost-preview">' + ICON.spark + '</div>' +
+          '<div><div class="solver-ghost-hero-t">Відповідь видно, навіть коли кнопка майже невидима</div><div class="solver-ghost-hero-d">Кнопка ховається на звичайній прозорості, під час роботи стає помітнішою, а відповідь показується в окремій картці.</div></div>' +
         '</div>' +
         '<div class="solver-sec">Приховати зайве</div>' +
         '<div class="solver-card">' +
-          '<button type="button" data-ghost-toggle="on" class="solver-toggle-row"><span style="font-weight:650;color:#fff">Ghost Mode</span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
-          '<button type="button" data-ghost-toggle="gear" class="solver-toggle-row"><span>Ховати кнопку налаштувань</span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
-          '<button type="button" data-ghost-toggle="toast" class="solver-toggle-row"><span>Без спливаючих підказок</span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
-          '<button type="button" data-ghost-toggle="highlight" class="solver-toggle-row"><span>Не підсвічувати відповіді</span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
+          '<button type="button" data-ghost-toggle="on" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Ghost Mode</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
+          '<button type="button" data-ghost-toggle="gear" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Ховати кнопку налаштувань</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
+          '<button type="button" data-ghost-toggle="toast" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Без спливаючих підказок</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
+          '<button type="button" data-ghost-toggle="highlight" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Не підсвічувати відповіді</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
         '</div>' +
         '<div class="solver-sec">Прозорість кнопки</div>' +
         '<div class="solver-seg">' +
@@ -3505,7 +3868,7 @@
           '<button type="button" data-ghost-opacity="0.15" class="solver-seg-btn">15%</button>' +
           '<button type="button" data-ghost-opacity="0.05" class="solver-seg-btn">5%</button>' +
         '</div>' +
-        '<div class="solver-note">Швидке перемикання: утримуй кнопку ~0,7 с. Під час відповіді прозорість автоматично підіймається до читабельної, потім кнопка знову стає тихою.</div>' +
+        '<div class="solver-note">Швидке перемикання: утримуй кнопку ~0,7 с (якщо не увімкнено копіювання довгим натисканням). Подвійний тап приховує кнопку майже повністю.</div>' +
       '</div>';
     document.body.appendChild(panel);
 
@@ -3544,6 +3907,8 @@
     });
     var keyInputEl = panel.querySelector('#solver-or-key-input');
     if (keyInputEl) keyInputEl.addEventListener('input', function () { refreshKeyState(panel); });
+    var exaInputElListener = panel.querySelector('#solver-exa-key-input');
+    if (exaInputElListener) exaInputElListener.addEventListener('input', function () { refreshExaControls(panel); });
     var eyeBtn = panel.querySelector('#solver-key-eye');
     if (eyeBtn) {
       eyeBtn.addEventListener('click', function (e) {
@@ -3600,6 +3965,35 @@
         maybeRefreshOpenRouterQuota(panel);
       });
     });
+    panel.querySelectorAll('[data-effect]').forEach(function (row) {
+      row.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var k = row.getAttribute('data-effect');
+        if (k === 'glass') {
+          lsSetFlag('solver_glass', !glassOn());
+          applyGlass();
+        } else if (k === 'snow') {
+          lsSetFlag('solver_snow', !snowOn());
+          applySnow();
+        }
+        refreshEffectControls(panel);
+      });
+    });
+    panel.querySelectorAll('[data-behavior]').forEach(function (row) {
+      row.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var k = row.getAttribute('data-behavior');
+        if (k === 'doubletap') {
+          lsSetFlag('solver_double_tap_hide', !doubleTapHideOn());
+          if (!doubleTapHideOn() && btnDimmed) { btnDimmed = false; applyGhost(); }
+        } else if (k === 'copy') {
+          lsSetFlag('solver_copy_answer_long', !copyAnswerOnLongPress());
+        } else if (k === 'explain') {
+          lsSetFlag('solver_show_explanation', !showExplanationOn());
+        }
+        refreshBehaviorControls(panel);
+      });
+    });
     var limitRefreshBtn = panel.querySelector('#solver-limit-refresh');
     if (limitRefreshBtn) {
       limitRefreshBtn.addEventListener('click', function (e) {
@@ -3615,14 +4009,12 @@
       chip.addEventListener('click', function (e) {
         e.stopPropagation();
         var k = chip.getAttribute('data-ghost-toggle');
-        try {
-          if (k === 'on') {
-            localStorage.setItem('solver_ghost', ghostOn() ? '0' : '1');
-          } else {
-            var gk = 'solver_ghost_' + k;
-            localStorage.setItem(gk, ghostFlag(gk, true) ? '0' : '1');
-          }
-        } catch (err) {}
+        if (k === 'on') {
+          lsSetFlag('solver_ghost', !ghostOn());
+        } else {
+          var gk = 'solver_ghost_' + k;
+          lsSetFlag(gk, !ghostFlag(gk, true));
+        }
         applyGhost();
         refreshGhostControls(panel);
       });
@@ -3719,10 +4111,10 @@
       var totalKeys = providerKeys(prov).length;
       setPanelOpen(panel, false);
       if (keyVal && addedKeys > 0) showToast('Додано ключів: ' + addedKeys + ' · усього: ' + totalKeys + (exaVal ? ' · ключ Exa збережено' : ''), 3200);
-      else if (keyVal && addedKeys === 0 && !exaVal) showToast('Ключ уже додано або закороткий (мінімум 8 символів)', 3500, true);
+      else if (keyVal && addedKeys === 0 && !exaVal) showToast('Ключ уже додано або він закороткий — перевірте його.', 3500, true);
       else if (totalKeys > 0) showToast((exaVal ? 'Ключ Exa збережено · ' : '') + 'Збережено: ' + providerDisplayName(prov), 3000);
-      else if (exaVal) showToast('Ключ Exa збережено. Додайте ключ провайдера, щоб отримувати відповіді', 3500, true);
-      else showToast('Ключ не вказано — додайте його, щоб отримувати відповіді', 3500, true);
+      else if (exaVal) showToast('Ключ Exa збережено. Додайте ключ провайдера, щоб отримувати відповіді.', 3500, true);
+      else showToast('Ключ не вказано — додайте його, щоб отримувати відповіді.', 3500, true);
     });
     if (deleteBtn) deleteBtn.addEventListener('click', function (e) {
       e.stopPropagation();
@@ -3735,10 +4127,11 @@
       refreshSettingsPanel(panel);
       showToast('Усі ключі провайдера видалено', 3000);
     });
+    applyGlass();
+    applySnow();
     applyGhost();
     applyStarPos();
   }
-
   statsPing();
   buildButton();
   // Деякі тести перебудовують сторінку без перезавантаження — повертаємо кнопку.
