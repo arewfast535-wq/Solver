@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-  Bumps the Android version, builds the public APK and (optionally) creates a
-  GitHub release with the Solver.apk asset.
+  Bumps the Android version, builds the public APK into dist/Solver.apk and
+  (optionally) creates a GitHub release with the Solver.apk asset.
 
 .DESCRIPTION
   Run manually by the owner only. The script never pushes to main, never
@@ -66,7 +66,11 @@ $built = Join-Path $PSScriptRoot "app\build\outputs\apk\public\app-public.apk"
 if (-not (Test-Path -LiteralPath $built)) {
     throw "Public APK not found at $built"
 }
-$asset = Join-Path $PSScriptRoot "Solver.apk"
+$distDir = Join-Path $PSScriptRoot "dist"
+if (-not (Test-Path -LiteralPath $distDir)) {
+    New-Item -ItemType Directory -Path $distDir | Out-Null
+}
+$asset = Join-Path $distDir "Solver.apk"
 Copy-Item -LiteralPath $built -Destination $asset -Force
 $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash
 Write-Host "Built $asset"

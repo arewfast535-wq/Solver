@@ -1,7 +1,9 @@
 -- Solver analytics schema for Cloudflare D1.
 -- Fresh installs: run this whole file in the D1 console.
--- Existing databases: run migration.sql, migration2.sql, migration3.sql,
--- migration4.sql, migration5.sql, migration6.sql, migration7.sql, then migration8.sql in order
+-- Existing databases: run migrations/migration.sql, migrations/migration2.sql,
+-- migrations/migration3.sql, migrations/migration4.sql, migrations/migration5.sql,
+-- migrations/migration6.sql, migrations/migration7.sql, migrations/migration8.sql,
+-- migrations/migration9.sql, then migrations/migration10.sql in order
 -- BEFORE deploying the worker.
 
 CREATE TABLE IF NOT EXISTS events (

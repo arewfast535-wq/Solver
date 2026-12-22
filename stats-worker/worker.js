@@ -15,7 +15,7 @@
 //   POST /api/llm, /api/search, /api/gateway/* -> 410 (BYOK-only)
 //
 // Deploy: paste this file into a Cloudflare Worker, bind D1 as DB,
-// run schema.sql (fresh) or migration.sql..migration6.sql (existing DB).
+// run schema.sql (fresh) or migrations/migration.sql..migration10.sql (existing DB).
 // Secrets: ADMIN_TOKEN, STATS_TOKEN, SITE_PASSWORD (optional),
 //          TG_BOT_TOKEN / TG_CHAT_ID (optional), GITHUB_TOKEN (optional mirror).
 // Without a DB binding it falls back to in-memory storage (local testing only).

@@ -4,12 +4,17 @@ keystore.properties
 keystore/
 *.jks
 *.keystore
+
+# Local secrets / notes / signing and SDK paths
 API.txt
 API Key.txt
 For models.txt
 local.properties
-*.mp4
+/.local/
+
+# Build artifacts and caches
 *.apk
+*.mp4
 *.log
 .gradle/
 build/
@@ -17,15 +22,12 @@ app/build/
 *.iml
 .idea/
 .wrangler/
+/dist/
+
+# Local-only media, marketing and design assets (not part of the code)
+/assets/
+/.perch/
+/docs/*.png
+
 # Local database exports can contain user data and secrets — never commit them
 /stats-worker/backups/
-
-# Screenshots / design previews / marketing assets (not part of the code)
-/android-design/
-/stats-dashboard/
-/userscript/images-ios/
-/docs/*.png
-/ios-*.png
-/avatar-solver.png
-/tiktok/
-/Result TikTok/

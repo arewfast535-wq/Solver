@@ -1,3 +1,16 @@
+## 2026-12-22 — Прибирання кореня репозиторію й сортування локальних файлів
+
+- **Що:**
+  - **Корінь:** медіа/маркетинг перенесено в gitignored `assets/` (`assets/videos/` — `final.mp4`, `final_v2.mp4`, `Без солвер.mp4`, `с солвер.mp4`, `demo-ios.mp4` з `userscript/`; `assets/screenshots/` — `ios-*.png`, `avatar-solver.png`; `assets/tiktok/` — `tutorial/`, `english-test/`, `results/Video 1/` із `tiktok/` і `Result TikTok/`). Локальні нотатки з секретами (`API.txt`, `API Key.txt`, `For models.txt`) перенесено в gitignored `.local/notes/`.
+  - **APK:** поточний `Solver.apk` (2.2.0/15, SHA-256 `af8c128c…49b36ac`) перенесено в gitignored `dist/Solver.apk`; `release.ps1` тепер створює `dist/` і пише туди `Solver.apk`. Видалено застарілі `Solver-personal.apk`, `Solver-v2.apk` і `android-design/` зі старими APK.
+  - **Документація:** `PROVIDERS-INSTRUCTION.md` переїхав у `docs/PROVIDERS-INSTRUCTION.md` (посилання в `README.md`, `userscript/README.md`, `userscript/IOS-INSTRUCTION.md` оновлено). SQL-міграції перенесено в `stats-worker/migrations/`; шляхи оновлено в `AGENTS.md`, `stats-worker/README.md`, `stats-worker/schema.sql`, шапці `stats-worker/worker.js`.
+  - **Ресурси Android:** прибрано 72 невикористовувані файли старої палітри іконок (`ic_launcher_*`/`icon_fg_*`/`ic_launcher_bg_*` для blue/coral/green/violet/white, `ic_sun.xml`, зайвий `app_logo.png`); легасі-логотипи в `app_logo_{coral,blue,green,violet,white}.png` залишено, бо `UiKit.kt` досі мапить `SettingsStore.appIcon`. Тимчасові скріншоти/тести `.perch/tt` і `.perch/solver_shots`, порожні `.kotlin/` і кеш `.wrangler/` видалено; `.perch/` додано в `.gitignore`.
+  - **`.gitignore`:** структуровано; додано `/assets/`, `/.local/`, `/.perch/`, `/dist/`, прибрано застарілі шляхи (`/android-design/`, `/stats-dashboard/`, `/userscript/images-ios/`, `/ios-*.png`, `/avatar-solver.png`, `/tiktok/`, `/Result TikTok/`).
+  - **AGENTS.md:** оновлено таблицю компонентів, примітку про локальні gitignored теки та шляхи міграцій.
+- **Чому:** власник попросив прибрати зайве з кореня й розсортувати файли; локальні медіа, секретні нотатки й APK-артефакти не повинні лежати поруч із кодом або потрапляти в git.
+- **Перевірено:** `node --check` для `worker/worker.js`, `stats-worker/worker.js`, `userscript/solver-ios.user.js` — OK; `.\gradlew.bat testPublicUnitTest assemblePublic --console=plain` — **BUILD SUCCESSFUL**; `dist/Solver.apk` збережено байт-у-байт (SHA-256 `AF8C128C…49B36AC`, 2 384 619 байт). Секрети й великі локальні файли в git не потрапляють (`git status` їх не бачить).
+- **Не робилось:** деплой воркерів/сайту, push, публікація APK/релізів, зміна версії чи текстів оновлень; вміст `stats-worker/backups/` не чіпався.
+
 ## 2026-12-21 — Правило повного деплою на всі платформи
 
 - **Що:** у `AGENTS.md` (розділ «Releasing to users») додано правило: «деплой/реліз» означає повний реліз одразу на всі платформи — спочатку `worker/worker.js` + `stats-worker/worker.js` у Cloudflare (з міграціями за потреби), далі iOS-юзерскрипт (`@version` = `SCRIPT_VERSION`, push у `main`), публікація `public` APK у `/admin` → «Оновлення» (щоб застосунок показав оновлення), GitHub-реліз із тим самим `Solver.apk` і перевірка живих ендпоінтів. Напів-релізи заборонені; дозвіл власника в поточній розмові й окреме схвалення точного тексту оновлення залишаються обов'язковими.

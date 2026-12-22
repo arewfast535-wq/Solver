@@ -12,6 +12,16 @@
 - **Де:** `шлях/до/файлу` (коміт, якщо відомий)
 ```
 
+### 2026-12-22 — Прибирання кореня: локальні активи, APK і міграції в окремих теках
+
+- **Що:**
+  - Локальні медіа/маркетинг з кореня й `userscript/demo-ios.mp4` зібрано в gitignored `assets/` (`videos/`, `screenshots/`, `tiktok/`); секретні нотатки `API.txt`, `API Key.txt`, `For models.txt` — у gitignored `.local/notes/`; поточний APK — у gitignored `dist/Solver.apk`, `release.ps1` пише туди; старі APK й `android-design/` видалено.
+  - `PROVIDERS-INSTRUCTION.md` перенесено в `docs/` з оновленням посилань; `stats-worker/migration*.sql` — у `stats-worker/migrations/` з оновленням шляхів у документації та коментарях.
+  - З `app/src/main/res` прибрано 72 невикористовувані файли старої палітри іконок (blue/coral/green/violet/white, `ic_sun.xml`, `app_logo.png`); легасі-логотипи для `LogoBox` залишено. Видалено тимчасові `.perch/tt`, `.perch/solver_shots`, `.kotlin/`, `.wrangler/`; `.gitignore` оновлено й додано `/assets/`, `/.local/`, `/.perch/`, `/dist/`.
+- **Чому:** корінь репозиторію був захаращений локальними відео, знімками, старими APK і нотатками; їх місце — у визначених gitignored теках, а не серед коду. Міграції та гайд логічно живуть у профільних теках.
+- **Де:** `.gitignore`, `release.ps1`, `README.md`, `AGENTS.md`, `docs/PROVIDERS-INSTRUCTION.md`, `stats-worker/{README.md,schema.sql,worker.js,migrations/}`, `userscript/{README.md,IOS-INSTRUCTION.md}`, `app/src/main/res/`, `docs/STATE.md`.
+- **Перевірено:** `node --check` усіх трьох JS-файлів — OK; `.\gradlew.bat testPublicUnitTest assemblePublic --console=plain` — **BUILD SUCCESSFUL**; `dist/Solver.apk` SHA-256 `AF8C128C…49B36AC` (2 384 619 байт). Нічого не деплоїлось/пушилось/публікувалось.
+
 ### 2026-12-21 — Зникнення іконки після оновлення з 2.1.4: стандартний launcher у MainActivity
 
 - **Що:** у `AndroidManifest.xml` прибрано всі `activity-alias` і зроблено `MainActivity` єдиною launcher-активністю (`exported="true"`, `MAIN`/`LAUNCHER`, іконка `ic_launcher_dark`) — як у звичайному Android-застосунку. У `UpdateDialog` після повернення з системних Налаштувань, коли дозвіл «Встановлення невідомих програм» увімкнено, системний інсталятор відкривається автоматично; кнопка в стані очікування дозволу тепер «Відкрити налаштування», а текст пояснює перемикач.

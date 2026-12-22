@@ -42,10 +42,10 @@
 3. **Workers & Pages → D1 → Create database** — назви, наприклад, `solver-stats-db`.
 4. У базі відкрий вкладку **Console**:
    - для нової бази виконай `schema.sql`;
-   - для існуючої бази виконай `migration.sql`, `migration2.sql`,
-     `migration3.sql`, `migration4.sql`, **`migration5.sql`**,
-     **`migration6.sql`**, **`migration7.sql`**, **`migration8.sql`**,
-     **`migration9.sql`**, потім **`migration10.sql`**.
+   - для існуючої бази виконай файли з `migrations/` у порядку:
+     `migration.sql`, `migration2.sql`, `migration3.sql`, `migration4.sql`,
+     `migration5.sql`, `migration6.sql`, `migration7.sql`,
+     `migration8.sql`, `migration9.sql`, потім `migration10.sql`.
    **Міграції виконуй ДО деплою нового воркера.** `migration5.sql` нічого не
    видаляє: він створює таблиці релізів/пресетів/архіву й копіює старі дані
    в `archived_*`. `migration6.sql` (ідемпотентний, нічого не видаляє) додає
@@ -276,7 +276,7 @@ JSON-версія огляду: `/api/summary?token=...` (alias `/api/admin/over
 використовуйте локальний воркер без прив'язки `DB` (пам'ять) або окрему
 локальну D1 (`wrangler dev --local --persist-to ...`). Справжні промокоди
 для розіграшу генеруйте в `/admin` → «Промокоди» лише після деплою й міграцій
-`migration6.sql`…`migration10.sql`. Кастомних провайдерів і ручні гранти
+`migrations/migration6.sql`…`migrations/migration10.sql`. Кастомних провайдерів і ручні гранти
 створюйте в прод-панелі лише за потреби реальних користувачів; для перевірок
 використовуйте локальний воркер із підміненим `fetch` (мок-провайдер). Див.
 `AGENTS.md`.
