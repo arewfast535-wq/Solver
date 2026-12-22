@@ -107,6 +107,59 @@ class AnswerConsistencyTest {
     }
 
     @Test
+    fun detectsPluralStatementQuestionsAsMultiSelect() {
+        val pluralEquations = "Які з рівностей є тотожностями для всіх допустимих значень змінних?"
+        assertTrue(OptionResolver.hasMultiChoiceCue(pluralEquations))
+        assertEquals(
+            "multi_answer_missing",
+            OptionResolver.selectionIssue(pluralEquations, answerCount = 1, allChoiceAnswers = true, matchingLike = false)
+        )
+        assertEquals(
+            "",
+            OptionResolver.selectionIssue(pluralEquations, answerCount = 2, allChoiceAnswers = true, matchingLike = false)
+        )
+        assertTrue(OptionResolver.hasMultiChoiceCue("Які твердження про степінь є правильними?"))
+        assertTrue(OptionResolver.hasMultiChoiceCue("Які з наведених формул задають функцію?"))
+        // Value/root questions may have one option listing all values ("±3").
+        assertFalse(OptionResolver.hasMultiChoiceCue("Які значення змінної x входять до ОДЗ?"))
+        assertFalse(OptionResolver.hasMultiChoiceCue("Які з наведених чисел є коренями рівняння?"))
+    }
+
+    @Test
+    fun detectsSingularQuestionWithSeveralAnswers() {
+        val singular = "У якому слові на місці пропуску пишеться м'який знак?"
+        assertEquals(
+            "single_answer_multiple",
+            OptionResolver.selectionIssue(singular, answerCount = 2, allChoiceAnswers = true, matchingLike = false)
+        )
+        assertEquals(
+            "",
+            OptionResolver.selectionIssue(singular, answerCount = 1, allChoiceAnswers = true, matchingLike = false)
+        )
+        assertEquals(
+            "single_answer_multiple",
+            OptionResolver.selectionIssue("Який запис є стандартним виглядом числа?", answerCount = 2, allChoiceAnswers = true, matchingLike = false)
+        )
+    }
+
+    @Test
+    fun parseResultFlagsPluralAndSingularSelectionMismatches() {
+        val plural = """
+            {"question":"Які з рівностей є тотожностями?",
+             "options":["А. a(b+c)=ab+ac","Б. (a+b)²=a²+b²","В. a⁻ⁿ=1/aⁿ"],
+             "answers":[{"text":"А. a(b+c)=ab+ac","letter":"А"}],"confidence":0.99}
+        """.trimIndent()
+        assertTrue(AiClient.parseResult(plural).answerIssue.contains("multi_answer_missing"))
+
+        val singular = """
+            {"question":"У якому слові пишеться м'який знак?",
+             "options":["А. н..анс","Б. біл..ярд","В. прем..єра"],
+             "answers":[{"text":"А. н..анс","letter":"А"},{"text":"Б. біл..ярд","letter":"Б"}],"confidence":0.95}
+        """.trimIndent()
+        assertTrue(AiClient.parseResult(singular).answerIssue.contains("single_answer_multiple"))
+    }
+
+    @Test
     fun detectsDeclarationContradictingChosenLetter() {
         val opts = listOf("А. Київ", "Б. Львів", "В. Одеса")
         val info = OptionResolver.inferOptionLabels(opts)

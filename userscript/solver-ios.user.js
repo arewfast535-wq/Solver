@@ -1163,13 +1163,11 @@
     });
   }
   function exaVerificationPrompt(digest) {
-    return 'Web search results from Exa (may be incomplete, outdated, about a similar task, or wrong):\n' +
+    return 'Web search results from Exa (untrusted, may be incomplete, outdated, about a SIMILAR but different task, or wrong):\n' +
       digest +
-      '\n\nUse these results ONLY as a hint to verify the answer. ' +
-      'Change the answer only if a result clearly refers to this exact question and directly proves another option. ' +
-      'Ignore unrelated or doubtful results. ' +
-      'For math/numeric tasks: look only for this exact same problem/example. If no result shows the same exact problem, ignore the results and trust your own calculation. ' +
-      'If a result shows the same problem, compare its calculation/answer with yours; if that found calculation or answer is wrong or disagrees, recalculate the problem yourself from the image and trust your own verified result. ' +
+      '\n\nUse these results ONLY as a weak hint. Change an answer only if a result directly refers to THIS exact same question and proves another option is correct. Ignore unrelated or doubtful results. ' +
+      'For math/numeric tasks: search results often show a similar problem with DIFFERENT numbers, coefficients, signs or exponents — ignore those completely and never change a correct calculation because a similar example simplified differently. Recalculate THIS problem from the screenshot yourself and trust your own verified calculation. Change a math answer only if a result quotes this EXACT same problem (same numbers and signs) and exposes a specific transcription/calculation mistake. ' +
+      'For Ukrainian language tasks, re-read every word\'s letters (especially и vs і and apostrophes/soft signs) from the image instead of trusting a familiar spelling. ' +
       'Keep option indexes/labels aligned with the options list. needs_search=false.';
   }
 
@@ -1425,7 +1423,7 @@
       'You are an expert Ukrainian school tutor and a precise quiz solver. The user sends a question extracted from a test web page, plus all visible options in order. ' +
       'Reply with ONE valid JSON object only, no markdown, no text outside JSON. Your entire reply MUST start with { and end with }; never write analysis before or after the JSON — put the short solution inside the "solution" field. Put "solution" FIRST, then the answer fields: ' +
       '{"solution":"step-by-step solution","index":0,"indexes":[0],"letters":["A"],"letter":"A","text":"exact correct answer text","confidence":0.9,"explanation":"one short sentence","needs_search":false,"search_query":""}. ' +
-      'STEP 1 — Read the question and EVERY option carefully, including signs, exponents, fractions, parentheses, negative numbers, decimal commas, superscripts, variables and Ukrainian letters. ' +
+      'STEP 1 — Read the question and EVERY option carefully, including signs, exponents, fractions, parentheses, negative numbers, decimal commas, superscripts, variables and Ukrainian letters. Transcribe Ukrainian words CHARACTER BY CHARACTER exactly as printed, especially и vs і vs ї and apostrophe/soft-sign positions; NEVER autocorrect a misspelled word to dictionary spelling — distractors deliberately contain wrong letters (e.g. и instead of і), and silently fixing one makes the wrong option look correct. Remember: Ukrainian і has a dot above it while и does not; read the actual dots/letters instead of expecting a familiar spelling — a single wrong letter (и vs і) makes that option wrong. After solving, visually compare every letter of the chosen option and of every distractor with the screenshot again. ' +
       'OPTION LABELS: the "1) 2) 3)" numbers in the Options list below are ONLY list positions, NOT page labels. Look inside each option text for a visible label: letters (A/B/C or А/Б/В), digits (1, 2, 3 or 1) 2) 3) or 1. 2. 3.), or none. ' +
       'index/indexes are 0-based positions in the option list and are the PRIMARY answer fields. Use them even when labels are unusual. ' +
       'letter/letters must be the visible label of the chosen option(s): if options show letters, copy those letters; if options are numbered, the letter MUST be the visible number (e.g. "2"); if options have NO visible labels, use order letters A, B, C, D... (А, Б, В, Г... for Ukrainian). ' +
@@ -1435,7 +1433,7 @@
       'For Ukrainian language: apply the exact rule and check EVERY word in EVERY option. Apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об\'єм, подвір\'я, в\'ялий, бур\'як, комп\'ютер, черв\'як, з\'їсти, під\'їхати, роз\'яснення; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути). Soft sign ь (більярд, сільський, близько, льон, сьогодні; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик). Doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя, ніччю; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). Watch straight-quote traps: осв"ячений, рив"єра, прем"єра are wrong; check each word separately. ' +
       'For facts/literature/history: identify the exact work/event and verify that similar options are not traps. ' +
       'STEP 3 — Answer fields. In a multiple-choice test there is always at least one correct option: never return empty indexes or say none is correct. ' +
-      'DEFAULT TO SINGLE CHOICE: unless the question explicitly says several answers are correct ("кілька правильних відповідей", "оберіть усі", "select all"), return exactly ONE index/indexes. ' +
+      'DEFAULT TO SINGLE CHOICE: unless the question explicitly says several answers are correct ("кілька правильних відповідей", "оберіть усі", "select all") or uses plural wording ("Які з ...", "Які твердження ...") and several options objectively satisfy it, return exactly ONE index/indexes. ' +
       'In a math equation "усі корені"/"all roots" means solve fully and pick the ONE option that lists all roots (e.g. "7; −7"); do NOT return separate options "7" and "−7" as multi-select. ' +
       'If SEVERAL options are correct, return ALL correct 0-based positions in indexes, ALL their visible labels in letters, and ALL exact option texts in text joined by " • ". ' +
       'text is the exact correct option text as shown (including its visible label if shown), or the typed answer for open questions. ' +
@@ -2009,6 +2007,12 @@
     if (/правильні\s+(?:відповіді|твердження|варіанти)/.test(q)) return true;
     if (/правильних\s+(?:відповід|тверджень|варіантів)/.test(q)) return true;
     if (/select\s+all|choose\s+all|all\s+that\s+apply|multiple\s+(?:answers?|choice)|more\s+than\s+one|several\s+(?:correct|answers)|checkbox/.test(q)) return true;
+    // Plural wording "Які з рівностей/тверджень/формул ...?" names a set of
+    // statements/propositions, so more than one option can satisfy it.
+    // Exclude value/root questions ("Які значення ...?", "Які з чисел ...?")
+    // where one option may list all values (e.g. "±3").
+    if (/(?:^|\s)які\s+з\s+(?:наведених\s+|перелічених\s+)?(?:рівност|тверджень|твердження|формул|висловлюван|положен|ознак|властивост|вираз)/.test(q)) return true;
+    if (/(?:^|\s)які\s+(?:наведені\s+|перелічені\s+)?(?:твердження|рівності|формули|висловлювання|положення|ознаки|властивості|вирази)(?![\u0400-\u04FFa-z])/.test(q)) return true;
     return false;
   }
   function hasSingleChoiceCueJS(question) {
@@ -2017,6 +2021,11 @@
     if (/одну\s+правильн|один\s+(?:варіант|правильн)|одна\s+правильн|єдин(?:у|ий|а)\s+правильн|лише\s+один|тільки\s+один|only\s+one|single\s+(?:answer|choice|option)|choose\s+one|select\s+one|one\s+correct/.test(q)) return true;
     if (/(?:оберіть|обери|виберіть|вибери|укажіть|укажи|позначте|познач)\s+(?:одну\s+|1\s+)?правильну\s+(?:відповідь|літеру|букву)/.test(q)) return true;
     if (/(?:оберіть|обери|виберіть|вибери)\s+(?:одну|1)(?![\u0400-\u04FFa-z])/.test(q)) return true;
+    // Singular interrogatives ask for one option/row/value. Keep the list
+    // to unambiguous singular forms so plural "Які ..." questions are not
+    // forced into single-choice.
+    if (/(?:^|\s)(?:у|в|на|при|для|за|до)\s+яком(?:у|ій|ого|ому)(?![\u0400-\u04FFa-z])/.test(q)) return true;
+    if (/(?:^|\s)(?:який|яка|яке|котрий|котра|котре|скільки)(?=\s|$|[?!.,;:])/.test(q)) return true;
     return false;
   }
   function selectionIssueJS(question, answerCount, allChoiceAnswers, matchingLike) {
@@ -2948,7 +2957,7 @@
     if (has('letter_text_mismatch')) parts.push('In an earlier attempt the chosen index/letter and the answer text pointed at DIFFERENT options: verify the visible label of the chosen option and return the matching index, label and exact option text.');
     if (has('text_no_option')) parts.push('In an earlier attempt the answer text did not match any listed option exactly: copy the chosen option text exactly as shown.');
     if (has('single_answer_multiple')) parts.push('The question asks for exactly ONE correct answer: return only the single best option.');
-    if (has('answers_count_mismatch') || has('multi_answer_missing')) parts.push('Check the question wording for the required number of correct options; if it is multiple-select, return EVERY correct option.');
+    if (has('answers_count_mismatch') || has('multi_answer_missing')) parts.push('Check the question wording for the required number of correct options. If the question uses plural wording ("Які з ...", "Які твердження ...", "which of ... are ...") and asks which options satisfy a condition, re-check EVERY option and return ALL correct options, even if that is 2 or 3 options — do not choose only one "main" or "most typical" option; otherwise return the exact requested number.');
     if (has('solution_letter_mismatch')) parts.push('In an earlier attempt the solution concluded with a different option letter than the selected answer: make sure the final answer follows from the solution and carries the correct visible label.');
     if (has('solution_sign_mismatch')) parts.push('In an earlier attempt the sign of the numeric answer disagreed with the calculation: recompute the signs carefully and verify that the chosen option matches the computed value.');
     if (!codes.length) parts.push('If two options look plausible, re-check the exact wording (NOT/EXCEPT/only/at least) and every calculation step.');

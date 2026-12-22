@@ -583,6 +583,16 @@ object OptionResolver {
         if (Regex("""select\s+all|choose\s+all|all\s+that\s+apply|multiple\s+(?:answers?|choice)|more\s+than\s+one|several\s+(?:correct|answers)|checkbox""")
                 .containsMatchIn(q)
         ) return true
+        // Plural wording "Які з рівностей/тверджень/формул ...?" names a set
+        // of statements/propositions, so more than one option can satisfy it.
+        // Exclude value/root questions ("Які значення ...?", "Які з чисел ...?")
+        // where one option may list all values (e.g. "±3").
+        if (Regex("""(?:^|\s)які\s+з\s+(?:наведених\s+|перелічених\s+)?(?:рівност|тверджень|твердження|формул|висловлюван|положен|ознак|властивост|вираз)""")
+                .containsMatchIn(q)
+        ) return true
+        if (Regex("""(?:^|\s)які\s+(?:наведені\s+|перелічені\s+)?(?:твердження|рівності|формули|висловлювання|положення|ознаки|властивості|вирази)\b""")
+                .containsMatchIn(q)
+        ) return true
         return false
     }
 
@@ -597,6 +607,11 @@ object OptionResolver {
                 .containsMatchIn(q)
         ) return true
         if (Regex("""(?:оберіть|обери|виберіть|вибери)\s+(?:одну|1)\b""").containsMatchIn(q)) return true
+        // Singular interrogatives ask for one option/row/value. Keep the list
+        // to unambiguous singular forms so plural "Які ..." questions are not
+        // forced into single-choice.
+        if (Regex("""(?:^|\s)(?:у|в|на|при|для|за|до)\s+яком(?:у|ій|ого|ому)\b""").containsMatchIn(q)) return true
+        if (Regex("""(?:^|\s)(?:який|яка|яке|котрий|котра|котре|скільки)(?=\s|$|[?!.,;:])""").containsMatchIn(q)) return true
         return false
     }
 

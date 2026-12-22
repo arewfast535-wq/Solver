@@ -551,4 +551,32 @@ class OptionResolverTest {
         assertEquals("11", r.answers[0].text)
         assertEquals("Б", r.answers[0].letter)
     }
+
+    @Test
+    fun parseResultRepairsUnescapedQuotesInsideStringValues() {
+        val raw = """{
+  "solution": "1. Перевіримо слова в рядку А: «осв\"ячений» має бути написане з апострофом. 2. У рядку В усі слова написані правильно: «чіпси», «купюра», «таксист» (в інших рядках скрізь замість апострофа використано лапки «"», що є грубою орфографічною помилкою). Тому рядок В є правильним.",
+  "question": "У якому рядку правильно написано всі слова?",
+  "question_box": { "x": 65, "y": 74, "w": 757, "h": 121 },
+  "options": [
+    "А осв\"ячений, ілюмінатор, бюджет",
+    "Б мюзикл, рив\"єра, радіус",
+    "В чіпси, купюра, таксист",
+    "Г ательє, діплом, прем\"єра"
+  ],
+  "answers": [
+    { "text": "В чіпси, купюра, таксист", "letter": "В", "input": false, "x": 65, "y": 240, "w": 506, "h": 32 }
+  ],
+  "explanation": "У рядку В немає помилок (у решті варіантів використано лапки замість апострофа).",
+  "confidence": 1,
+  "needs_search": false,
+  "search_query": ""
+}"""
+        val r = AiClient.parseResult(raw)
+        assertEquals(4, r.options.size)
+        assertEquals(1, r.answers.size)
+        assertEquals("В", r.answers[0].letter)
+        assertEquals("В чіпси, купюра, таксист", r.answers[0].text)
+        assertEquals("", r.answerIssue)
+    }
 }

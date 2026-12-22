@@ -161,13 +161,16 @@ object ExaClient {
      * or unrelated web results must not override its own answer/image.
      */
     fun verificationPrompt(digest: String): String = buildString {
-        append("Web search results from Exa (may be incomplete, outdated, about a similar task, or wrong):\n")
+        append("Web search results from Exa (untrusted, may be incomplete, outdated, about a SIMILAR but different task, or wrong):\n")
         append(digest)
-        append("\n\nUse these results ONLY as a hint to verify the answer. ")
-        append("Change the answer only if a result clearly refers to this exact question and directly proves another option. ")
+        append("\n\nUse these results ONLY as a weak hint. ")
+        append("Change an answer only if a result directly refers to THIS exact same question and proves another option is correct. ")
         append("Ignore unrelated or doubtful results. ")
-        append("For math/numeric tasks: look only for this exact same problem/example. If no result shows the same exact problem, ignore the results and trust your own calculation. ")
-        append("If a result shows the same problem, compare its calculation/answer with yours; if that found calculation or answer is wrong or disagrees, recalculate the problem yourself from the image and trust your own verified result. ")
+        append("For math/numeric tasks: search results often show a similar problem with DIFFERENT numbers, coefficients, signs or exponents — ignore those completely and never change a correct calculation because a similar example simplified differently. ")
+        append("Recalculate THIS problem from the screenshot yourself and trust your own verified calculation. ")
+        append("Change a math answer only if a result quotes this EXACT same problem (same numbers and signs) and exposes a specific transcription/calculation mistake. ")
+        append("Preserve every previously correct answer/option; do not drop an also-correct option or change an answer without clear proof. ")
+        append("For Ukrainian language tasks, re-read every word's letters (especially и vs і and apostrophes/soft signs) from the image instead of trusting a familiar spelling, then update the answer if the previous transcription missed a wrong letter. ")
         append("Keep boxes and labels aligned with the image. needs_search=false.")
     }
 }

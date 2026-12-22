@@ -1038,8 +1038,11 @@ class AssistantService : Service() {
         }
         if ("answers_count_mismatch" in issues || "multi_answer_missing" in issues) {
             parts.add(
-                "Check the question wording for the required number of correct options; " +
-                    "if it is multiple-select, return EVERY correct option as a separate answers entry."
+                "Check the question wording for the required number of correct options. " +
+                    "If the question uses plural wording (\"Які з ...\", \"Які твердження ...\", \"which of ... are ...\") " +
+                    "and asks which options satisfy a condition, re-check EVERY option and return ALL correct options " +
+                    "as separate answers entries, even if that is 2 or 3 options — do not choose only one 'main' or " +
+                    "'most typical' option; otherwise return the exact requested number."
             )
         }
         if ("solution_letter_mismatch" in issues) {
