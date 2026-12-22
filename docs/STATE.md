@@ -1,3 +1,9 @@
+## 2026-12-22 — Деплой iOS-скрипта 0.10.2 (push у main)
+
+- **Що:** за командою власника (обрано «тільки iOS 0.10.2», без Android і stats-worker) виконано `git push origin main` (`80cdb91..0f943e7`). Тепер на `main` iOS-скрипт **0.10.2** (`@version` = `SCRIPT_VERSION` = 0.10.2, 233 847 байт) і попередні коміти `b2092c9`/`cd4ecb6`/`b18f7d0`. У fast-forward також потрапив коміт `0f943e7` («Reduce admin D1 reads: aggregate overview, lazy duplicates, leaner stats UI»), який інша сесія закомітила в `main` безпосередньо перед push; у Cloudflare цей `stats-worker` **не деплоївся** (живий воркер лишився тимчасовим KV-варіантом `1d3f8e4f…`, KV→D1 restore не запускався). Android 2.2.0 (15) і `solver-ios` worker не змінювались.
+- **Перевірено:** `git ls-remote origin refs/heads/main` → `0f943e7…`; GitHub API `contents/userscript/solver-ios.user.js?ref=main` → `SCRIPT_VERSION = '0.10.2'` (sha `5c1cbef2…`); jsDelivr `@main` → 0.10.2; `GET /api/config?platform=ios&vn=0.10.2` → 200 `blocked:false`. `raw.githubusercontent.com/.../main/userscript/solver-ios.user.js` одразу після push ще віддавав закешовану 0.9.3 (GitHub raw CDN) — очікується оновлення після скидання кешу.
+- **Не робилось:** деплой воркерів у Cloudflare, KV→D1 restore/migration10, Android-реліз 2.2.1, GitHub release, Telegram-пост; синтетичних подій у прод не надсилалось.
+
 ## 2026-12-22 — Оптимізація сайту статистики: менше читання D1 і прибрана зайва інформація
 
 - **Що:**
