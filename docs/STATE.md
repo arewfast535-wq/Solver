@@ -1,37 +1,8 @@
-## 2026-12-22 — Деплой iOS-скрипта 0.10.2 (push у main)
+## 2026-12-22 ? ?????? iOS-??????? 0.10.2 (push ? main)
 
-- **Що:** за командою власника (обрано «тільки iOS 0.10.2», без Android і stats-worker) виконано `git push origin main` (`80cdb91..0f943e7`). Тепер на `main` iOS-скрипт **0.10.2** (`@version` = `SCRIPT_VERSION` = 0.10.2, 233 847 байт) і попередні коміти `b2092c9`/`cd4ecb6`/`b18f7d0`. У fast-forward також потрапив коміт `0f943e7` («Reduce admin D1 reads: aggregate overview, lazy duplicates, leaner stats UI»), який інша сесія закомітила в `main` безпосередньо перед push; у Cloudflare цей `stats-worker` **не деплоївся** (живий воркер лишився тимчасовим KV-варіантом `1d3f8e4f…`, KV→D1 restore не запускався). Android 2.2.0 (15) і `solver-ios` worker не змінювались.
-- **Перевірено:** `git ls-remote origin refs/heads/main` → `0f943e7…`; GitHub API `contents/userscript/solver-ios.user.js?ref=main` → `SCRIPT_VERSION = '0.10.2'` (sha `5c1cbef2…`); jsDelivr `@main` → 0.10.2; `GET /api/config?platform=ios&vn=0.10.2` → 200 `blocked:false`. `raw.githubusercontent.com/.../main/userscript/solver-ios.user.js` одразу після push ще віддавав закешовану 0.9.3 (GitHub raw CDN, `max-age=300`), а за ~2,5 хв оновився до **0.10.2** (перевірено).
-- **Не робилось:** деплой воркерів у Cloudflare, KV→D1 restore/migration10, Android-реліз 2.2.1, GitHub release, Telegram-пост; синтетичних подій у прод не надсилалось.
-
-## 2026-12-22 — Оптимізація сайту статистики: менше читання D1 і прибрана зайва інформація
-
-- **Що:**
-  - `/api/admin/overview` більше не сканує `events`: огляд рахується з малих агрегатних таблиць (`install_stats`, `install_days`, `install_modes`, `install_errors`), періоди прив'язані до київських календарних днів (`resolveOverviewDayRange` вирівнює `from`/`to` до меж дня, `rateSeries` ≤ 180 днів, `topUsers` ≤ 10). З огляду прибрано зайві/важкі блоки: presence-теплокарту, розподіл за годинами й днями тижня, гістограму тривалості з медіаною/p95, архівну картку, розподіл налаштувань, версії за період, `byHour`/`byWeekday`/`durationBuckets`/`heatmap`, `peakHour` у `topUsers`. Колонку медіани прибрано з `modeDetailTable`.
-  - `/api/admin/users` читає `install_stats` один раз і фільтрує/сортує/пагінує в JS (без SQL-JOIN і `COUNT(*) OVER()`); `/api/admin/activity` рахує стріки/когорти з `install_days`; `/api/admin/versions` — з `install_versions`; `/api/admin/user` — деталі з `install_stats` + `install_*`.
-  - `resolveInstallId` більше не робить `events LIKE`: точний збіг у `user_access`/`install_stats`, далі діапазон PK-префікса.
-  - `/api/admin/answers|events`: прибрано точний `COUNT(*)` і поля `total`/`pages`; пагінація через `LIMIT pageSize+1` і `hasMore` (`INDEXED BY idx_events_ts` / `idx_events_type_ts`).
-  - `/api/admin/duplicates`: замість кількох повних сканів `events` — один grouped-скан дублікатів + один віконний запит повторних відповідей + `install_stats`; у SPA картка якості даних більше не вантажиться разом з активністю — кнопка «Перевірити якість даних» (`#dqCheck`) тягне `/api/admin/duplicates` на вимогу, очищення дублікатів скидає кеш.
-  - Дані з `loadAccessControl(env)` кешуються на 5 с для читань (мутації інвалідують кеш); прибрано ~1200 рядків мертвого старого SQL/SPA-коду (старі `sqlOverviewAllTime`/`sqlOverviewPeriod`/`buildOverviewFromSql`, `sqlUserBaseCtes`/`userFiltersSql`, `sqlActivityUsers`, `weekdayBars`/`heatmapHtml`/`durationBars`/`hourBars`).
-- **Чому:** безкоштовний ліміт D1 (5 млн прочитаних рядків/день, скидання 00:00 UTC / 02:00 Київ) вичерпувався дорогими повними сканами `events` під час кожного відкриття дашборда й перемикання вкладок.
-- **Перевірено (локальний read-only клон D1: 39 443 події, meta-worker на 8798):**
-  - `overview` 285 655 → **6 304** рядки/запит (9 запитів); `users` 7 539 → 1 609; `users?search=iphone` 8 721 → 1 609; `activity` 35 455 → 3 553; `duplicates` 394 160 → 155 816 (і лише на вимогу); `answers` 79 256 → 215; `events` 75 560 → 70; `restrictions` 6 307 → 3 535; `user` 39 909 → ≈450.
-  - Порівняння старе/нове: `totals`/`funnel`/`retention`/`platform`/активність/користувачі/рядки `answers`+`events`/`restrictions` збігаються; `overview` за 7 днів відрізняється ≈2–3% через денну (а не точну 7×24 год) сітку; `internalTraffic.rows` 434 → 440 (агрегат `install_stats.event_count` включає 6 подій без device-полів; `ids` 13 збігаються).
-  - 25 комбінацій фільтрів/сторінок `queryEventsPage` — усі PASS, сумарно 1 222 064 → 130 884 рядки (−89%).
-  - `node --check stats-worker/worker.js` + витягнутий inline-скрипт адмінки — OK; headless Chrome CDP димовий тест усіх вкладок (огляд, 30d, users, пошук, модалка user, answers p2, activity lazy DQ → duplicates, releases, restrictions, promos, archive) — 0 помилок сторінки.
-- **Не робилось:** деплой, push, релізи, синтетичні події в прод; зміни лише в `stats-worker/worker.js` + документації.
-- **Наступні кроки:** за командою власника — задеплоїти `stats-worker/worker.js`; після деплою звірити лічильники рядків D1 у Cloudflare за день.
-
-## 2026-12-22 — Тестове середовище: 4 ГБ RAM для AVD і другий AVD на Android 13 (API 33)
-
-- **Що:**
-  - `Medium_Phone_API_37.0`: `hw.ramSize` 2048 → 4096 МБ; старі quickboot-снапшоти очищено, щоб RAM застосувалась чисто.
-  - У `%LOCALAPPDATA%\Android\Sdk` встановлено `cmdline-tools` (latest, 24.0) — раніше їх не було; тепер доступні `sdkmanager`/`avdmanager`/`android` (`cmdline-tools\latest\bin`).
-  - Завантажено системний образ `system-images;android-33;google_apis;x86_64` і створено AVD **`Medium_Phone_API_33`**: Android 13 (SDK 33), Google APIs без Play Store, 1080×2400 @ 420 dpi, 4 ядра, 4 ГБ RAM, 10 ГБ даних, клавіатура й GPU увімкнені.
-  - `AGENTS.md` (розділ «Test devices and emulator») і `docs/STATE.md` («Тестове середовище») оновлено: обидва AVD, RAM, headless-прапорці запуску, наявність cmdline-tools.
-- **Чому:** власник попросив підняти RAM основного AVD і додати старіший API для перевірки сумісності; на реальному телефоні власник тестує самостійно.
-- **Перевірено:** обидва AVD завантажено headless (`-no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot-save`): `Medium_Phone_API_37.0` → Android 17 / SDK 37, `MemTotal` ≈ 4,0 ГБ; `Medium_Phone_API_33` → Android 13 / SDK 33, `MemTotal` ≈ 4,0 ГБ, 1080×2400 @ 420 dpi. Після перевірки обидва емулятори вимкнено (`adb emu kill`), тимчасові архіви очищено.
-- **Не робилось:** код застосунку/воркерів/userscript не змінювався, синтетичних подій у прод не надсилалось, телефон власника не чіпався.
+- **??:** ?? ???????? ???????? (?????? ??????? iOS 0.10.2?, ??? Android ? stats-worker) ???????? `git push origin main` (`80cdb91..0f943e7`). ?? `main` ????? iOS-?????? **0.10.2** (`@version` = `SCRIPT_VERSION` = 0.10.2), ????????? ?????? `b2092c9`/`cd4ecb6`/`b18f7d0`, ? ????? ??????? ?????????? ????? ????? ????? (`e163259`, `76033e0`). ? fast-forward ????????? ???????? ????? `0f943e7` (?Reduce admin D1 reads: aggregate overview, lazy duplicates, leaner stats UI?), ???? ???? ????? ?????????? ? `main` ????????????? ????? push; ?? ???????? ???????? ???? ????? ???????? ? `main` ????????? revert-??????? (? Cloudflare `stats-worker` **?? ?????????**; ????? ?????? ??????? ?????????? KV-????????? `1d3f8e4f?`, KV?D1 restore ?? ??????????). Android 2.2.0 (15) ? `solver-ios` worker ?? ???????????.
+- **??????????:** GitHub API `contents/userscript/solver-ios.user.js?ref=main` ? `SCRIPT_VERSION = '0.10.2'`; jsDelivr `@main` ? 0.10.2; `raw.githubusercontent.com/.../main/userscript/solver-ios.user.js` ????? ~2,5 ?? CDN-???? (`max-age=300`) ???????? ? 0.9.3 ?? **0.10.2** ? ???????? ?????????? ? ????????? (LF); `GET /api/config?platform=ios&vn=0.10.2` ? 200 `blocked:false`.
+- **?? ????????:** ?????? ???????? ? Cloudflare, KV?D1 restore/migration10, Android-????? 2.2.1, GitHub release, Telegram-????; ??????????? ????? ? ???? ?? ???????????.
 
 ## 2026-12-22 — iOS-скрипт 0.10.2: компактніша кнопка, Ghost ховає шестірню, видимий сніг
 
@@ -1136,20 +1107,16 @@
 ## Тестове середовище
 
 - **Телефон власника:** Xiaomi `24116RACCG` (codename `obsidian`), зазвичай підключений через `adb` (у сесії 2026-12-15 був `mjyhi7fenjs47pai`). Це пристрій власника, не звичайний користувач; для телеметрії позначений як internal.
-- **Емулятори (оновлено 2026-12-22):**
-  - `Medium_Phone_API_37.0` — Android 17 (SDK 37), Google APIs Play Store, 4 ГБ RAM, 4 ядра, 1080×2400 @ 420 dpi (основний).
-  - `Medium_Phone_API_33` — Android 13 (SDK 33), Google APIs без Play Store, 4 ГБ RAM, 4 ядра, 1080×2400 @ 420 dpi (для перевірки сумісності).
-  - Реальний телефон власник тестує самостійно.
-- `adb` та `emulator` **не в `PATH`**, брати з `%LOCALAPPDATA%\Android\Sdk`; `cmdline-tools` (latest) встановлено в `%LOCALAPPDATA%\Android\Sdk\cmdline-tools\latest\bin`:
+- **Емулятор:** AVD `Medium_Phone_API_37.0` (доступний для тестування).
+- `adb` та `emulator` **не в `PATH`**, брати з `%LOCALAPPDATA%\Android\Sdk`:
   - `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe devices -l`
-  - `%LOCALAPPDATA%\Android\Sdk\emulator\emulator.exe -avd Medium_Phone_API_37.0` (або `Medium_Phone_API_33`; headless: додати `-no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot-save`)
+  - `%LOCALAPPDATA%\Android\Sdk\emulator\emulator.exe -avd Medium_Phone_API_37.0`
   - `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe install -r app\build\outputs\apk\debug\app-debug.apk`
 
 ## Відкриті питання / наступні кроки
 
 - [ ] Перевірити, чи задеплоєно `stats-worker/worker.js` з коміту `b6afb9b` у Cloudflare (у репозиторії немає `wrangler.toml`; деплой ручний або через wrangler — підтвердити в користувача).
 - [ ] Задеплоїти `stats-worker/worker.js` з мапінгом провайдера `95` (DL.new), інакше дашборд і Telegram-звіт показуватимуть його як «службові та старі записи».
-- [ ] Задеплоїти оновлений `stats-worker/worker.js` (оптимізація D1-читань: огляд з агрегатів, lazy-дублікати, `hasMore`) за командою власника; після деплою звірити витрату рядків D1 у Cloudflare.
 - [ ] За бажанням додати DL.new у `worker/worker.js` для iOS-юзerscript (окремий секрет Cloudflare; деплой — лише за командою власника).
 - [ ] Перевірити на телефоні/емуляторі стабільний `installId`, міграцію старого id та internal-фільтр у дашборді.
 - [ ] За потреби перевірити нову позицію картки відповіді на реальному телефоні на сторінці Naurok.
