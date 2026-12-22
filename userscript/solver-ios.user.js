@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.10.3
+// @version      0.11.0
 // @description  Плаваюча кнопка та картка відповіді на сторінці тесту: читає питання і варіанти зі сторінки та показує правильну відповідь. Працює на вашому API-ключі.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -26,7 +26,7 @@
   var SOLVER_TOKEN = '';
   // Має збігатися з @version у шапці: сервер показує цю версію в адмінці й
   // може заблокувати старі скрипти, вимагаючи перевстановити актуальний.
-  var SCRIPT_VERSION = '0.10.3';
+  var SCRIPT_VERSION = '0.11.0';
 
   // Anonymous usage statistics (same dashboard as Android): a random install
   // id kept in localStorage, install/daily-open pings. No question contents
@@ -149,6 +149,74 @@
     return input.closest('label') || input.parentElement || input;
   }
 
+  // Rendered text of a cloned node. Attaching the clone off-screen keeps
+  // innerText semantics (hidden KaTeX MathML / CSS-hidden toolbar spans are
+  // skipped) while letting us exclude labels/tools and mark blank slots.
+  function renderedTextFromClone(root, opts) {
+    opts = opts || {};
+    if (!root) return '';
+    var clone = root.cloneNode(true);
+    var removeAll = function (nodes) {
+      Array.prototype.forEach.call(nodes, function (n) {
+        if (n && n.parentNode) n.parentNode.removeChild(n);
+      });
+    };
+    if (opts.exclude) removeAll(clone.querySelectorAll(opts.exclude));
+    removeAll(clone.querySelectorAll('script,style,noscript,svg'));
+    // iOS sends text only: keep a visible placeholder for every content image
+    // so the model knows a picture is present in the question/option/item.
+    Array.prototype.forEach.call(clone.querySelectorAll('.tb-img-error'), function (n) {
+      if (!n.parentNode) return;
+      var marker = document.createElement('span');
+      marker.textContent = ' [зображення] ';
+      n.parentNode.replaceChild(marker, n);
+    });
+    Array.prototype.forEach.call(clone.querySelectorAll('img'), function (img) {
+      if (!img.parentNode) return;
+      var marker = document.createElement('span');
+      marker.textContent = ' [зображення] ';
+      img.parentNode.replaceChild(marker, img);
+    });
+    if (opts.blankSlots) {
+      var slots = clone.querySelectorAll('.tb-fill-slot');
+      Array.prototype.forEach.call(slots, function (slot, idx) {
+        var marker = document.createElement('span');
+        marker.textContent = ' [___' + (idx + 1) + '___] ';
+        if (slot.parentNode) slot.parentNode.replaceChild(marker, slot);
+      });
+      if (!slots.length) {
+        Array.prototype.forEach.call(clone.querySelectorAll('.tb-fill-wrap'), function (wrap, idx) {
+          var marker = document.createElement('span');
+          marker.textContent = ' [___' + (idx + 1) + '___] ';
+          if (wrap.parentNode) wrap.parentNode.replaceChild(marker, wrap);
+        });
+      }
+    }
+    var text = '';
+    if (document.body) {
+      var host = document.createElement('div');
+      host.style.cssText = 'position:fixed;left:-10000px;top:0;width:900px;opacity:0;pointer-events:none;z-index:-1;overflow:hidden;';
+      host.setAttribute('aria-hidden', 'true');
+      host.appendChild(clone);
+      document.body.appendChild(host);
+      try {
+        text = clone.innerText || clone.textContent || '';
+      } catch (e) {
+        text = clone.textContent || '';
+      }
+      if (host.parentNode) host.parentNode.removeChild(host);
+    } else {
+      text = clone.textContent || '';
+    }
+    text = normalize(text);
+    if (!text && root.querySelector && root.querySelector('img')) text = '[зображення]';
+    return text;
+  }
+
+  function renderedText(root, exclude) {
+    return renderedTextFromClone(root, { exclude: exclude });
+  }
+
   function extractOptions() {
     // Naurok's new runner renders answers as buttons inside .tb-answers and
     // also has toolbar buttons whose hidden labels ("Дислексія", "Завершити",
@@ -161,10 +229,13 @@
       var seenGrouped = new Set();
       Array.prototype.forEach.call(group.querySelectorAll('button'), function (b) {
         if (insideSolverUi(b) || seenGrouped.has(b) || !isVisible(b)) return;
-        var gt = normalize(b.innerText || '');
+        var keyEl = b.querySelector('.tb-answer-key');
+        var key = keyEl ? normalize(keyEl.innerText || keyEl.textContent || '') : '';
+        var gt = renderedText(b, '.tb-answer-key,.tb-answer-tick');
         if (!gt || gt.length > 300) return;
         seenGrouped.add(b);
-        grouped.push({ el: b, text: gt });
+        var label = key || LETTERS[grouped.length] || '';
+        grouped.push({ el: b, text: label ? (label + ') ' + gt) : gt });
       });
       if (grouped.length >= 2) return grouped;
     }
@@ -244,10 +315,11 @@
   function extractQuestion(options) {
     // Naurok's new runner has a dedicated question node; the generic search
     // below could pick the HUD/progress block ("2 / 24 LIVE 0") instead.
-    var naurokQuestion = document.querySelector('.tb-question-text');
-    if (naurokQuestion) {
-      var naurokText = normalize(naurokQuestion.innerText || '');
-      if (naurokText.length >= 5) return naurokText;
+    var naurokQuestions = document.querySelectorAll('.tb-question-text');
+    for (var nq = 0; nq < naurokQuestions.length; nq++) {
+      if (!isVisible(naurokQuestions[nq])) continue;
+      var naurokText = renderedTextFromClone(naurokQuestions[nq], { blankSlots: true });
+      if (naurokText.length >= 5 || /\[___\d+___\]/.test(naurokText)) return naurokText;
     }
     var firstOptionEl = options.length ? options[0].el : null;
     var optionTexts = new Set(options.map(function (o) { return o.text; }));
@@ -258,7 +330,7 @@
     Array.prototype.forEach.call(candidates, function (el) {
       if (!isVisible(el) || insideSolverUi(el)) return;
       // The runner HUD (progress, score, tool buttons) is never the question.
-      if (el.closest && el.closest('.tb-hud, .tb-question-num')) return;
+      if (el.closest && el.closest('.tb-hud, .tb-question-num, .tb-feedback, .tb-solution')) return;
       // Не беремо самі варіанти та їхніх батьків із тим самим текстом.
       if (options.some(function (o) { return o.el.contains(el) || el.contains(o.el) && normalize(el.innerText) === o.text; })) return;
       var t = normalize(el.innerText || el.textContent || '');
@@ -280,6 +352,339 @@
     return best;
   }
 
+  // ---- Naurok new runner task extraction (all supported question types) ----
+  function taskIsStructuredTask(taskOrKind) {
+    var kind = typeof taskOrKind === 'string' ? taskOrKind : (taskOrKind && taskOrKind.kind);
+    return kind === 'input' || kind === 'fill' || kind === 'dropdown' || kind === 'order' ||
+      kind === 'match' || kind === 'categorize' || kind === 'tfgrid';
+  }
+  function visibleBetaStage() {
+    var stages = document.querySelectorAll('.tb-stagebox');
+    for (var i = 0; i < stages.length; i++) {
+      if (isVisible(stages[i])) return stages[i];
+    }
+    return null;
+  }
+  function visibleBetaQuestionRoot(stage) {
+    if (!stage) return null;
+    var roots = stage.querySelectorAll('.tb-question-text');
+    var first = roots.length ? roots[0] : null;
+    for (var i = 0; i < roots.length; i++) {
+      if (isVisible(roots[i])) return roots[i];
+    }
+    return first;
+  }
+  function betaHintText(stage) {
+    if (!stage) return '';
+    var out = [];
+    function push(t) {
+      t = normalize(t || '');
+      if (t && out.indexOf(t) < 0) out.push(t);
+    }
+    Array.prototype.forEach.call(stage.querySelectorAll('.tb-multi-hint'), function (el) {
+      if (!isVisible(el) || insideSolverUi(el)) return;
+      push(el.innerText || el.textContent || '');
+    });
+    Array.prototype.forEach.call(stage.querySelectorAll('.tb-match-hint'), function (el) {
+      if (!isVisible(el) || insideSolverUi(el)) return;
+      var raw = normalize(el.innerText || el.textContent || '');
+      // Only the useful "extra cards on the right" note, not interaction hints.
+      var m = raw.match(/(?:один\s+варіант\s+праворуч\s+зайв[а-яіїєґ]*\s*[—–-]\s*без\s+пари|\d+\s+варіанти?\s+праворуч\s+зайв[а-яіїєґ]*\s*[—–-]\s*без\s+пари)/i);
+      if (m) push(m[0]);
+    });
+    return out.join('; ');
+  }
+  function betaQuestionWithHint(stage, question, root) {
+    var q = normalize(question || '');
+    var hint = betaHintText(stage);
+    if (!hint) return q;
+    if (!q) return hint;
+    if (q.indexOf(hint) >= 0) return q;
+    return q + '\n' + hint;
+  }
+  function betaQuestionText(stage, root) {
+    if (!stage) return '';
+    if (!root) root = visibleBetaQuestionRoot(stage);
+    var text = root ? renderedTextFromClone(root, { blankSlots: true }) : '';
+    var section = stage.querySelector('section.tb-question');
+    if (section) {
+      // The question image lives in section.tb-question next to .tb-question-text
+      // (and for fill/dropdown the text is in a sibling .tb-fill-text block).
+      var extra = renderedTextFromClone(section, {
+        exclude: '.tb-question-text,.tb-question-num,.tb-multi-hint,.tb-solution,.tb-feedback,.tb-skip-row',
+        blankSlots: false
+      });
+      extra = normalize(extra);
+      if (extra) {
+        if (extra === '[зображення]' && text.indexOf('[зображення]') >= 0) extra = '';
+        else if (text.indexOf(extra) >= 0) extra = '';
+      }
+      if (extra) text = text ? (extra + ' ' + text) : extra;
+    }
+    return normalize(text);
+  }
+  function extractBetaTask() {
+    var stages = document.querySelectorAll('.tb-stagebox');
+    if (!stages.length) {
+      if (document.querySelector('.tb-loader-dots')) {
+        return { kind: 'unsupported', question: '', options: [], task: null, reason: 'loading' };
+      }
+      if (document.querySelector('.tb-game')) {
+        return { kind: 'unsupported', question: '', options: [], task: null, reason: 'loading' };
+      }
+      return null;
+    }
+    var stage = visibleBetaStage();
+    if (!stage) {
+      return { kind: 'unsupported', question: '', options: [], task: null, reason: 'loading' };
+    }
+    // Game modes render inside .tb-stagebox and may contain .tb-answers (show)
+    // or a text input (hangman), so they must be rejected before type branches.
+    if (stage.querySelector('.tb-mode-hang,.tb-mode-anagram,.tb-mode-show,.tb-mode-whack,.tb-arcade,.tb-plane,.tb-maze')) {
+      return { kind: 'unsupported', question: '', options: [], task: null, reason: 'game' };
+    }
+    // Live board (multiplayer) has .tb-board-head and no normal question card.
+    if (stage.querySelector('.tb-board-head,.tb-board,.tb-fm-board')) {
+      return { kind: 'unsupported', question: '', options: [], task: null, reason: 'board' };
+    }
+    if (stage.querySelector('.tb-loader-dots')) {
+      return { kind: 'unsupported', question: '', options: [], task: null, reason: 'loading' };
+    }
+    var qRoot = visibleBetaQuestionRoot(stage);
+    var questionText = betaQuestionText(stage, qRoot);
+
+    // 1) Typed answer: "short" (text) and "numeric" (decimal input).
+    var typeForm = stage.querySelector('.tb-type-answer');
+    var bigInput = typeForm ? typeForm.querySelector('input,textarea') : null;
+    if (!bigInput) bigInput = stage.querySelector('input.tb-big-input');
+    if (typeForm || bigInput) {
+      var qInput = betaQuestionWithHint(stage, questionText, qRoot);
+      var inputMode = bigInput ? String(bigInput.getAttribute('inputmode') || '') : '';
+      var placeholder = bigInput ? String(bigInput.getAttribute('placeholder') || '') : '';
+      var numeric = /decimal|numeric/i.test(inputMode) || /число|number|цифр/i.test(placeholder);
+      return {
+        kind: 'input', question: qInput, options: [], task: {
+          kind: 'input', question: qInput, inputMode: inputMode, placeholder: placeholder, numeric: numeric
+        }
+      };
+    }
+
+    // 2) Fill the blanks: text inputs ("fill") or selects ("dropdown").
+    var fillRoot = stage.querySelector('.tb-fill-text');
+    var fillSlots = stage.querySelectorAll('.tb-fill-slot');
+    var fillWraps = stage.querySelectorAll('.tb-fill-wrap');
+    var fillInputs = stage.querySelectorAll('.tb-fill-input');
+    var fillSelects = stage.querySelectorAll('.tb-fill-select');
+    if (fillRoot || fillSlots.length || fillWraps.length || fillInputs.length || fillSelects.length) {
+      var fillQRoot = (fillRoot && fillRoot.querySelector('.tb-question-text')) || qRoot;
+      var fillQText = betaQuestionText(stage, fillQRoot);
+      var qFill = betaQuestionWithHint(stage, fillQText, fillQRoot);
+      var hosts = [];
+      if (fillSlots.length) Array.prototype.push.apply(hosts, Array.prototype.slice.call(fillSlots));
+      else if (fillWraps.length) Array.prototype.push.apply(hosts, Array.prototype.slice.call(fillWraps));
+      else if (fillSelects.length) Array.prototype.push.apply(hosts, Array.prototype.slice.call(fillSelects));
+      else Array.prototype.push.apply(hosts, Array.prototype.slice.call(fillInputs));
+      var anySelect = fillSelects.length > 0;
+      var selectsByOrder = Array.prototype.slice.call(fillSelects);
+      var choices = [];
+      if (anySelect) {
+        for (var fi = 0; fi < hosts.length; fi++) {
+          var host = hosts[fi];
+          var sel = host && host.querySelector ? host.querySelector('select') : null;
+          if (!sel && host && host.tagName && host.tagName.toLowerCase() === 'select') sel = host;
+          if (!sel && selectsByOrder[fi]) sel = selectsByOrder[fi];
+          var optTexts = [];
+          if (sel) {
+            Array.prototype.forEach.call(sel.querySelectorAll('option'), function (opt) {
+              var val = opt.getAttribute('value');
+              var t = normalize(opt.textContent || '');
+              if (val === '' || !t || /^—\s*обери\s*—$/i.test(t)) return;
+              optTexts.push(t);
+            });
+          }
+          choices.push(optTexts);
+        }
+      }
+      var blankCount = hosts.length;
+      if (blankCount > 0) {
+        var kind = anySelect ? 'dropdown' : 'fill';
+        return {
+          kind: kind, question: qFill, options: [], task: {
+            kind: kind, question: qFill, blankCount: blankCount,
+            choices: anySelect ? choices : []
+          }
+        };
+      }
+    }
+
+    // 3) Ordering: reorder the listed items in the correct sequence.
+    var orderRoot = stage.querySelector('.tb-order');
+    if (orderRoot) {
+      var orderItemEls = orderRoot.querySelectorAll('.tb-order-item');
+      if (!orderItemEls.length) orderItemEls = orderRoot.querySelectorAll('li');
+      var orderItems = [];
+      Array.prototype.forEach.call(orderItemEls, function (li) {
+        if (!isVisible(li) || insideSolverUi(li)) return;
+        var body = li.querySelector('.tb-order-body') || li;
+        var txt = renderedText(body, '.tb-order-num,.tb-order-tools,.tb-order-mark');
+        if (!txt) txt = '[зображення]';
+        orderItems.push({ el: li, text: txt });
+      });
+      if (orderItems.length >= 2) {
+        var qOrder = betaQuestionWithHint(stage, questionText, qRoot);
+        return {
+          kind: 'order', question: qOrder, options: [], task: {
+            kind: 'order', question: qOrder, items: orderItems
+          }
+        };
+      }
+    }
+
+    // 4) Matching pairs: two columns of cards (right column may have extras).
+    var matchRoot = stage.querySelector('.tb-match');
+    if (matchRoot) {
+      var cols = matchRoot.querySelectorAll('.tb-match-col');
+      if (cols.length >= 2) {
+        var readCards = function (col) {
+          var cards = [];
+          Array.prototype.forEach.call(col.querySelectorAll('.tb-match-card'), function (card) {
+            if (!isVisible(card) || insideSolverUi(card)) return;
+            var txt = renderedText(card, '.tb-match-badge');
+            if (!txt) txt = '[зображення]';
+            cards.push({ el: card, text: txt });
+          });
+          return cards;
+        };
+        var leftCards = readCards(cols[0]);
+        var rightCards = readCards(cols[1]);
+        if (leftCards.length && rightCards.length) {
+          var qMatch = betaQuestionWithHint(stage, questionText, qRoot);
+          return {
+            kind: 'match', question: qMatch, options: [], task: {
+              kind: 'match', question: qMatch, left: leftCards, right: rightCards
+            }
+          };
+        }
+      }
+    }
+
+    // 5) Categorize: tap items and assign each to one of the category groups.
+    var catGroupsRoot = stage.querySelector('.tb-cat-groups');
+    var catPool = stage.querySelector('.tb-cat-pool');
+    var catChips = stage.querySelectorAll('.tb-cat-chip');
+    if (catGroupsRoot || catPool || catChips.length) {
+      var categories = [];
+      Array.prototype.forEach.call(stage.querySelectorAll('.tb-cat-group'), function (g) {
+        if (!isVisible(g) || insideSolverUi(g)) return;
+        var titleEl = g.querySelector('.tb-cat-title');
+        var t = titleEl ? renderedTextFromClone(titleEl, {}) : '';
+        if (!t) t = renderedTextFromClone(g, { exclude: '.tb-cat-items' });
+        if (t) categories.push({ el: g, text: t });
+      });
+      var catItems = [];
+      var seenCatChips = new Set();
+      Array.prototype.forEach.call(catChips, function (chip) {
+        if (!chip || seenCatChips.has(chip) || insideSolverUi(chip) || !isVisible(chip)) return;
+        seenCatChips.add(chip);
+        var t = renderedTextFromClone(chip, { exclude: '.tb-cat-title' });
+        if (!t) t = '[зображення]';
+        catItems.push({ el: chip, text: t });
+      });
+      if (categories.length && catItems.length) {
+        var qCat = betaQuestionWithHint(stage, questionText, qRoot);
+        return {
+          kind: 'categorize', question: qCat, options: [], task: {
+            kind: 'categorize', question: qCat, categories: categories, items: catItems
+          }
+        };
+      }
+    }
+
+    // 6) True/False grid: every statement row has Правда / Неправда buttons.
+    var tfList = stage.querySelector('.tb-tf-list');
+    if (tfList) {
+      var statements = [];
+      Array.prototype.forEach.call(tfList.querySelectorAll('.tb-tf-row'), function (row) {
+        if (!isVisible(row) || insideSolverUi(row)) return;
+        var textEl = row.querySelector('.tb-tf-text') || row;
+        var t = renderedText(textEl, '.tb-tf-btns');
+        if (!t) t = '[зображення]';
+        statements.push({ el: row, text: t });
+      });
+      if (statements.length) {
+        var qTf = betaQuestionWithHint(stage, questionText, qRoot);
+        return {
+          kind: 'tfgrid', question: qTf, options: [], task: {
+            kind: 'tfgrid', question: qTf, statements: statements
+          }
+        };
+      }
+    }
+
+    // 7) Single / multiple choice buttons.
+    var group = stage.querySelector('.tb-answers');
+    if (group) {
+      var btns = group.querySelectorAll('.tb-answer');
+      if (!btns.length) btns = group.querySelectorAll('button');
+      var opts = [];
+      Array.prototype.forEach.call(btns, function (b) {
+        if (insideSolverUi(b) || !isVisible(b)) return;
+        var keyEl = b.querySelector('.tb-answer-key');
+        var key = keyEl ? normalize(keyEl.innerText || keyEl.textContent || '') : '';
+        var txt = renderedText(b, '.tb-answer-key,.tb-answer-tick');
+        if (!txt) txt = '[зображення]';
+        var label = key || LETTERS[opts.length] || '';
+        opts.push({ el: b, text: label ? (label + ') ' + txt) : txt });
+      });
+      if (opts.length >= 2) {
+        var qChoice = betaQuestionWithHint(stage, questionText, qRoot);
+        return { kind: 'choice', question: qChoice, options: opts, task: null };
+      }
+    }
+
+    var loading = !!(stage.querySelector('.tb-loader-dots') || !stage.querySelector('section.tb-question'));
+    return {
+      kind: 'unsupported',
+      question: betaQuestionWithHint(stage, questionText, qRoot),
+      options: [], task: null, reason: loading ? 'loading' : 'unsupported'
+    };
+  }
+  function extractTask() {
+    var beta = extractBetaTask();
+    if (beta) return beta;
+    var options = extractOptions();
+    var question = extractQuestion(options);
+    return {
+      kind: options.length ? 'choice' : 'generic',
+      question: question,
+      options: options,
+      task: null
+    };
+  }
+
+  function taskSignatureText(task) {
+    if (!task || !task.kind) return '';
+    var join = function (list, key) {
+      return (list || []).map(function (x) {
+        return normalize(x && typeof x === 'object' && x[key] != null ? x[key] : x);
+      }).join('|');
+    };
+    var q = normalize(task.question || '');
+    if (task.kind === 'input') return 'input|' + (task.inputMode || '') + '|' + (task.placeholder || '') + '|' + q;
+    if (task.kind === 'fill') return 'fill|' + (task.blankCount || 0) + '|' + q;
+    if (task.kind === 'dropdown') {
+      return 'dropdown|' + (task.blankCount || 0) + '|' +
+        (task.choices || []).map(function (c) { return (c || []).join('/'); }).join('||') + '|' + q;
+    }
+    if (task.kind === 'order') return 'order|' + join(task.items, 'text') + '|' + q;
+    if (task.kind === 'match') return 'match|' + join(task.left, 'text') + '||' + join(task.right, 'text') + '|' + q;
+    if (task.kind === 'categorize') {
+      return 'categorize|' + join(task.categories, 'text') + '||' + join(task.items, 'text') + '|' + q;
+    }
+    if (task.kind === 'tfgrid') return 'tfgrid|' + join(task.statements, 'text') + '|' + q;
+    return '';
+  }
+
   function pageText() {
     var main = document.querySelector('main') || document.body;
     if (!main) return '';
@@ -298,8 +703,10 @@
 
   var CACHE_KEY = 'solver_cache_v1';
   var CACHE_TTL = 7 * 24 * 3600 * 1000;
-  function answerSignature(question, optionTexts) {
-    var raw = normalize(question || '').toLowerCase() + '|' + (optionTexts || []).map(function (o) { return normalize(o).toLowerCase(); }).join('|');
+  function answerSignature(question, optionTexts, task) {
+    var raw = normalize(question || '').toLowerCase() + '|' +
+      (optionTexts || []).map(function (o) { return normalize(o).toLowerCase(); }).join('|');
+    if (task && task.kind) raw += '|task:' + taskSignatureText(task).toLowerCase();
     var h = 5381;
     for (var i = 0; i < raw.length; i++) {
       h = ((h << 5) + h + raw.charCodeAt(i)) >>> 0;
@@ -557,7 +964,24 @@
     var explanation = showExplanationOn() ? normalize(opts.explanation || '') : '';
     var message = normalize(opts.message || '');
     if (isError && !message) message = text || 'Не вдалося отримати відповідь.';
-    var copyValue = normalize(opts.copyText != null ? opts.copyText : (text || letter));
+    var copyValue = opts.copyText != null
+      ? String(opts.copyText).replace(/\r/g, '').trim()
+      : normalize(text || letter);
+    var rows = [];
+    if (Array.isArray(opts.rows)) {
+      opts.rows.forEach(function (r) {
+        if (r == null) return;
+        var label = '';
+        var txt = '';
+        if (typeof r === 'object') {
+          label = r.label != null ? normalize(String(r.label)) : '';
+          txt = normalize(r.text != null ? String(r.text) : (r.value != null ? String(r.value) : ''));
+        } else {
+          txt = normalize(String(r));
+        }
+        if (txt) rows.push({ label: label, text: txt });
+      });
+    }
 
     var card = document.createElement('div');
     card.id = 'solver-answer-card';
@@ -617,13 +1041,35 @@
     top.appendChild(closeBtn);
     card.appendChild(top);
 
-    var main = document.createElement('div');
-    main.className = 'solver-answer-main';
     if (isError) {
+      var errMain = document.createElement('div');
+      errMain.className = 'solver-answer-main';
       card.classList.add('is-text', 'is-error-text');
-      main.textContent = message;
-      card.appendChild(main);
+      errMain.textContent = message;
+      card.appendChild(errMain);
+    } else if (rows.length) {
+      card.classList.add('is-text', 'is-rows');
+      var rowsEl = document.createElement('div');
+      rowsEl.className = 'solver-answer-rows';
+      rows.forEach(function (r) {
+        var rowEl = document.createElement('div');
+        rowEl.className = 'solver-answer-row';
+        if (r.label) {
+          var labEl = document.createElement('span');
+          labEl.className = 'solver-answer-row-label';
+          labEl.textContent = r.label;
+          rowEl.appendChild(labEl);
+        }
+        var txtEl = document.createElement('span');
+        txtEl.className = 'solver-answer-row-text';
+        txtEl.textContent = r.text;
+        rowEl.appendChild(txtEl);
+        rowsEl.appendChild(rowEl);
+      });
+      card.appendChild(rowsEl);
     } else if (letter) {
+      var main = document.createElement('div');
+      main.className = 'solver-answer-main';
       card.classList.add('is-letter');
       if (letter.length > 8) card.classList.add('is-long');
       else if (letter.length > 2 || /[,;•]/.test(letter)) card.classList.add('is-multi');
@@ -636,6 +1082,8 @@
         card.appendChild(body);
       }
     } else {
+      var main = document.createElement('div');
+      main.className = 'solver-answer-main';
       card.classList.add('is-text');
       main.textContent = text || message;
       card.appendChild(main);
@@ -668,7 +1116,10 @@
   }
 
   function rememberAnswerText(ans, letter) {
-    var t = ans && ans.text ? normalize(ans.text) : '';
+    var t = '';
+    if (ans && ans.text != null) {
+      t = String(ans.text).replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').trim();
+    }
     if (!t && letter) t = normalize(letter);
     if (t) lastAnswerText = t;
   }
@@ -1084,9 +1535,10 @@
   function exaAutoOn() {
     try { return localStorage.getItem('solver_exa_auto') === '1'; } catch (e) { return false; }
   }
-  function exaBuildQuery(question, optionTexts) {
+  function exaBuildQuery(question, optionTexts, task) {
     var q = normalize(question || '');
-    if (!q) return '';
+    var structured = !!(task && taskIsStructuredTask(task));
+    if (!q && !structured) return '';
     var sb = q;
     var opts = (optionTexts || []).map(function (o) { return normalize(String(o || '')); })
       .filter(function (o) { return !!o; });
@@ -1098,6 +1550,39 @@
         if (used > 0) sb += '; ';
         sb += opts[i];
         used++;
+      }
+    } else if (structured) {
+      var addPart = function (label, list) {
+        var vals = (list || []).map(function (x) {
+          return normalize(x && typeof x === 'object' ? x.text : x);
+        }).filter(Boolean);
+        if (!vals.length) return;
+        var block = (sb ? ' ' : '') + label;
+        var added = 0;
+        for (var k = 0; k < vals.length && k < 12; k++) {
+          var sep = added > 0 ? '; ' : '';
+          if (sb.length + block.length + sep.length + vals[k].length > 850) break;
+          block += sep + vals[k];
+          added++;
+        }
+        if (added > 0) sb += block;
+      };
+      if (task.kind === 'order') {
+        addPart('Елементи:', task.items);
+      } else if (task.kind === 'match') {
+        addPart('Ліворуч:', task.left);
+        addPart('Праворуч:', task.right);
+      } else if (task.kind === 'categorize') {
+        addPart('Категорії:', task.categories);
+        addPart('Елементи:', task.items);
+      } else if (task.kind === 'tfgrid') {
+        addPart('Твердження:', task.statements);
+      } else if (task.kind === 'dropdown') {
+        var flat = [];
+        (task.choices || []).forEach(function (list) {
+          (list || []).forEach(function (c) { if (c && flat.indexOf(c) < 0) flat.push(c); });
+        });
+        addPart('Варіанти:', flat);
       }
     }
     return sb.slice(0, 900);
@@ -1162,13 +1647,31 @@
       return null;
     });
   }
-  function exaVerificationPrompt(digest) {
-    return 'Web search results from Exa (untrusted, may be incomplete, outdated, about a SIMILAR but different task, or wrong):\n' +
+  function exaVerificationPrompt(digest, task) {
+    var out = 'Web search results from Exa (untrusted, may be incomplete, outdated, about a SIMILAR but different task, or wrong):\n' +
       digest +
       '\n\nUse these results ONLY as a weak hint. Change an answer only if a result directly refers to THIS exact same question and proves another option is correct. Ignore unrelated or doubtful results. ' +
       'For math/numeric tasks: search results often show a similar problem with DIFFERENT numbers, coefficients, signs or exponents — ignore those completely and never change a correct calculation because a similar example simplified differently. Recalculate THIS problem from the screenshot yourself and trust your own verified calculation. Change a math answer only if a result quotes this EXACT same problem (same numbers and signs) and exposes a specific transcription/calculation mistake. ' +
       'For Ukrainian language tasks, re-read every word\'s letters (especially и vs і and apostrophes/soft signs) from the image instead of trusting a familiar spelling. ' +
       'Keep option indexes/labels aligned with the options list. needs_search=false.';
+    if (task && taskIsStructuredTask(task)) {
+      if (task.kind === 'input') {
+        out += ' Keep the answer for this typed question in the JSON field "text" (no choice letter/index fields).';
+      } else if (task.kind === 'fill') {
+        out += ' Keep the JSON field "blanks": one exact answer per blank [___1___]..[___N___] in order, with the same length.';
+      } else if (task.kind === 'dropdown') {
+        out += ' Keep the JSON field "picks": one choice per blank from that blank\'s own list, in blank order.';
+      } else if (task.kind === 'order') {
+        out += ' Keep the JSON field "order": a full permutation of all 0-based item indexes in the correct sequence.';
+      } else if (task.kind === 'match') {
+        out += ' Keep the JSON field "pairs": every left index matched to one distinct right index (extra right cards stay unused).';
+      } else if (task.kind === 'categorize') {
+        out += ' Keep the JSON field "assignments": every item assigned to exactly one listed category index.';
+      } else if (task.kind === 'tfgrid') {
+        out += ' Keep the JSON field "tf": one boolean per statement in order (true = Правда, false = Неправда).';
+      }
+    }
+    return out;
   }
 
   // --- Quota clock: daily counters follow the provider's reset timezone ---
@@ -1418,30 +1921,77 @@
     });
   }
 
-  function buildMessages(question, optionTexts, text, searchContext) {
-    var system =
-      'You are an expert Ukrainian school tutor and a precise quiz solver. The user sends a question extracted from a test web page, plus all visible options in order. ' +
-      'Reply with ONE valid JSON object only, no markdown, no text outside JSON. Your entire reply MUST start with { and end with }; never write analysis before or after the JSON — put the short solution inside the "solution" field. Put "solution" FIRST, then the answer fields: ' +
-      '{"solution":"step-by-step solution","index":0,"indexes":[0],"letters":["A"],"letter":"A","text":"exact correct answer text","confidence":0.9,"explanation":"one short sentence","needs_search":false,"search_query":""}. ' +
-      'STEP 1 — Read the question and EVERY option carefully, including signs, exponents, fractions, parentheses, negative numbers, decimal commas, superscripts, variables and Ukrainian letters. Transcribe Ukrainian words CHARACTER BY CHARACTER exactly as printed, especially и vs і vs ї and apostrophe/soft-sign positions; NEVER autocorrect a misspelled word to dictionary spelling — distractors deliberately contain wrong letters (e.g. и instead of і), and silently fixing one makes the wrong option look correct. Remember: Ukrainian і has a dot above it while и does not; read the actual dots/letters instead of expecting a familiar spelling — a single wrong letter (и vs і) makes that option wrong. After solving, visually compare every letter of the chosen option and of every distractor with the screenshot again. ' +
-      'OPTION LABELS: the "1) 2) 3)" numbers in the Options list below are ONLY list positions, NOT page labels. Look inside each option text for a visible label: letters (A/B/C or А/Б/В), digits (1, 2, 3 or 1) 2) 3) or 1. 2. 3.), or none. ' +
-      'index/indexes are 0-based positions in the option list and are the PRIMARY answer fields. Use them even when labels are unusual. ' +
-      'letter/letters must be the visible label of the chosen option(s): if options show letters, copy those letters; if options are numbered, the letter MUST be the visible number (e.g. "2"); if options have NO visible labels, use order letters A, B, C, D... (А, Б, В, Г... for Ukrainian). ' +
-      'Usually labels follow position (1st = A/А/1, 2nd = B/Б/2, 3rd = C/В/3), but some tests print them out of order (e.g. options listed as "в) ...", "д) ...", "а) ..."). Always use the label actually printed next to the chosen option — never renumber by position. ' +
-      'NEVER confuse an option VALUE with its label: if option "2) 4" or "2. 4" is correct, index is 1, letter is "2", text is "2) 4" (or "4" if the option text has no label). If options are bare numbers ("11", "15", "17") with no labels, keep the exact option text and use the order letter. ' +
-      'STEP 2 — Solve in "solution" first (2–6 short numbered steps; in Ukrainian if the test is Ukrainian; never guess). For math: show the actual calculation — common denominators, exponent rules (aᵐ·aⁿ=aᵐ⁺ⁿ, (aᵐ)ⁿ=aᵐⁿ, a⁻ⁿ=1/aⁿ, (a/b)⁻ⁿ=(b/a)ⁿ), simplification, solving the equation, checking the domain (denominator ≠ 0; reject extraneous roots), then substitute back and verify. Compare every option with your computed result. Checks: 5⁰=1; (−a) even power is positive; (x²−4)/(x−2)=0 has only ONE root x=−2; 0,00072=7,2·10⁻⁴; 45 600=4,56·10⁴. ' +
-      'For Ukrainian language: apply the exact rule and check EVERY word in EVERY option. Apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об\'єм, подвір\'я, в\'ялий, бур\'як, комп\'ютер, черв\'як, з\'їсти, під\'їхати, роз\'яснення; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути). Soft sign ь (більярд, сільський, близько, льон, сьогодні; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик). Doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя, ніччю; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). Watch straight-quote traps: осв"ячений, рив"єра, прем"єра are wrong; check each word separately. ' +
-      'For facts/literature/history: identify the exact work/event and verify that similar options are not traps. ' +
-      'STEP 3 — Answer fields. In a multiple-choice test there is always at least one correct option: never return empty indexes or say none is correct. ' +
-      'DEFAULT TO SINGLE CHOICE: unless the question explicitly says several answers are correct ("кілька правильних відповідей", "оберіть усі", "select all") or uses plural wording ("Які з ...", "Які твердження ...") and several options objectively satisfy it, return exactly ONE index/indexes. ' +
-      'In a math equation "усі корені"/"all roots" means solve fully and pick the ONE option that lists all roots (e.g. "7; −7"); do NOT return separate options "7" and "−7" as multi-select. ' +
-      'If SEVERAL options are correct, return ALL correct 0-based positions in indexes, ALL their visible labels in letters, and ALL exact option texts in text joined by " • ". ' +
-      'text is the exact correct option text as shown (including its visible label if shown), or the typed answer for open questions. ' +
-      'For matching tasks return indexes if possible, or put every pair in text like "1-В. Листя • 2-А. Море" with letters like ["1-В","2-А"]; index may be -1. ' +
-      'For typed/open questions index is -1 and text is the answer to type. ' +
+  function structuredSystemPrompt(task) {
+    var kind = task && task.kind;
+    var schema = '';
+    var rule = '';
+    if (kind === 'input') {
+      schema = '{"solution":"step-by-step solution","text":"exact answer to enter","confidence":0.9,"explanation":"one short sentence","needs_search":false,"search_query":""}';
+      rule = task && task.numeric
+        ? 'Return the final answer in "text" as one number in the expected format (decimal comma or dot as appropriate, no units). Do not output index/letter fields.'
+        : 'Return the exact answer to enter in "text" (one word/phrase/value as the task requires). Do not output index/letter fields.';
+    } else if (kind === 'fill') {
+      schema = '{"solution":"step-by-step solution","blanks":["answer for blank 1","answer for blank 2"],"confidence":0.9,"explanation":"one short sentence","needs_search":false,"search_query":""}';
+      rule = 'Return "blanks": an array with ONE exact answer per blank in the order of markers [___1___], [___2___], ...; the array length MUST equal the number of blanks. Never skip a blank or merge two answers into one element.';
+    } else if (kind === 'dropdown') {
+      schema = '{"solution":"step-by-step solution","picks":["exact choice for blank 1","exact choice for blank 2"],"confidence":0.9,"explanation":"one short sentence","needs_search":false,"search_query":""}';
+      rule = 'Each blank has its OWN numbered choice list. Return "picks": an array with ONE choice per blank in blank order; every element must be an exact option text from that blank\'s own list (or its 0-based index in that list). The array length MUST equal the number of blanks; never pick from another blank\'s list.';
+    } else if (kind === 'order') {
+      schema = '{"solution":"step-by-step solution","order":[2,0,1],"confidence":0.9,"explanation":"one short sentence","needs_search":false,"search_query":""}';
+      rule = 'Return "order": a permutation of ALL 0-based item indexes (length = number of items; every item index appears exactly once) listing the items in the correct final sequence. Do not omit items or invent new indexes.';
+    } else if (kind === 'match') {
+      schema = '{"solution":"step-by-step solution","pairs":[{"left":0,"right":1},{"left":1,"right":0}],"confidence":0.9,"explanation":"one short sentence","needs_search":false,"search_query":""}';
+      rule = 'Return "pairs": an array of objects {"left":L,"right":R} with 0-based indexes. Match EVERY card in the Left column to exactly ONE distinct card in the Right column. Some right-column cards may be extra: leave them unused. Never use a left or right index twice.';
+    } else if (kind === 'categorize') {
+      schema = '{"solution":"step-by-step solution","assignments":[{"item":0,"category":1}],"confidence":0.9,"explanation":"one short sentence","needs_search":false,"search_query":""}';
+      rule = 'Return "assignments": an array of objects {"item":I,"category":C} with 0-based indexes (or an array of category indexes in item order). Assign EVERY item to exactly ONE listed category; never invent a category, skip an item or assign an item twice.';
+    } else if (kind === 'tfgrid') {
+      schema = '{"solution":"step-by-step solution","tf":[true,false],"confidence":0.9,"explanation":"one short sentence","needs_search":false,"search_query":""}';
+      rule = 'Return "tf": an array with one boolean per statement in order (true = Правда/True, false = Неправда/False). The array length MUST equal the number of statements.';
+    }
+    return 'You are an expert Ukrainian school tutor and a precise quiz solver. The user sends one structured test task extracted from a web page as text only ([зображення] marks a picture in the page). ' +
+      'Reply with ONE valid JSON object only, no markdown, no text outside JSON. Your entire reply MUST start with { and end with }; never write analysis before or after the JSON — put the short solution inside the "solution" field. Put "solution" FIRST, then the answer field(s): ' +
+      schema + '. ' +
+      'STEP 1 — Read the question and EVERY listed item, statement and choice carefully, including signs, exponents, fractions, parentheses, negative numbers, decimal commas, superscripts, variables and Ukrainian letters. Transcribe Ukrainian words CHARACTER BY CHARACTER exactly as printed, especially и vs і vs ї and apostrophe/soft-sign positions; NEVER autocorrect a misspelled word to dictionary spelling. Remember: Ukrainian і has a dot above it while и does not; a single wrong letter (и vs і) changes the answer. ' +
+      'STEP 2 — Solve in "solution" first (2–6 short numbered steps; in Ukrainian if the test is Ukrainian; never guess). For math: show the actual calculation — common denominators, exponent rules, simplification, solving the equation, checking the domain (denominator ≠ 0; reject extraneous roots), then verify. For Ukrainian language: apply the exact rule and check EVERY word carefully (apostrophes, soft sign, doubled letters, и vs і). For facts/literature/history: identify the exact work/event. ' +
+      'STEP 3 — Answer fields (use ONLY the exact 0-based numbering of the lists below; do not renumber): ' + rule + ' ' +
       'confidence: 0.98–1.0 only for a fully verified unambiguous answer; 0.70–0.85 with any doubt; 0.50–0.69 when guessing. ' +
       'needs_search: true only for a genuinely uncertain factual detail (not math); then search_query is one short self-contained query, otherwise false and "". ' +
-      'For any other task type do your best instead of refusing.';
+      'For any ambiguity do your best instead of refusing.';
+  }
+
+  function buildMessages(question, optionTexts, text, searchContext, task) {
+    optionTexts = optionTexts || [];
+    var structured = taskIsStructuredTask(task);
+    var kind = structured ? task.kind : '';
+    var system;
+    if (structured) {
+      system = structuredSystemPrompt(task);
+    } else {
+      system =
+        'You are an expert Ukrainian school tutor and a precise quiz solver. The user sends a question extracted from a test web page, plus all visible options in order. ' +
+        'Reply with ONE valid JSON object only, no markdown, no text outside JSON. Your entire reply MUST start with { and end with }; never write analysis before or after the JSON — put the short solution inside the "solution" field. Put "solution" FIRST, then the answer fields: ' +
+        '{"solution":"step-by-step solution","index":0,"indexes":[0],"letters":["A"],"letter":"A","text":"exact correct answer text","confidence":0.9,"explanation":"one short sentence","needs_search":false,"search_query":""}. ' +
+        'STEP 1 — Read the question and EVERY option carefully, including signs, exponents, fractions, parentheses, negative numbers, decimal commas, superscripts, variables and Ukrainian letters. Transcribe Ukrainian words CHARACTER BY CHARACTER exactly as printed, especially и vs і vs ї and apostrophe/soft-sign positions; NEVER autocorrect a misspelled word to dictionary spelling — distractors deliberately contain wrong letters (e.g. и instead of і), and silently fixing one makes the wrong option look correct. Remember: Ukrainian і has a dot above it while и does not; read the actual dots/letters instead of expecting a familiar spelling — a single wrong letter (и vs і) makes that option wrong. After solving, visually compare every letter of the chosen option and of every distractor with the screenshot again. ' +
+        'OPTION LABELS: the "1) 2) 3)" numbers in the Options list below are ONLY list positions, NOT page labels. Look inside each option text for a visible label: letters (A/B/C or А/Б/В), digits (1, 2, 3 or 1) 2) 3) or 1. 2. 3.), or none. ' +
+        'index/indexes are 0-based positions in the option list and are the PRIMARY answer fields. Use them even when labels are unusual. ' +
+        'letter/letters must be the visible label of the chosen option(s): if options show letters, copy those letters; if options are numbered, the letter MUST be the visible number (e.g. "2"); if options have NO visible labels, use order letters A, B, C, D... (А, Б, В, Г... for Ukrainian). ' +
+        'Usually labels follow position (1st = A/А/1, 2nd = B/Б/2, 3rd = C/В/3), but some tests print them out of order (e.g. options listed as "в) ...", "д) ...", "а) ..."). Always use the label actually printed next to the chosen option — never renumber by position. ' +
+        'NEVER confuse an option VALUE with its label: if option "2) 4" or "2. 4" is correct, index is 1, letter is "2", text is "2) 4" (or "4" if the option text has no label). If options are bare numbers ("11", "15", "17") with no labels, keep the exact option text and use the order letter. ' +
+        'STEP 2 — Solve in "solution" first (2–6 short numbered steps; in Ukrainian if the test is Ukrainian; never guess). For math: show the actual calculation — common denominators, exponent rules (aᵐ·aⁿ=aᵐ⁺ⁿ, (aᵐ)ⁿ=aᵐⁿ, a⁻ⁿ=1/aⁿ, (a/b)⁻ⁿ=(b/a)ⁿ), simplification, solving the equation, checking the domain (denominator ≠ 0; reject extraneous roots), then substitute back and verify. Compare every option with your computed result. Checks: 5⁰=1; (−a) even power is positive; (x²−4)/(x−2)=0 has only ONE root x=−2; 0,00072=7,2·10⁻⁴; 45 600=4,56·10⁴. ' +
+        'For Ukrainian language: apply the exact rule and check EVERY word in EVERY option. Apostrophe after б, п, в, м, ф, р before я, ю, є, ї (об\'єм, подвір\'я, в\'ялий, бур\'як, комп\'ютер, черв\'як, з\'їсти, під\'їхати, роз\'яснення; NO apostrophe in бюджет, дебют, рюкзак, свято, Святослав, цвях, тьмяний, морквяний, духмяний, різдвяний, дзвякнути). Soft sign ь (більярд, сільський, близько, льон, сьогодні; NOT after ш: дивишся; NOT in шістсот, корінчик, балкончик). Doubled letters (Голландія, імміграція, Аллах, обличчя, стаття, життя, ніччю; NOT in новела, професор, піца, вето, маса, шосе, Одіссей). Watch straight-quote traps: осв"ячений, рив"єра, прем"єра are wrong; check each word separately. ' +
+        'For facts/literature/history: identify the exact work/event and verify that similar options are not traps. ' +
+        'STEP 3 — Answer fields. In a multiple-choice test there is always at least one correct option: never return empty indexes or say none is correct. ' +
+        'DEFAULT TO SINGLE CHOICE: unless the question explicitly says several answers are correct ("кілька правильних відповідей", "оберіть усі", "select all") or uses plural wording ("Які з ...", "Які твердження ...") and several options objectively satisfy it, return exactly ONE index/indexes. ' +
+        'In a math equation "усі корені"/"all roots" means solve fully and pick the ONE option that lists all roots (e.g. "7; −7"); do NOT return separate options "7" and "−7" as multi-select. ' +
+        'If SEVERAL options are correct, return ALL correct 0-based positions in indexes, ALL their visible labels in letters, and ALL exact option texts in text joined by " • ". ' +
+        'text is the exact correct option text as shown (including its visible label if shown), or the typed answer for open questions. ' +
+        'For matching tasks return indexes if possible, or put every pair in text like "1-В. Листя • 2-А. Море" with letters like ["1-В","2-А"]; index may be -1. ' +
+        'For typed/open questions index is -1 and text is the answer to type. ' +
+        'confidence: 0.98–1.0 only for a fully verified unambiguous answer; 0.70–0.85 with any doubt; 0.50–0.69 when guessing. ' +
+        'needs_search: true only for a genuinely uncertain factual detail (not math); then search_query is one short self-contained query, otherwise false and "". ' +
+        'For any other task type do your best instead of refusing.';
+    }
     try {
       var tlvl = thinkingLevel();
       if (tlvl === 'deep') system += ' Think through the question carefully step by step before answering; verify each option.';
@@ -1449,7 +1999,52 @@
     } catch (e) {}
     var userLines = [];
     if (question) userLines.push('Question: ' + question);
-    if (optionTexts.length) {
+    if (structured) {
+      if (kind === 'input') {
+        userLines.push(task.numeric
+          ? 'Answer type: numeric (enter one number).'
+          : 'Answer type: short text (enter the exact answer).');
+      } else if (kind === 'fill') {
+        var blanksN = task.blankCount || 0;
+        userLines.push('Blanks to fill: ' + blanksN + ' — answer each marker [___1___]..[___' + blanksN + '___] in order.');
+      } else if (kind === 'dropdown') {
+        var dCount = task.blankCount || (task.choices || []).length;
+        for (var di = 0; di < dCount; di++) {
+          var clist = (task.choices && task.choices[di]) || [];
+          userLines.push('Blank ' + (di + 1) + ' choices (0-based' + (dCount > 1 ? ', for this blank only' : '') + '):');
+          if (!clist.length) userLines.push('  (no choices listed — return the correct option text)');
+          else clist.forEach(function (c, ci) { userLines.push('  ' + ci + ') ' + c); });
+        }
+      } else if (kind === 'order') {
+        userLines.push('Items in the current order (return their final order as 0-based indexes):');
+        (task.items || []).forEach(function (it, i) {
+          userLines.push('  ' + i + ') ' + (it && it.text != null ? it.text : ''));
+        });
+      } else if (kind === 'match') {
+        userLines.push('Left column (0-based indexes):');
+        (task.left || []).forEach(function (it, i) {
+          userLines.push('  ' + i + ') ' + (it && it.text != null ? it.text : ''));
+        });
+        userLines.push('Right column (0-based indexes; some cards may be extra and must stay unused):');
+        (task.right || []).forEach(function (it, i) {
+          userLines.push('  ' + i + ') ' + (it && it.text != null ? it.text : ''));
+        });
+      } else if (kind === 'categorize') {
+        userLines.push('Categories (0-based indexes):');
+        (task.categories || []).forEach(function (it, i) {
+          userLines.push('  ' + i + ') ' + (it && it.text != null ? it.text : ''));
+        });
+        userLines.push('Items to categorize (0-based indexes):');
+        (task.items || []).forEach(function (it, i) {
+          userLines.push('  ' + i + ') ' + (it && it.text != null ? it.text : ''));
+        });
+      } else if (kind === 'tfgrid') {
+        userLines.push('Statements in order (return true for Правда / false for Неправда):');
+        (task.statements || []).forEach(function (it, i) {
+          userLines.push('  ' + i + ') ' + (it && it.text != null ? it.text : ''));
+        });
+      }
+    } else if (optionTexts.length) {
       userLines.push('Options in order (numbers below are list positions only; visible labels, if any, are inside each option text):');
       optionTexts.forEach(function (o, i) { userLines.push((i + 1) + ') ' + o); });
     }
@@ -2237,8 +2832,656 @@
     return out.join(',');
   }
 
-  function normalizeAnswer(answer, optionTexts, questionText) {
+  function taskRefText(v) {
+    if (v == null) return '';
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return String(v).trim();
+    if (Array.isArray(v)) return v.map(taskRefText).filter(Boolean).join(' ');
+    if (typeof v === 'object') {
+      var keys = ['text', 'value', 'answer', 'label', 'title', 'name'];
+      for (var i = 0; i < keys.length; i++) {
+        if (v[keys[i]] != null) {
+          var s = taskRefText(v[keys[i]]);
+          if (s) return s;
+        }
+      }
+    }
+    return '';
+  }
+  function taskListTexts(list) {
+    return (list || []).map(function (x) {
+      if (x && typeof x === 'object' && x.text != null) return String(x.text);
+      return x == null ? '' : String(x);
+    });
+  }
+  function taskTextIndex(rawText, texts) {
+    var s = normalizeMatchText(rawText);
+    if (!s) return -1;
+    var stripped = normalizeMatchText(stripLeadingLabel(rawText));
+    var compact = compactMatchText(s);
+    var exact = [];
+    for (var i = 0; i < texts.length; i++) {
+      var t = normalizeMatchText(texts[i]);
+      if (!t) continue;
+      if (t === s || t === stripped || compactMatchText(t) === compact) {
+        if (exact.indexOf(i) < 0) exact.push(i);
+      }
+    }
+    if (exact.length) {
+      for (var j = 0; j < exact.length; j++) {
+        var et = normalizeMatchText(texts[exact[j]]);
+        if (et === s || et === stripped) return exact[j];
+      }
+      return exact[0];
+    }
+    var byText = matchOptionIndexesJS(rawText, texts);
+    return byText.length ? byText[0] : -1;
+  }
+  function taskResolveIndex(raw, texts, allowOneBased) {
+    if (raw == null) return -1;
+    if (typeof raw === 'object' && !Array.isArray(raw)) {
+      var objIdx = null;
+      ['index', 'idx', 'id', 'number', 'position'].forEach(function (k) {
+        if (objIdx == null && raw[k] != null) objIdx = raw[k];
+      });
+      if (objIdx != null && typeof objIdx !== 'boolean') {
+        var viaObj = taskResolveIndex(objIdx, texts, allowOneBased);
+        if (viaObj >= 0) return viaObj;
+      }
+      var inner = raw.text != null ? raw.text : (raw.value != null ? raw.value : (raw.label != null ? raw.label : raw.answer));
+      if (inner == null) return -1;
+      raw = inner;
+    }
+    if (typeof raw === 'number' && isFinite(raw)) {
+      var n = Math.trunc(raw);
+      if (allowOneBased) return (n >= 1 && n <= texts.length) ? n - 1 : -1;
+      if (n >= 0 && n < texts.length) return n;
+      return -1;
+    }
+    var str = String(raw == null ? '' : raw).trim();
+    if (!str) return -1;
+    if (/^\d+$/.test(str)) {
+      var num = parseInt(str, 10);
+      if (allowOneBased) {
+        if (num >= 1 && num <= texts.length) return num - 1;
+        return taskTextIndex(str, texts);
+      }
+      if (num >= 0 && num < texts.length) return num;
+      return taskTextIndex(str, texts);
+    }
+    return taskTextIndex(str, texts);
+  }
+
+  function normalizeTaskAnswer(answer, task) {
+    if (!task || !task.kind) return null;
+    var kind = task.kind;
+    if (typeof answer === 'string' || typeof answer === 'number') answer = { text: String(answer) };
+    if (Array.isArray(answer)) {
+      if (kind === 'input') {
+        if (!answer.length) return null;
+        answer = { text: taskRefText(answer[0]) };
+      } else {
+        var wrap = {};
+        var arrField = kind === 'order' ? 'order' : kind === 'tfgrid' ? 'tf' : kind === 'fill' ? 'blanks' :
+          kind === 'dropdown' ? 'picks' : kind === 'categorize' ? 'assignments' : kind === 'match' ? 'pairs' : '';
+        if (!arrField) return null;
+        wrap[arrField] = answer;
+        answer = wrap;
+      }
+    }
+    if (!answer || typeof answer !== 'object') return null;
+    if (answer.answer && typeof answer.answer === 'object' && !Array.isArray(answer.answer)) {
+      var merged = {};
+      Object.keys(answer).forEach(function (k) { if (k !== 'answer') merged[k] = answer[k]; });
+      Object.keys(answer.answer).forEach(function (k) { if (merged[k] === undefined) merged[k] = answer.answer[k]; });
+      answer = merged;
+    } else if (Array.isArray(answer.answer)) {
+      var af = kind === 'order' ? 'order' : kind === 'tfgrid' ? 'tf' : kind === 'fill' ? 'blanks' :
+        kind === 'dropdown' ? 'picks' : kind === 'categorize' ? 'assignments' : kind === 'match' ? 'pairs' : '';
+      if (af && answer[af] === undefined) {
+        var copy = {};
+        Object.keys(answer).forEach(function (k) { if (k !== 'answer') copy[k] = answer[k]; });
+        copy[af] = answer.answer;
+        answer = copy;
+      }
+    }
+    var rawSolution = answer.solution != null ? String(answer.solution) : '';
+    var rawExplanation = answer.explanation != null ? String(answer.explanation) : '';
+    var confidence = typeof answer.confidence === 'number' ? answer.confidence : (parseFloat(answer.confidence) || 0);
+    var needsSearch = answer.needs_search === true || answer.needsSearch === true;
+    var issues = [];
+    function addIssue(code) {
+      if (!code) return;
+      String(code).split(',').forEach(function (c) {
+        c = c.trim();
+        if (c && issues.indexOf(c) < 0) issues.push(c);
+      });
+    }
+    var out = {
+      kind: kind, index: -1, indexes: [], letter: '', text: '', rows: [],
+      confidence: confidence, explanation: rawExplanation, issue: '', needsSearch: needsSearch
+    };
+
+    if (kind === 'input') {
+      var cand = answer.text !== undefined ? answer.text
+        : (answer.answer_text !== undefined ? answer.answer_text
+          : (answer.correct_answer !== undefined ? answer.correct_answer
+            : (answer.value !== undefined ? answer.value
+              : (answer.answer !== undefined ? answer.answer : null))));
+      if (Array.isArray(cand)) cand = cand.map(taskRefText).filter(Boolean).join(', ');
+      var inputText = normalize(taskRefText(cand));
+      if (!inputText) return null;
+      if (task.numeric && !/\d/.test(inputText)) addIssue('input_invalid');
+      out.text = inputText;
+      out.inputText = inputText;
+      out.issue = issues.join(',');
+      return out;
+    }
+
+    if (kind === 'fill') {
+      var fExpected = Number(task.blankCount) || 0;
+      var fRaw = answer.blanks !== undefined ? answer.blanks
+        : (answer.answers !== undefined ? answer.answers
+          : (answer.values !== undefined ? answer.values
+            : (answer.answer !== undefined ? answer.answer
+              : (answer.text !== undefined && fExpected === 1 ? [answer.text] : null))));
+      if (fRaw == null) return null;
+      var fArr = [];
+      if (Array.isArray(fRaw)) fArr = fRaw.slice();
+      else if (typeof fRaw === 'string') {
+        fArr = fRaw.indexOf('\n') >= 0 ? fRaw.split(/\r?\n/) : [fRaw];
+      } else if (typeof fRaw === 'object') {
+        var fKeys = Object.keys(fRaw).sort(function (a, b) {
+          var na = parseInt(a, 10), nb = parseInt(b, 10);
+          if (!isNaN(na) && !isNaN(nb)) return na - nb;
+          return a.localeCompare(b);
+        });
+        fArr = fKeys.map(function (k) { return fRaw[k]; });
+      } else {
+        fArr = [fRaw];
+      }
+      fArr = fArr.map(function (x) { return normalize(taskRefText(x)); });
+      if (fExpected > 0) {
+        if (fArr.length < fExpected) {
+          addIssue('blanks_incomplete');
+          while (fArr.length < fExpected) fArr.push('');
+        } else if (fArr.length > fExpected) {
+          addIssue('blanks_extra');
+          fArr = fArr.slice(0, fExpected);
+        }
+        fArr.forEach(function (v) { if (!v) addIssue('blanks_empty'); });
+      }
+      if (!fArr.length || !fArr.some(function (x) { return !!x; })) return null;
+      out.blanks = fArr;
+      out.rows = fArr.map(function (v, i) { return { label: String(i + 1) + '.', text: v || '—' }; });
+      out.text = out.rows.map(function (r) { return r.label + ' ' + r.text; }).join('\n');
+      out.issue = issues.join(',');
+      return out;
+    }
+
+    if (kind === 'dropdown') {
+      var dExpected = Number(task.blankCount) || (task.choices || []).length;
+      var dChoices = task.choices || [];
+      var dRaw = answer.picks !== undefined ? answer.picks
+        : (answer.choices !== undefined ? answer.choices
+          : (answer.blanks !== undefined ? answer.blanks
+            : (answer.answers !== undefined ? answer.answers
+              : (answer.answer !== undefined ? answer.answer
+                : (answer.text !== undefined && dExpected === 1 ? [answer.text] : null)))));
+      if (dRaw == null) return null;
+      var dArr = [];
+      if (Array.isArray(dRaw)) dArr = dRaw.slice();
+      else if (typeof dRaw === 'string') dArr = [dRaw];
+      else if (typeof dRaw === 'object') {
+        var dKeys = Object.keys(dRaw).sort(function (a, b) {
+          var na = parseInt(a, 10), nb = parseInt(b, 10);
+          if (!isNaN(na) && !isNaN(nb)) return na - nb;
+          return a.localeCompare(b);
+        });
+        dArr = dKeys.map(function (k) { return dRaw[k]; });
+      } else {
+        dArr = [dRaw];
+      }
+      if (!dExpected) dExpected = dArr.length;
+      if (!dExpected) return null;
+      if (dArr.length < dExpected) {
+        addIssue('picks_incomplete');
+        while (dArr.length < dExpected) dArr.push('');
+      } else if (dArr.length > dExpected) {
+        addIssue('picks_extra');
+        dArr = dArr.slice(0, dExpected);
+      }
+      var dPicks = [], dIndexes = [];
+      var dBase0 = { picks: [], indexes: [], valid: 0, missing: 0, invalid: 0 };
+      var dBase1 = { picks: [], indexes: [], valid: 0, missing: 0, invalid: 0 };
+      function resolveDropdownPicks(oneBased, acc) {
+        for (var di = 0; di < dExpected; di++) {
+          var rawPick = dArr[di];
+          var optionsForBlank = dChoices[di] || [];
+          if (rawPick == null || (typeof rawPick === 'string' && !rawPick.trim())) {
+            acc.missing++;
+            acc.picks.push('—');
+            acc.indexes.push(-1);
+            continue;
+          }
+          var pText = '';
+          var pIdx = -1;
+          if (optionsForBlank.length) {
+            pIdx = taskResolveIndex(rawPick, optionsForBlank, oneBased);
+            if (pIdx >= 0) pText = optionsForBlank[pIdx];
+            else {
+              pText = normalize(taskRefText(rawPick));
+              acc.invalid++;
+            }
+          } else {
+            pText = normalize(taskRefText(rawPick));
+          }
+          pText = pText || '—';
+          if (pIdx >= 0) acc.valid++;
+          acc.picks.push(pText);
+          acc.indexes.push(pIdx);
+        }
+      }
+      resolveDropdownPicks(false, dBase0);
+      resolveDropdownPicks(true, dBase1);
+      var dRes = dBase1.valid > dBase0.valid ? dBase1 : dBase0;
+      if (dRes.missing) addIssue('picks_incomplete');
+      if (dRes.invalid) addIssue('picks_invalid');
+      dPicks = dRes.picks;
+      dIndexes = dRes.indexes;
+      if (!dPicks.some(function (x) { return x && x !== '—'; })) return null;
+      out.picks = dPicks;
+      out.pickIndexes = dIndexes;
+      out.rows = dPicks.map(function (v, i) { return { label: String(i + 1) + '.', text: v }; });
+      out.text = out.rows.map(function (r) { return r.label + ' ' + r.text; }).join('\n');
+      out.issue = issues.join(',');
+      return out;
+    }
+
+    if (kind === 'order') {
+      var oTexts = taskListTexts(task.items || []);
+      var oN = oTexts.length;
+      if (!oN) return null;
+      var oRaw = answer.order !== undefined ? answer.order
+        : (answer.order_ids !== undefined ? answer.order_ids
+          : (answer.sequence !== undefined ? answer.sequence
+            : (answer.items !== undefined ? answer.items
+              : (answer.answers !== undefined ? answer.answers : answer.answer))));
+      if (oRaw == null) return null;
+      var oTokens = [];
+      if (Array.isArray(oRaw)) oTokens = oRaw.slice();
+      else if (typeof oRaw === 'string') {
+        var oStr = oRaw.trim();
+        oTokens = /[,\n;|]/.test(oStr) ? oStr.split(/[\n,;|]+/).map(function (x) { return x.trim(); }).filter(Boolean)
+          : oStr.split(/\s+/).filter(Boolean);
+      } else if (typeof oRaw === 'object') {
+        var oKeys = Object.keys(oRaw).sort(function (a, b) {
+          var na = parseInt(a, 10), nb = parseInt(b, 10);
+          if (!isNaN(na) && !isNaN(nb)) return na - nb;
+          return a.localeCompare(b);
+        });
+        oTokens = oKeys.map(function (k) { return oRaw[k]; });
+      } else {
+        oTokens = [oRaw];
+      }
+      if (!oTokens.length) return null;
+      function orderPass(oneBased) {
+        var res = [];
+        oTokens.forEach(function (tok) {
+          var idx = -1;
+          var isNum = typeof tok === 'number' || /^\s*\d+\s*$/.test(String(tok == null ? '' : tok));
+          if (isNum) {
+            var num = parseInt(String(tok).trim(), 10);
+            if (oneBased) { if (num >= 1 && num <= oN) idx = num - 1; }
+            else if (num >= 0 && num < oN) idx = num;
+          } else {
+            idx = taskResolveIndex(tok, oTexts, false);
+          }
+          res.push(idx);
+        });
+        return res;
+      }
+      function isPerm(arr) {
+        if (arr.length !== oN) return false;
+        var seen = {};
+        for (var i = 0; i < arr.length; i++) {
+          if (arr[i] < 0 || arr[i] >= oN || seen[arr[i]]) return false;
+          seen[arr[i]] = 1;
+        }
+        return true;
+      }
+      var p0 = orderPass(false);
+      var p1 = orderPass(true);
+      var pTextOrder = oTokens.map(function (tok) { return taskTextIndex(String(tok == null ? '' : tok).trim(), oTexts); });
+      var orderRes = null;
+      if (isPerm(p0)) orderRes = p0;
+      else if (isPerm(p1)) orderRes = p1;
+      else if (isPerm(pTextOrder)) orderRes = pTextOrder;
+      var tokSig = {};
+      var dupTok = false;
+      oTokens.forEach(function (tok) {
+        var key = normalizeMatchText(taskRefText(tok) || String(tok == null ? '' : tok));
+        if (key in tokSig) dupTok = true;
+        tokSig[key] = 1;
+      });
+      if (!orderRes) {
+        if (dupTok) addIssue('order_duplicate');
+        if (oTokens.length < oN) addIssue('order_incomplete');
+        else if (oTokens.length > oN) addIssue('order_extra');
+        else if (!dupTok) addIssue('order_invalid');
+        var best = [];
+        [p0, p1, pTextOrder].forEach(function (arr) {
+          var uniq = [];
+          arr.forEach(function (v) {
+            if (v >= 0 && v < oN && uniq.indexOf(v) < 0) uniq.push(v);
+          });
+          if (uniq.length > best.length) best = uniq;
+        });
+        orderRes = best.slice();
+        for (var oi = 0; oi < oN; oi++) {
+          if (orderRes.indexOf(oi) < 0) orderRes.push(oi);
+        }
+        if (orderRes.length > oN) orderRes = orderRes.slice(0, oN);
+      }
+      out.order = orderRes;
+      out.rows = orderRes.map(function (idx, pos) {
+        return { label: String(pos + 1) + '.', text: oTexts[idx] || '—' };
+      });
+      out.text = out.rows.map(function (r) { return r.label + ' ' + r.text; }).join('\n');
+      out.issue = issues.join(',');
+      return out;
+    }
+
+    if (kind === 'match') {
+      var mL = taskListTexts(task.left || []);
+      var mR = taskListTexts(task.right || []);
+      if (!mL.length || !mR.length) return null;
+      var mRaw = answer.pairs !== undefined ? answer.pairs
+        : (answer.matches !== undefined ? answer.matches
+          : (answer.match !== undefined ? answer.match
+            : (answer.answers !== undefined ? answer.answers : answer.answer)));
+      if (mRaw == null) return null;
+      var mPairsRaw = [];
+      if (Array.isArray(mRaw)) mPairsRaw = mRaw;
+      else if (typeof mRaw === 'string') {
+        mRaw.split(/\n|•|;/).map(function (x) { return x.trim(); }).filter(Boolean).forEach(function (line) {
+          var parts = line.split(/\s*(?:->|→|\||=>)\s*/);
+          mPairsRaw.push(parts.length >= 2 ? [parts[0], parts[1]] : [line, null]);
+        });
+      } else if (typeof mRaw === 'object') {
+        Object.keys(mRaw).forEach(function (k) { mPairsRaw.push([k, mRaw[k]]); });
+      }
+      if (!mPairsRaw.length) return null;
+      function extractPair(p) {
+        if (Array.isArray(p)) return [p[0], p[1]];
+        if (p && typeof p === 'object') {
+          var l = null, r = null;
+          ['left', 'l', 'from', 'leftIndex', 'leftText', 'itemLeft', 'leftItem', 'left_id', 'leftId', 'first', 'key'].some(function (k) {
+            if (l == null && p[k] != null) { l = p[k]; return true; }
+            return false;
+          });
+          ['right', 'r', 'to', 'rightIndex', 'rightText', 'itemRight', 'rightItem', 'right_id', 'rightId', 'second', 'value'].some(function (k) {
+            if (r == null && p[k] != null) { r = p[k]; return true; }
+            return false;
+          });
+          if (l == null || r == null) {
+            var vals = [];
+            for (var kk in p) {
+              if (Object.prototype.hasOwnProperty.call(p, kk)) {
+                vals.push(p[kk]);
+                if (vals.length >= 2) break;
+              }
+            }
+            if (l == null) l = vals[0];
+            if (r == null) r = vals[1];
+          }
+          return [l, r];
+        }
+        return [null, null];
+      }
+      function matchPass(oneBased) {
+        var pairs = [], lUsed = {}, rUsed = {};
+        var dupL = false, dupR = false, invalid = false;
+        mPairsRaw.forEach(function (p) {
+          var parts = extractPair(p);
+          function resRef(ref, texts) {
+            if (ref == null) return -1;
+            if (typeof ref === 'number' || /^\s*\d+\s*$/.test(String(ref).trim())) {
+              var num = parseInt(String(ref).trim(), 10);
+              if (oneBased) { if (num >= 1 && num <= texts.length) return num - 1; }
+              else if (num >= 0 && num < texts.length) return num;
+              return taskTextIndex(String(ref).trim(), texts);
+            }
+            return taskResolveIndex(ref, texts, false);
+          }
+          var li = resRef(parts[0], mL);
+          var ri = resRef(parts[1], mR);
+          if (li < 0 || ri < 0) { invalid = true; return; }
+          if (lUsed[li]) { dupL = true; return; }
+          if (rUsed[ri]) { dupR = true; return; }
+          lUsed[li] = 1; rUsed[ri] = 1;
+          pairs.push({ left: li, right: ri });
+        });
+        pairs.sort(function (a, b) { return a.left - b.left; });
+        return { pairs: pairs, dupL: dupL, dupR: dupR, invalid: invalid };
+      }
+      var mRes = matchPass(false);
+      if (mRes.pairs.length < mL.length) {
+        var mAlt = matchPass(true);
+        if (mAlt.pairs.length > mRes.pairs.length) mRes = mAlt;
+      }
+      if (!mRes.pairs.length) return null;
+      if (mRes.invalid) addIssue('match_invalid');
+      if (mRes.dupL) addIssue('match_duplicate_left');
+      if (mRes.dupR) addIssue('match_duplicate_right');
+      if (mRes.pairs.length < mL.length) addIssue('match_incomplete');
+      if (mPairsRaw.length > mL.length) addIssue('match_extra');
+      var pairByLeft = {};
+      mRes.pairs.forEach(function (p) { pairByLeft[p.left] = p.right; });
+      out.pairs = mRes.pairs.map(function (p) { return { left: p.left, right: p.right }; });
+      out.rows = mL.map(function (lt, i) {
+        var rx = pairByLeft[i];
+        var rt = (rx != null && mR[rx] != null) ? mR[rx] : '—';
+        return { label: String(i + 1) + '.', text: lt + ' → ' + rt };
+      });
+      out.text = out.rows.map(function (r) { return r.label + ' ' + r.text; }).join('\n');
+      out.issue = issues.join(',');
+      return out;
+    }
+
+    if (kind === 'categorize') {
+      var cItems = taskListTexts(task.items || []);
+      var cCats = taskListTexts(task.categories || []);
+      var cN = cItems.length, cM = cCats.length;
+      if (!cN || !cM) return null;
+      var cRaw = answer.assignments !== undefined ? answer.assignments
+        : (answer.categories !== undefined ? answer.categories
+          : (answer.cats !== undefined ? answer.cats
+            : (answer.assignment !== undefined ? answer.assignment
+              : (answer.mapping !== undefined ? answer.mapping
+                : (answer.answers !== undefined ? answer.answers : answer.answer)))));
+      if (cRaw == null) return null;
+      if (cRaw && typeof cRaw === 'object' && !Array.isArray(cRaw) && Array.isArray(cRaw.assignments)) cRaw = cRaw.assignments;
+      function catResolve(ref, oneBased) {
+        if (ref == null) return -1;
+        if (typeof ref === 'number' || /^\s*\d+\s*$/.test(String(ref).trim())) {
+          var num = parseInt(String(ref).trim(), 10);
+          if (oneBased) { if (num >= 1 && num <= cM) return num - 1; }
+          else if (num >= 0 && num < cM) return num;
+          return taskTextIndex(String(ref).trim(), cCats);
+        }
+        return taskResolveIndex(ref, cCats, false);
+      }
+      function itemResolve(ref, oneBased) {
+        if (ref == null) return -1;
+        if (typeof ref === 'number' || /^\s*\d+\s*$/.test(String(ref).trim())) {
+          var num = parseInt(String(ref).trim(), 10);
+          if (oneBased) { if (num >= 1 && num <= cN) return num - 1; }
+          else if (num >= 0 && num < cN) return num;
+          return taskTextIndex(String(ref).trim(), cItems);
+        }
+        return taskResolveIndex(ref, cItems, false);
+      }
+      function scoreAssign(arr) {
+        var good = 0;
+        (arr || []).forEach(function (v) { if (v >= 0) good++; });
+        return good;
+      }
+      function runDirect(list, oneBasedCats) {
+        var arr = [];
+        for (var i = 0; i < cN; i++) arr.push(-1);
+        var invalidCat = false;
+        var lim = Math.min(list.length, cN);
+        for (var j = 0; j < lim; j++) {
+          var ci = catResolve(list[j], oneBasedCats);
+          if (ci < 0) invalidCat = true;
+          else arr[j] = ci;
+        }
+        return {
+          assign: arr, dupItem: false, invalidItem: false, invalidCat: invalidCat,
+          extra: list.length > cN
+        };
+      }
+      function runPairs(list, oneBasedItems, oneBasedCats) {
+        var arr = [];
+        for (var i = 0; i < cN; i++) arr.push(-1);
+        var seen = {}, dupItem = false, invalidItem = false, invalidCat = false, extra = false;
+        list.forEach(function (p) {
+          var itemRef = null, catRef = null;
+          if (Array.isArray(p)) { itemRef = p[0]; catRef = p[1]; }
+          else if (p && typeof p === 'object') {
+            ['item', 'itemIndex', 'item_index', 'itemText', 'itemId', 'item_id', 'id', 'left', 'from', 'name'].some(function (k) {
+              if (itemRef == null && p[k] != null) { itemRef = p[k]; return true; }
+              return false;
+            });
+            if (itemRef == null && p.index != null) itemRef = p.index;
+            ['category', 'categoryIndex', 'category_index', 'categoryText', 'categoryId', 'category_id', 'cat', 'group', 'right', 'to'].some(function (k) {
+              if (catRef == null && p[k] != null) { catRef = p[k]; return true; }
+              return false;
+            });
+            if (catRef == null && p.value != null) catRef = p.value;
+          }
+          var ii = itemResolve(itemRef, oneBasedItems);
+          var ci = catResolve(catRef, oneBasedCats);
+          if (ii < 0) { invalidItem = true; return; }
+          if (ci < 0) { invalidCat = true; return; }
+          if (seen[ii]) { dupItem = true; return; }
+          seen[ii] = 1;
+          arr[ii] = ci;
+        });
+        return {
+          assign: arr, dupItem: dupItem, invalidItem: invalidItem, invalidCat: invalidCat, extra: extra
+        };
+      }
+      var cRes = null;
+      if (Array.isArray(cRaw)) {
+        var looksLikePairs = cRaw.length && cRaw.every(function (x) {
+          if (!x || typeof x !== 'object' || Array.isArray(x)) return false;
+          var hasItem = ['item', 'itemIndex', 'item_index', 'itemText', 'itemId', 'item_id', 'index', 'left', 'from', 'name'].some(function (k) { return x[k] != null; });
+          var hasCat = ['category', 'categoryIndex', 'category_index', 'categoryText', 'categoryId', 'category_id', 'cat', 'group', 'right', 'to', 'value'].some(function (k) { return x[k] != null; });
+          return hasItem && hasCat;
+        });
+        if (looksLikePairs) {
+          var pA = runPairs(cRaw, false, false);
+          var pB = runPairs(cRaw, true, false);
+          var pC = runPairs(cRaw, true, true);
+          cRes = pA;
+          [pB, pC].forEach(function (cand) { if (scoreAssign(cand.assign) > scoreAssign(cRes.assign)) cRes = cand; });
+          cRes.extra = cRaw.length > cN;
+        } else {
+          var dA = runDirect(cRaw, false);
+          var dB = runDirect(cRaw, true);
+          cRes = scoreAssign(dB.assign) > scoreAssign(dA.assign) ? dB : dA;
+        }
+      } else if (cRaw && typeof cRaw === 'object') {
+        var mapPairs = Object.keys(cRaw).map(function (k) { return { item: k, category: cRaw[k] }; });
+        var mA = runPairs(mapPairs, false, false);
+        var mB = runPairs(mapPairs, true, false);
+        var mC = runPairs(mapPairs, true, true);
+        cRes = mA;
+        [mB, mC].forEach(function (cand) { if (scoreAssign(cand.assign) > scoreAssign(cRes.assign)) cRes = cand; });
+      } else {
+        cRes = runDirect([cRaw], false);
+      }
+      if (scoreAssign(cRes.assign) <= 0) return null;
+      if (cRes.dupItem) addIssue('categorize_duplicate_item');
+      if (cRes.invalidItem) addIssue('categorize_invalid_item');
+      if (cRes.invalidCat) addIssue('categorize_invalid_category');
+      if (cRes.extra) addIssue('categorize_extra');
+      if (cRes.assign.some(function (v) { return v < 0; })) addIssue('categorize_incomplete');
+      out.assignments = cRes.assign;
+      out.rows = cRes.assign.map(function (ci, i) {
+        return { label: String(i + 1) + '.', text: cItems[i] + ' → ' + (ci >= 0 ? cCats[ci] : '—') };
+      });
+      out.text = out.rows.map(function (r) { return r.label + ' ' + r.text; }).join('\n');
+      out.issue = issues.join(',');
+      return out;
+    }
+
+    if (kind === 'tfgrid') {
+      var tStmts = taskListTexts(task.statements || []);
+      var tN = tStmts.length;
+      if (!tN) return null;
+      var tRaw = answer.tf !== undefined ? answer.tf
+        : (answer.answers !== undefined ? answer.answers
+          : (answer.values !== undefined ? answer.values
+            : (answer.statements !== undefined ? answer.statements : answer.answer)));
+      if (tRaw == null) return null;
+      var tArr = [];
+      if (Array.isArray(tRaw)) tArr = tRaw.slice();
+      else if (typeof tRaw === 'object') {
+        var tKeys = Object.keys(tRaw).sort(function (a, b) {
+          var na = parseInt(a, 10), nb = parseInt(b, 10);
+          if (!isNaN(na) && !isNaN(nb)) return na - nb;
+          return a.localeCompare(b);
+        });
+        tArr = tKeys.map(function (k) { return tRaw[k]; });
+      } else {
+        tArr = [tRaw];
+      }
+      function parseTf(v) {
+        if (typeof v === 'boolean') return v;
+        if (typeof v === 'number' && isFinite(v)) {
+          if (v === 1) return true;
+          if (v === 0) return false;
+          return null;
+        }
+        if (v && typeof v === 'object') {
+          if (v.value !== undefined) return parseTf(v.value);
+          if (v.answer !== undefined) return parseTf(v.answer);
+          if (v.text !== undefined) return parseTf(v.text);
+          return null;
+        }
+        var s = normalize(String(v == null ? '' : v)).toLowerCase().replace(/[.!]+$/g, '').trim();
+        if (['true', '1', 'так', 'правда', 'вірно', 'правильно', 'yes', 'т', 'п'].indexOf(s) >= 0) return true;
+        if (['false', '0', 'ні', 'неправда', 'невірно', 'хибно', 'no', 'н', 'f'].indexOf(s) >= 0) return false;
+        return null;
+      }
+      var tStates = tArr.map(parseTf);
+      if (!tStates.some(function (x) { return x !== null; })) return null;
+      if (tStates.length < tN) {
+        addIssue('tf_incomplete');
+        while (tStates.length < tN) tStates.push(null);
+      } else if (tStates.length > tN) {
+        addIssue('tf_extra');
+        tStates = tStates.slice(0, tN);
+      }
+      if (tStates.some(function (x) { return x === null; })) addIssue('tf_invalid');
+      out.tf = tStates.map(function (x) { return x === true; });
+      out.rows = tStates.map(function (x, i) {
+        var word = x === true ? 'Правда' : (x === false ? 'Неправда' : '—');
+        return { label: String(i + 1) + '.', text: word + ' — ' + (tStmts[i] || '') };
+      });
+      out.text = out.rows.map(function (r) { return r.label + ' ' + r.text; }).join('\n');
+      out.issue = issues.join(',');
+      return out;
+    }
+
+    return null;
+  }
+
+  function normalizeAnswer(answer, optionTexts, questionText, task) {
     if (!answer) return null;
+    if (task && taskIsStructuredTask(task)) return normalizeTaskAnswer(answer, task);
     if (typeof answer === 'string' || typeof answer === 'number') answer = { text: String(answer) };
     if (Array.isArray(answer)) answer = { answers: answer };
     if (typeof answer !== 'object') return null;
@@ -2584,23 +3827,25 @@
     return out;
   }
 
-  function answerFromContentVariants(rawVariants, optionTexts, question) {
+  function answerFromContentVariants(rawVariants, optionTexts, question, task) {
+    var structured = taskIsStructuredTask(task);
     var normalized = null;
     for (var rv = 0; rv < rawVariants.length; rv++) {
       var variant = rawVariants[rv];
       if (!variant || !variant.trim()) continue;
       var parsedVariant = parseModelJson(variant);
-      var normalizedVariant = parsedVariant ? normalizeAnswer(parsedVariant, optionTexts, question) : null;
+      var normalizedVariant = parsedVariant ? normalizeAnswer(parsedVariant, optionTexts, question, task) : null;
       if (normalizedVariant && (normalizedVariant.letter || normalizedVariant.text)) {
         normalized = normalizedVariant;
         break;
       }
     }
-    if (!normalized) {
+    if (!normalized && (!structured || (task && task.kind === 'input'))) {
       // Custom OpenAI-compatible models sometimes answer with plain text
       // (just "B", "2", or the typed answer) instead of JSON. Try this
       // only after every field failed JSON parsing, so a short preamble
       // in content cannot hide the real JSON answer in reasoning.
+      // Structured task kinds other than "input" require JSON.
       for (var pv = 0; pv < rawVariants.length; pv++) {
         var plainVariant = rawVariants[pv];
         if (!plainVariant || !plainVariant.trim()) continue;
@@ -2608,11 +3853,11 @@
           .replace(/^["'`«»]+|["'`«»]+$/g, '').trim();
         if (!plain || plain.length > 300 || /^[{[]/.test(plain) || /^null$/i.test(plain)) continue;
         var plainNormalized = null;
-        if (/^[A-Za-zА-Яа-яІЇЄҐіїєґ0-9]$/.test(plain)) {
-          plainNormalized = normalizeAnswer({ letter: plain }, optionTexts, question);
+        if (!structured && /^[A-Za-zА-Яа-яІЇЄҐіїєґ0-9]$/.test(plain)) {
+          plainNormalized = normalizeAnswer({ letter: plain }, optionTexts, question, task);
         }
         if (!plainNormalized || (!plainNormalized.letter && !plainNormalized.text)) {
-          plainNormalized = normalizeAnswer({ text: plain }, optionTexts, question);
+          plainNormalized = normalizeAnswer({ text: plain }, optionTexts, question, task);
         }
         if (plainNormalized && (plainNormalized.letter || plainNormalized.text)) {
           normalized = plainNormalized;
@@ -2624,7 +3869,7 @@
     return normalized;
   }
 
-  function requestProviderCandidate(cand, question, optionTexts, text, timeoutMs, searchContext) {
+  function requestProviderCandidate(cand, question, optionTexts, text, timeoutMs, searchContext, task) {
     var prov = cand.prov;
     var cfg = cand.cfg;
     var key = cand.key;
@@ -2635,7 +3880,7 @@
     var tp = thinkingParams();
     var body = {
       model: cfg.model,
-      messages: buildMessages(question, optionTexts, text, searchContext),
+      messages: buildMessages(question, optionTexts, text, searchContext, task),
       stream: false,
       temperature: tp.temperature,
       max_tokens: tp.maxTokens
@@ -2716,7 +3961,7 @@
           rawVariants.push(contentText(msg.reasoning));
           rawVariants.push(contentText(choice.text));
         }
-        return answerFromContentVariants(rawVariants, optionTexts, question);
+        return answerFromContentVariants(rawVariants, optionTexts, question, task);
       });
     });
     return requestPromise.then(function (result) {
@@ -2735,7 +3980,7 @@
     return e;
   }
 
-  function requestPremiumCandidate(question, optionTexts, text, searchContext) {
+  function requestPremiumCandidate(question, optionTexts, text, searchContext, task) {
     var headers = { 'Content-Type': 'application/json' };
     if (SOLVER_TOKEN) headers['X-Solver-Token'] = SOLVER_TOKEN;
     var opts = {
@@ -2744,7 +3989,7 @@
       body: JSON.stringify({
         installId: installId(),
         vn: SCRIPT_VERSION,
-        messages: buildMessages(question, optionTexts, text, searchContext)
+        messages: buildMessages(question, optionTexts, text, searchContext, task)
       })
     };
     var controller = null, timeoutId = null;
@@ -2775,7 +4020,7 @@
         }
         if (!contentText.trim()) throw premiumError('Модель не дала відповідь. Спробуйте ще раз.', 'empty');
         try {
-          return answerFromContentVariants([contentText], optionTexts, question);
+          return answerFromContentVariants([contentText], optionTexts, question, task);
         } catch (e) {
           throw premiumError('Модель не дала відповідь. Спробуйте ще раз.', 'empty');
         }
@@ -2802,7 +4047,7 @@
 
   var lastAnswerViaPremium = false;
 
-  function solveViaProvider(question, optionTexts, text, searchContext) {
+  function solveViaProvider(question, optionTexts, text, searchContext, task) {
     var candidates = buildProviderCandidates();
     var canUsePremium = premiumActive();
     if (!candidates.length && !canUsePremium) return Promise.reject(new Error('provider incomplete'));
@@ -2813,7 +4058,7 @@
     var deadline = Date.now() + 90000;
     function premiumFallback(ownError) {
       if (!premiumActive()) return Promise.reject(ownError || new Error('provider incomplete'));
-      return requestPremiumCandidate(question, optionTexts, text, searchContext).then(function (ans) {
+      return requestPremiumCandidate(question, optionTexts, text, searchContext, task).then(function (ans) {
         lastAnswerViaPremium = true;
         return ans;
       }, function (err) {
@@ -2833,7 +4078,7 @@
           return premiumFallback(new Error('all models failed'));
         }
         attempted++;
-        return requestProviderCandidate(cand, question, optionTexts, text, Math.min(75000, remainingMs), searchContext).then(function (ans) {
+        return requestProviderCandidate(cand, question, optionTexts, text, Math.min(75000, remainingMs), searchContext, task).then(function (ans) {
           return ans;
         }).catch(function (err) {
           var now = Date.now();
@@ -2946,9 +4191,10 @@
   }
 
   // ----- Second-pass verification helpers -----
-  function verificationContextJS(issue) {
+  function verificationContextJS(issue, task) {
     var codes = String(issue || '').split(',').map(function (c) { return c.trim(); }).filter(Boolean);
     var has = function (c) { return codes.indexOf(c) >= 0; };
+    var kind = taskIsStructuredTask(task) ? task.kind : '';
     var parts = [
       'Independent verification pass: solve the question again from scratch from the page question and options. ' +
         'Do not assume any earlier answer was correct — re-read the question and EVERY option carefully, solve step by step, and compare every option with your result.',
@@ -2960,6 +4206,40 @@
     if (has('answers_count_mismatch') || has('multi_answer_missing')) parts.push('Check the question wording for the required number of correct options. If the question uses plural wording ("Які з ...", "Які твердження ...", "which of ... are ...") and asks which options satisfy a condition, re-check EVERY option and return ALL correct options, even if that is 2 or 3 options — do not choose only one "main" or "most typical" option; otherwise return the exact requested number.');
     if (has('solution_letter_mismatch')) parts.push('In an earlier attempt the solution concluded with a different option letter than the selected answer: make sure the final answer follows from the solution and carries the correct visible label.');
     if (has('solution_sign_mismatch')) parts.push('In an earlier attempt the sign of the numeric answer disagreed with the calculation: recompute the signs carefully and verify that the chosen option matches the computed value.');
+    if (kind) {
+      var expected = kind === 'fill' ? Number(task.blankCount) || 0
+        : kind === 'dropdown' ? (Number(task.blankCount) || (task.choices || []).length)
+          : kind === 'order' ? (task.items || []).length
+            : kind === 'match' ? (task.left || []).length
+              : kind === 'categorize' ? (task.items || []).length
+                : kind === 'tfgrid' ? (task.statements || []).length : 0;
+      if (kind === 'input') {
+        parts.push('This is a typed-answer task: return the final exact answer in the JSON field "text" only (no option index/letter fields).' + (task.numeric ? ' It is numeric: return one number in the expected format.' : ''));
+      } else if (kind === 'fill') {
+        parts.push('This is a fill-the-blanks task: return JSON "blanks" — an array with exactly ' + expected + ' exact answers in marker order [___1___]..[___' + expected + '___], one per blank, no skips.');
+      } else if (kind === 'dropdown') {
+        parts.push('This is a dropdown task: each blank has its OWN choice list. Return JSON "picks" — an array with exactly ' + expected + ' entries in blank order; every entry must be an exact choice from that blank\'s own list (or its 0-based index in that list).');
+      } else if (kind === 'order') {
+        parts.push('This is an ordering task: return JSON "order" — a full permutation of all ' + expected + ' 0-based item indexes in the correct final sequence; every index exactly once, no skips or inventing indexes.');
+      } else if (kind === 'match') {
+        parts.push('This is a matching task: return JSON "pairs" — an array of {"left":L,"right":R} with 0-based indexes covering EVERY one of the ' + expected + ' left items exactly once, each matched to a distinct right card; extra right cards stay unused.');
+      } else if (kind === 'categorize') {
+        parts.push('This is a categorize task: return JSON "assignments" — an array of {"item":I,"category":C} with 0-based indexes assigning EVERY one of the ' + expected + ' items to exactly one listed category; never skip an item or invent a category.');
+      } else if (kind === 'tfgrid') {
+        parts.push('This is a true/false grid: return JSON "tf" — an array of exactly ' + expected + ' booleans in statement order (true = Правда, false = Неправда).');
+      }
+    }
+    if (has('input_invalid')) parts.push('The typed answer in "text" was not a valid number for a numeric task: compute it carefully and return one numeric value.');
+    if (has('blanks_incomplete') || has('blanks_empty')) parts.push('The "blanks" array was missing entries or had empty entries: fill EVERY blank in order.');
+    if (has('blanks_extra')) parts.push('The "blanks" array had extra entries beyond the number of blanks: return exactly one answer per marker.');
+    if (has('picks_incomplete') || has('picks_invalid')) parts.push('Some dropdown picks were missing or not from that blank\'s own choice list: pick one exact choice for every blank from its own list.');
+    if (has('picks_extra')) parts.push('The "picks" array had extra entries beyond the number of blanks: return exactly one pick per blank.');
+    if (has('order_duplicate') || has('order_invalid')) parts.push('The "order" array was not a valid permutation of all item indexes: include each 0-based item index exactly once.');
+    if (has('order_incomplete') || has('order_extra')) parts.push('The "order" array did not contain exactly one entry per item: return all item indexes exactly once.');
+    if (has('match_invalid') || has('match_duplicate_left') || has('match_duplicate_right')) parts.push('The matching "pairs" repeated an index or used an invalid index: match each left item to a distinct right card.');
+    if (has('match_incomplete') || has('match_extra')) parts.push('The matching "pairs" did not pair every left item exactly once (right extras must not be paired as extra pairs): return exactly one pair per left item.');
+    if (has('categorize_invalid_item') || has('categorize_invalid_category') || has('categorize_duplicate_item') || has('categorize_incomplete') || has('categorize_extra')) parts.push('The "assignments" did not cover every item exactly once with valid listed categories: assign each item to one category.');
+    if (has('tf_invalid') || has('tf_incomplete') || has('tf_extra')) parts.push('The "tf" array had missing, invalid or extra entries: return exactly one boolean per statement in order.');
     if (!codes.length) parts.push('If two options look plausible, re-check the exact wording (NOT/EXCEPT/only/at least) and every calculation step.');
     return parts.join(' ');
   }
@@ -2985,11 +4265,27 @@
     var solveStartedMs = Date.now();
     lastAnswerViaPremium = false;
     hideBlockedNotice();
-    var options = extractOptions();
-    var question = extractQuestion(options);
+    var extracted = extractTask();
+    if (extracted && extracted.kind === 'unsupported') {
+      var unsupportedText = extracted.reason === 'loading'
+        ? 'Завдання ще завантажується. Спробуйте за мить.'
+        : extracted.reason === 'game'
+          ? 'Ігрові режими поки не підтримуються. Відкрийте звичайне завдання.'
+          : extracted.reason === 'board'
+            ? 'Режим дошки поки не підтримується. Відкрийте звичайне завдання.'
+            : 'Цей тип завдання поки не підтримується.';
+      if (!ghostHideToast()) showToast(unsupportedText, 4000, true);
+      return;
+    }
+    var options = extracted && extracted.options ? extracted.options : [];
+    var question = extracted && extracted.question ? extracted.question : '';
+    var task = extracted && extracted.task ? extracted.task : null;
     var selectedText = getSelectedText();
-    if (selectedText) question = selectedText;
-    if ((!question || question.length < 15) && !options.length) {
+    if (selectedText) {
+      question = selectedText;
+      if (task) task = null;
+    }
+    if ((!question || question.length < 15) && !options.length && !task) {
       if (!ghostHideToast()) showToast('Не знайдено питання на сторінці. Відкрийте тест або виділіть текст питання.', 4000, true);
       return;
     }
@@ -2999,23 +4295,25 @@
     setBusy(true);
 
     var optionTexts = options.map(function (o) { return o.text; });
-    var sig = answerSignature(question, optionTexts);
+    var sig = answerSignature(question, optionTexts, task);
     var cached = isBlockNoticeSnoozed() ? null : getCachedAnswer(sig);
     if (cached) {
       var cachedLetter = answerLetterOf(cached);
       var cachedText = cached.text ? normalize(cached.text) : '';
-      if (cachedLetter || cachedText) {
+      var cachedRows = Array.isArray(cached.rows) ? cached.rows : [];
+      if (cachedLetter || cachedText || cachedRows.length) {
         busy = false;
         setBusy(false);
         rememberAnswerText(cached, cachedLetter);
         showAnswerCard({
           letter: cachedLetter,
           text: cached.text || '',
+          rows: cachedRows,
           explanation: cached.explanation || '',
           verified: false,
           copyText: lastAnswerText
         });
-        markOption(options, cached);
+        if (!task && options.length) markOption(options, cached);
         return;
       }
     }
@@ -3023,25 +4321,25 @@
     // "Always verify" (Exa key + toggle): search before the single model call
     // so the answer already includes web context; failures silently skip search.
     var exaUsed = false;
-    var exaQuery = exaBuildQuery(question, optionTexts);
+    var exaQuery = exaBuildQuery(question, optionTexts, task);
     var promise = (exaKey() && exaAutoOn() && exaQuery)
       ? exaSearch(exaQuery).then(function (digest) {
           if (digest) {
             exaUsed = true;
-            return exaVerificationPrompt(digest);
+            return exaVerificationPrompt(digest, task);
           }
           return null;
         }).catch(function () { return null; })
       : Promise.resolve(null);
     promise = promise.then(function (searchContext) {
-      return solveViaProvider(question, optionTexts, page, searchContext).then(function (firstAns) {
+      return solveViaProvider(question, optionTexts, page, searchContext, task).then(function (firstAns) {
         var lvl = thinkingLevel();
         if (!needsSecondPassJS(firstAns, lvl)) return firstAns;
         var firstViaPremium = lastAnswerViaPremium;
         var secondContext = (searchContext ? String(searchContext) + '\n\n' : '') +
-          verificationContextJS(firstAns && firstAns.issue ? firstAns.issue : '');
+          verificationContextJS(firstAns && firstAns.issue ? firstAns.issue : '', task);
         lastAnswerViaPremium = false;
-        return solveViaProvider(question, optionTexts, page, secondContext).then(function (secondAns) {
+        return solveViaProvider(question, optionTexts, page, secondContext, task).then(function (secondAns) {
           var secondUsable = secondAns && (answerLetterOf(secondAns) || secondAns.text);
           if (!secondUsable) {
             lastAnswerViaPremium = firstViaPremium;
@@ -3064,18 +4362,20 @@
       .then(function (ans) {
         var letter = answerLetterOf(ans);
         var text = ans && ans.text ? normalize(ans.text) : '';
-        if (letter || text) {
+        var rows = ans && Array.isArray(ans.rows) ? ans.rows : [];
+        if (letter || text || rows.length) {
           var ansConf = typeof ans.confidence === 'number' ? ans.confidence : 0;
           rememberAnswerText(ans, letter);
           showAnswerCard({
             letter: letter,
             text: text,
+            rows: rows,
             explanation: ans && ans.explanation ? ans.explanation : '',
             verified: exaUsed,
             copyText: lastAnswerText
           });
           if (!ans.issue && ansConf >= 0.7) setCachedAnswer(sig, ans);
-          markOption(options, ans);
+          if (!task && options.length) markOption(options, ans);
           statsAnswer('answer_success', {
             mode: 'IOS',
             durationMs: Date.now() - solveStartedMs,
@@ -3873,9 +5173,14 @@
       '#solver-answer-card.is-error .solver-answer-main{font:600 13.5px/1.36 -apple-system,"SF Pro Text",system-ui,sans-serif;color:var(--sv-card-main);text-align:left;-webkit-line-clamp:8;}' +
       '.solver-answer-body{margin-top:3px;font:600 12px/1.28 -apple-system,"SF Pro Text",system-ui,sans-serif;color:var(--sv-body);text-align:center;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}' +
       '.solver-answer-explain{margin-top:5px;font:400 10.5px/1.38 -apple-system,"SF Pro Text",system-ui,sans-serif;color:var(--sv-muted);text-align:left;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;}' +
+      '#solver-answer-card.is-rows{max-width:min(312px,calc(100vw - 22px));}' +
+      '.solver-answer-rows{margin-top:4px;display:flex;flex-direction:column;gap:4px;text-align:left;}' +
+      '.solver-answer-row{display:flex;align-items:baseline;gap:5px;font:600 12.5px/1.32 -apple-system,"SF Pro Text",system-ui,sans-serif;color:var(--sv-card-main);overflow-wrap:anywhere;word-break:break-word;}' +
+      '.solver-answer-row-label{flex:0 0 auto;min-width:14px;font-weight:800;color:var(--sv-accent);}' +
+      '.solver-answer-row-text{flex:1 1 auto;min-width:0;}' +
       '.solver-answer-verify{margin-top:7px;padding:5px 8px;border-radius:9px;border:1px solid rgba(75,211,162,.42);background:rgba(16,44,36,.72);color:#4BD3A2;font:600 11px/1.24 -apple-system,"SF Pro Text",system-ui,sans-serif;text-align:center;}' +
       '[data-solver-glass="1"] #solver-answer-card .solver-card-brand{color:var(--sv-glass-brand);text-shadow:0 1px 5px rgba(0,0,0,.35);}' +
-      '[data-solver-glass="1"] #solver-answer-card .solver-answer-main,[data-solver-glass="1"] #solver-answer-card .solver-answer-body,[data-solver-glass="1"] #solver-answer-card .solver-answer-explain{text-shadow:0 1px 6px rgba(0,0,0,.36);}' +
+      '[data-solver-glass="1"] #solver-answer-card .solver-answer-main,[data-solver-glass="1"] #solver-answer-card .solver-answer-body,[data-solver-glass="1"] #solver-answer-card .solver-answer-explain,[data-solver-glass="1"] #solver-answer-card .solver-answer-rows{text-shadow:0 1px 6px rgba(0,0,0,.36);}' +
       '[data-solver-glass="1"] #solver-answer-card .solver-answer-body{color:#EFEFF2;}' +
       '[data-solver-glass="1"] #solver-answer-card .solver-answer-explain{color:#D8D8DE;}' +
       '[data-solver-glass="1"] #solver-answer-card .solver-card-act{background:rgba(255,255,255,.16);border-color:rgba(255,255,255,.42);color:#fff;box-shadow:inset 0 1px 1px rgba(255,255,255,.30);}' +
