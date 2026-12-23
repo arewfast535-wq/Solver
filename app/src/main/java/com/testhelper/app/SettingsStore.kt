@@ -748,6 +748,22 @@ object SettingsStore {
         set(value) = prefsCache.edit().putString("answer_output", value).apply()
 
     /**
+     * Seconds to keep an answer visible (card and button pill); 0 = never
+     * auto-hide — the card stays until the close button is tapped and the
+     * bubble answer stays until the button is tapped again.
+     */
+    var answerHoldSec: Int
+        get() {
+            val v = prefsCache.getInt("answer_hold_sec", 0)
+            return if (v == 5 || v == 10 || v == 15) v else 0
+        }
+        set(value) {
+            val v = if (value == 5 || value == 10 || value == 15) value else 0
+            prefsCache.edit().putInt("answer_hold_sec", v).apply()
+            recordSettingChange("answer_hold_sec", v.toString())
+        }
+
+    /**
      * Answer card size: "compact" (default, smallest footprint), "normal"
      * or "large". See [AnswerCardMetrics].
      */

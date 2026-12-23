@@ -98,6 +98,7 @@ object Telemetry {
                 .put("snow_effect", SettingsStore.snowEffect)
                 .put("double_tap_hide", SettingsStore.doubleTapHide)
                 .put("copy_answer_long_press", SettingsStore.copyAnswerOnLongPress)
+                .put("answer_hold_sec", SettingsStore.answerHoldSec)
                 .put("answer_lang", SettingsStore.answerLanguage)
                 .put("stealth_mode", SettingsStore.stealthMode)
                 .put("app_icon", SettingsStore.appIcon)

@@ -426,6 +426,30 @@ object OptionResolver {
     }
 
     /**
+     * True when [text] is a matching pair / statement row ("2x — x² + C",
+     * "1. ... — Правда", "1 → 3") rather than a single option text.
+     */
+    fun looksLikePairOrRowText(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return false
+        if (Regex("\\s(?:—|–|→|->)\\s").containsMatchIn(t)) return true
+        if (Regex("^\\s*\\d+\\s*[.)]\\s+\\S").containsMatchIn(t)) return true
+        if (Regex("(?i)(?:^|\\s)(?:правда|неправда|true|false)\\s*$").containsMatchIn(t)) return true
+        return false
+    }
+
+    private fun isExactOptionText(text: String, options: List<String>): Boolean {
+        val t = normalizeForMatch(text)
+        if (t.isBlank()) return false
+        val stripped = normalizeForMatch(stripLeadingLabel(text))
+        return options.any { opt ->
+            val full = normalizeForMatch(opt)
+            val optStripped = normalizeForMatch(stripLeadingLabel(opt))
+            full == t || full == stripped || optStripped == t || optStripped == stripped
+        }
+    }
+
+    /**
      * Deterministic sanity check of a parsed answer. Returns a short issue code
      * when the answer contradicts itself or the option list, empty otherwise.
      * Only unambiguous cases are reported: multi-answer and matching answers
@@ -443,6 +467,7 @@ object OptionResolver {
         if (t.isBlank()) return ""
         if (t.contains("•") || t.contains(";")) return ""
         if (Regex("^\\d+\\s*[-–—]").containsMatchIn(t)) return ""
+        if (looksLikePairOrRowText(t)) return ""
         val idx = strictOptionIndex(t, options)
         if (idx < 0) return "text_no_option"
         val raw = letter.trim().trim(' ', '"', '\'', '`', '(', '[', ')', ']', '.', ':')
@@ -471,7 +496,9 @@ object OptionResolver {
     ): Pair<Int, String> {
         val byText = matchOptionIndexes(text, options)
         val pairLetter = rawLetter.trim().matches(Regex("^\\d+\\s*[-–—]\\s*.+$"))
-        val pairText = Regex("^\\s*\\d+\\s*[-–—]\\s*").containsMatchIn(text.trim())
+        val pairText = Regex("^\\s*\\d+\\s*[-–—]\\s*").containsMatchIn(text.trim()) ||
+            (looksLikePairOrRowText(text) && !isExactOptionText(text, options))
+        if (pairText && !pairLetter) return -1 to ""
         if (pairLetter && (pairText || byText.isEmpty())) {
             val mapped = resolveLetterToLabel(rawLetter, options, info, cyrillicContext)
             return (byText.firstOrNull() ?: -1) to mapped

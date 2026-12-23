@@ -165,6 +165,7 @@ private fun HelperScreen() {
     var bubbleAlpha by remember { mutableStateOf(SettingsStore.bubbleAlpha) }
     var answerOutput by remember { mutableStateOf(SettingsStore.answerOutput) }
     var answerCardSize by remember { mutableStateOf(SettingsStore.answerCardSize) }
+    var answerHoldSec by remember { mutableStateOf(SettingsStore.answerHoldSec) }
     var doubleTapHide by remember { mutableStateOf(SettingsStore.doubleTapHide) }
     var copyAnswerOnLongPress by remember { mutableStateOf(SettingsStore.copyAnswerOnLongPress) }
 
@@ -695,6 +696,11 @@ private fun HelperScreen() {
                                     onAnswerCardSize = {
                                         answerCardSize = it
                                         SettingsStore.answerCardSize = it
+                                    },
+                                    answerHoldSec = answerHoldSec,
+                                    onAnswerHoldSec = {
+                                        answerHoldSec = it
+                                        SettingsStore.answerHoldSec = it
                                     },
                                     showExplanation = showExplanation,
                                     onShowExplanation = {

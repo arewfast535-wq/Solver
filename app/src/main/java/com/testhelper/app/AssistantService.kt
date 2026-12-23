@@ -63,7 +63,6 @@ class AssistantService : Service() {
         const val EXTRA_BUBBLE_SIZE = "bubble_size"
         const val EXTRA_BUBBLE_ALPHA = "bubble_alpha"
         const val EXTRA_STEALTH = "stealth"
-        const val ANSWER_AUTO_HIDE_MS = 10_000L
 
         @Volatile
         var isRunning: Boolean = false
@@ -513,6 +512,11 @@ class AssistantService : Service() {
         bubbleResizeAnimator = anim
     }
 
+    private fun answerHoldMs(): Long {
+        val sec = SettingsStore.answerHoldSec
+        return if (sec <= 0) 0L else sec * 1000L
+    }
+
     private fun showAnswerInBubble(text: String) {
         val bv = bubbleView ?: return
         removeAnswerCard(animated = true)
@@ -528,9 +532,13 @@ class AssistantService : Service() {
         val targetH = dp(effectiveBubbleSizeDp().coerceAtLeast(44).toFloat())
         animateBubbleResize(targetW, targetH)
         answerBubbleJob?.cancel()
-        answerBubbleJob = scope.launch {
-            delay(ANSWER_AUTO_HIDE_MS)
-            revertBubbleAnswer()
+        answerBubbleJob = null
+        val holdMs = answerHoldMs()
+        if (holdMs > 0) {
+            answerBubbleJob = scope.launch {
+                delay(holdMs)
+                revertBubbleAnswer()
+            }
         }
     }
 
@@ -1097,25 +1105,40 @@ class AssistantService : Service() {
 
     // ---------- answer card overlay ----------
 
+    private fun looksLikePairOrRow(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return false
+        if (Regex("\\s(?:—|–|→|->)\\s").containsMatchIn(t)) return true
+        if (Regex("^\\s*\\d+\\s*[.)]\\s+\\S").containsMatchIn(t)) return true
+        if (Regex("(?i)(?:^|\\s)(?:правда|неправда|true|false)\\s*$").containsMatchIn(t)) return true
+        return false
+    }
+
     private fun showResultCard(
         result: AnalysisResult,
         verified: Boolean = false
     ) {
+        val looksLikeRows = result.answers.size > 1 && result.answers.any {
+            looksLikePairOrRow(it.text)
+        }
         val answerText = if (result.answers.isEmpty()) {
             "Питання на екрані не знайдено"
         } else {
-            val isPairs = result.answers.size > 1 && result.answers.any {
-                it.text.contains("—") || it.text.contains("–")
-            }
-            result.answers.joinToString(if (isPairs) "\n" else " • ") { it.text }
+            result.answers.joinToString(if (looksLikeRows) "\n" else " • ") { it.text }
         }
         if (result.answers.isNotEmpty() && answerText.isNotBlank()) {
             lastAnswerText = answerText
         }
+        val looksLikeTf = result.answers.isNotEmpty() && result.answers.all { a ->
+            val t = a.text.trim().trim('✓', '✕', '✔', '✖', '•', '-', '—', '–', ' ').lowercase()
+            t == "правда" || t == "неправда" || t == "так" || t == "ні" || t == "true" || t == "false"
+        }
         // Short answers (including several correct options / matching pairs /
         // several typed blanks) can be shown right inside the bubble.
         if (SettingsStore.answerOutput == "button" &&
-            result.answers.isNotEmpty()
+            result.answers.isNotEmpty() &&
+            !looksLikeRows &&
+            !looksLikeTf
         ) {
             val allHaveLetters = result.answers.all { it.letter.isNotBlank() }
             // Without visible labels (vseosvita-style radio rows) the letter is
@@ -1139,8 +1162,11 @@ class AssistantService : Service() {
         }
         removeAnswerCard(animated = false)
         val explanation = if (SettingsStore.showExplanation) result.explanation else ""
+        // Pair/statement rows on an unlabeled page must be shown as full text
+        // lines, not as big invented letters.
         val hasLetters = result.answers.isNotEmpty() &&
-            result.answers.all { it.letter.isNotBlank() }
+            result.answers.all { it.letter.isNotBlank() } &&
+            !(looksLikeRows && !result.labelsVisible)
         // Auto format: the letter is primary; when the page has no visible
         // labels the letter is only a position, so option text is shown below.
         // Typed / open answers quietly fall back to the text answer.
@@ -1155,7 +1181,7 @@ class AssistantService : Service() {
             answer = answerText,
             body = secondaryText,
             detail = explanation,
-            autoDismissMs = ANSWER_AUTO_HIDE_MS,
+            autoDismissMs = answerHoldMs(),
             boxes = result.answers.mapNotNull { it.box },
             questionBox = result.questionBox,
             letterText = letterText,
@@ -1168,7 +1194,7 @@ class AssistantService : Service() {
             title = "Помічник",
             answer = message,
             body = "",
-            autoDismissMs = 9_000L,
+            autoDismissMs = answerHoldMs(),
             isError = true
         )
     }
@@ -1297,7 +1323,7 @@ class AssistantService : Service() {
             setLineSpacing(0f, 1.12f)
             gravity = if (hasLetter) Gravity.CENTER else Gravity.START
             setPadding(0, pd(m.headerGapDp + 1f), 0, 0)
-            maxLines = if (hasLetter) 3 else 6
+            maxLines = if (hasLetter) 3 else 10
             ellipsize = android.text.TextUtils.TruncateAt.END
             includeFontPadding = false
         }
@@ -1578,9 +1604,12 @@ class AssistantService : Service() {
             .start()
 
         answerJob?.cancel()
-        answerJob = scope.launch {
-            delay(autoDismissMs)
-            removeAnswerCard(animated = true)
+        answerJob = null
+        if (autoDismissMs > 0) {
+            answerJob = scope.launch {
+                delay(autoDismissMs)
+                removeAnswerCard(animated = true)
+            }
         }
     }
 

@@ -579,4 +579,63 @@ class OptionResolverTest {
         assertEquals("В чіпси, купюра, таксист", r.answers[0].text)
         assertEquals("", r.answerIssue)
     }
+
+    @Test
+    fun parseResultKeepsMatchingPairsWithoutInventedLetters() {
+        val raw = """
+            {"solution":"2x → x² + C, cos x → sin x + C, 1/x → ln x + C, e^x → e^x + C",
+             "question":"Установіть відповідність між функцією та її первісною.",
+             "options":["2x","cos x","1/x, x > 0","e^x","sin x + C","x² + C","e^x + C","ln x + C"],
+             "answers":[
+               {"text":"2x — x² + C","letter":"Е"},
+               {"text":"cos x — sin x + C","letter":"Д"},
+               {"text":"1/x, x > 0 — ln x + C","letter":"В"},
+               {"text":"e^x — e^x + C","letter":"Є"}
+             ],"confidence":0.9}
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertEquals(4, r.answers.size)
+        assertEquals(
+            listOf("2x — x² + C", "cos x — sin x + C", "1/x, x > 0 — ln x + C", "e^x — e^x + C"),
+            r.answers.map { it.text }
+        )
+        assertTrue(r.answers.all { it.letter.isEmpty() })
+        assertEquals("", r.answerIssue)
+    }
+
+    @Test
+    fun parseResultKeepsTrueFalseRowsWithStatementText() {
+        val raw = """
+            {"solution":"1 — так, 2 — так, 3 — так, 4 — ні",
+             "question":"Позначте правдиві твердження про первісну та визначений інтеграл.",
+             "options":["Якщо F′(x) = f(x), то F(x) + 7 також є первісною функції f(x).","Похідна функції x³ дорівнює 3x².","Якщо f(x) ≥ 0 на [a; b], то площа під графіком y = f(x) дорівнює ∫ від a до b f(x) dx.","Визначений інтеграл функції, що є від’ємною на всьому відрізку, обов’язково додатний."],
+             "answers":[
+               {"text":"1. F(x) + 7 — Правда","letter":""},
+               {"text":"2. Похідна x³ — Правда","letter":""},
+               {"text":"3. Площа під графіком — Правда","letter":""},
+               {"text":"4. Від’ємна функція — Неправда","letter":""}
+             ],"confidence":0.9}
+        """.trimIndent()
+        val r = AiClient.parseResult(raw)
+        assertEquals(4, r.answers.size)
+        assertEquals("1. F(x) + 7 — Правда", r.answers[0].text)
+        assertTrue(r.answers.all { it.letter.isEmpty() })
+        assertEquals("", r.answerIssue)
+    }
+
+    @Test
+    fun resolveAnswerKeepsExactOptionWithDashAndSkipsPairText() {
+        val opts = listOf("А. Київ — столиця України", "Б. Львів — місто", "В. Одеса — порт")
+        val info = OptionResolver.inferOptionLabels(opts)
+        val (idx, label) = OptionResolver.resolveAnswer("Київ — столиця України", "А", opts, info, true)
+        assertEquals(0, idx)
+        assertEquals("А", label)
+
+        val cards = listOf("2x", "cos x", "1/x, x > 0", "e^x", "sin x + C", "x² + C", "e^x + C", "ln x + C")
+        val cardInfo = OptionResolver.inferOptionLabels(cards)
+        val (pairIdx, pairLabel) = OptionResolver.resolveAnswer("2x — x² + C", "Е", cards, cardInfo, true)
+        assertEquals(-1, pairIdx)
+        assertEquals("", pairLabel)
+        assertEquals("", OptionResolver.consistencyIssue("2x — x² + C", "Е", cards, cardInfo))
+    }
 }

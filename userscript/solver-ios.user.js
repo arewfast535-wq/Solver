@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.12.0
+// @version      0.12.1
 // @description  Плаваюча кнопка та картка відповіді на сторінці тесту: читає питання і варіанти зі сторінки та показує правильну відповідь. Працює на вашому API-ключі.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -27,7 +27,7 @@
   var SOLVER_TOKEN = '';
   // Має збігатися з @version у шапці: сервер показує цю версію в адмінці й
   // може заблокувати старі скрипти, вимагаючи перевстановити актуальний.
-  var SCRIPT_VERSION = '0.12.0';
+  var SCRIPT_VERSION = '0.12.1';
 
   // Anonymous usage statistics (same dashboard as Android): a random install
   // id kept in localStorage, install/daily-open pings. No question contents
@@ -1427,7 +1427,7 @@
   }
 
   function showErrorCard(message, ms) {
-    showAnswerCard({ isError: true, message: message, autoHideMs: ms == null ? 9000 : ms });
+    showAnswerCard({ isError: true, message: message, autoHideMs: ms == null ? autoRevertMs() : ms });
   }
 
   function rememberAnswerText(ans, letter) {
@@ -1462,13 +1462,13 @@
     return letter;
   }
   function autoRevertMs() {
-    var v = 10;
+    var v = 0;
     try {
-      var stored = parseFloat(localStorage.getItem('solver_auto_hide') || '10');
+      var stored = parseFloat(localStorage.getItem('solver_auto_hide') || '0');
       if (!isNaN(stored)) v = stored;
     } catch (e) {}
-    if (v <= 0) return 0;
-    return Math.max(5, Math.min(120, v)) * 1000;
+    if (v === 5 || v === 10 || v === 15) return v * 1000;
+    return 0;
   }
 
   var markedEls = [];
@@ -4823,12 +4823,12 @@
             optionsCount: optionTexts.length
           });
         } else {
-          showErrorCard('Модель не дала відповідь. Спробуйте ще раз або виберіть іншу модель.', 9000);
+          showErrorCard('Модель не дала відповідь. Спробуйте ще раз або виберіть іншу модель.');
         }
       })
       .catch(function (e) {
         var errText = providerErrorMessage(e, selectedProvider());
-        showErrorCard(errText, 9000);
+        showErrorCard(errText);
         statsAnswer('answer_error', {
           mode: 'IOS',
           durationMs: Date.now() - solveStartedMs,
@@ -4897,7 +4897,7 @@
     var badge = panel.querySelector('#solver-summary-badge');
     var box = panel.querySelector('#solver-summary');
     var ah = autoRevertMs();
-    var ahLabel = ah > 0 ? (Math.round(ah / 1000) + ' с') : 'не ховається';
+    var ahLabel = ah > 0 ? (Math.round(ah / 1000) + ' с') : 'назавжди';
     var parts = [ahLabel, thinkingLabel(thinkingLevel()), glassOn() ? 'Скло' : 'Щільно'];
     if (ghostOn()) parts.push('Ghost');
     if (title) title.textContent = providerDisplayName(prov) + (cfg.model ? ' · ' + cfg.model : '');
@@ -5985,12 +5985,12 @@
         '</div>' +
         '<div class="solver-mini">Автоприховування</div>' +
         '<div class="solver-seg">' +
-          '<button type="button" data-autohide="0" class="solver-seg-btn">Не ховати</button>' +
+          '<button type="button" data-autohide="5" class="solver-seg-btn">5 с</button>' +
           '<button type="button" data-autohide="10" class="solver-seg-btn">10 с</button>' +
-          '<button type="button" data-autohide="25" class="solver-seg-btn">25 с</button>' +
-          '<button type="button" data-autohide="60" class="solver-seg-btn">60 с</button>' +
+          '<button type="button" data-autohide="15" class="solver-seg-btn">15 с</button>' +
+          '<button type="button" data-autohide="0" class="solver-seg-btn">Назавжди</button>' +
         '</div>' +
-        '<div class="solver-note" id="solver-autohide-hint">Відповідь зникне сама — її можна показати знову тапом.</div>' +
+        '<div class="solver-note" id="solver-autohide-hint">Відповідь не зникає сама — закрийте її хрестиком. Можна вибрати автоприховування через 5, 10 або 15 с.</div>' +
         '<div class="solver-card" style="margin-top:6px">' +
           '<button type="button" data-behavior="explain" class="solver-toggle-row"><span class="solver-row-txt"><span class="solver-row-title">Коротке пояснення</span><span class="solver-row-sub">Показувати пояснення під відповіддю</span></span><span class="solver-switch"><span class="solver-switch-knob"></span></span></button>' +
         '</div>' +

@@ -57,6 +57,8 @@ internal fun SettingsScreen(
     onAnswerOutput: (String) -> Unit,
     answerCardSize: String,
     onAnswerCardSize: (String) -> Unit,
+    answerHoldSec: Int,
+    onAnswerHoldSec: (Int) -> Unit,
     showExplanation: Boolean,
     onShowExplanation: (Boolean) -> Unit,
     vibration: Boolean,
@@ -178,6 +180,21 @@ internal fun SettingsScreen(
                         color = p.muted
                     )
                 }
+            }
+            HorizontalDivider(color = p.stroke)
+            SettingOptionGroup("Час показу") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ChoiceChip("5 с", answerHoldSec == 5) { onAnswerHoldSec(5) }
+                    ChoiceChip("10 с", answerHoldSec == 10) { onAnswerHoldSec(10) }
+                    ChoiceChip("15 с", answerHoldSec == 15) { onAnswerHoldSec(15) }
+                    ChoiceChip("Назавжди", answerHoldSec == 0) { onAnswerHoldSec(0) }
+                }
+                Text(
+                    "Назавжди — відповідь не зникає сама: картку закриває хрестик, а відповідь у кнопці — повторний натиск на кнопку.",
+                    fontSize = 11.5.sp,
+                    lineHeight = 15.sp,
+                    color = p.muted
+                )
             }
         }
 
