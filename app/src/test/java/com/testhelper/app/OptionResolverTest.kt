@@ -618,9 +618,30 @@ class OptionResolverTest {
         """.trimIndent()
         val r = AiClient.parseResult(raw)
         assertEquals(4, r.answers.size)
-        assertEquals("1. F(x) + 7 — Правда", r.answers[0].text)
+        assertEquals(listOf("1. Правда", "2. Правда", "3. Правда", "4. Неправда"), r.answers.map { it.text })
         assertTrue(r.answers.all { it.letter.isEmpty() })
         assertEquals("", r.answerIssue)
+    }
+
+    @Test
+    fun parseResultShortensTrueFalseAnswersToWordsOnly() {
+        val bare = """
+            {"question":"Позначте правдиві твердження","options":["Твердження 1","Твердження 2","Твердження 3","Твердження 4"],
+             "answers":[{"text":"Правда","letter":""},{"text":"Правда","letter":""},{"text":"Неправда","letter":""},{"text":"Правда","letter":""}],
+             "confidence":0.9}
+        """.trimIndent()
+        val r1 = AiClient.parseResult(bare)
+        assertEquals(listOf("1. Правда", "2. Правда", "3. Неправда", "4. Правда"), r1.answers.map { it.text })
+        assertTrue(r1.answers.all { it.letter.isEmpty() })
+
+        val inLetter = """
+            {"question":"Позначте правдиві твердження","options":["Твердження 1","Твердження 2"],
+             "answers":[{"text":"1. Твердження 1","letter":"Правда"},{"text":"2. Твердження 2","letter":"Неправда"}],
+             "confidence":0.9}
+        """.trimIndent()
+        val r2 = AiClient.parseResult(inLetter)
+        assertEquals(listOf("1. Правда", "2. Неправда"), r2.answers.map { it.text })
+        assertTrue(r2.answers.all { it.letter.isEmpty() })
     }
 
     @Test

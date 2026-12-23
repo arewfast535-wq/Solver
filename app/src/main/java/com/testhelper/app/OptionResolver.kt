@@ -434,8 +434,32 @@ object OptionResolver {
         if (t.isEmpty()) return false
         if (Regex("\\s(?:—|–|→|->)\\s").containsMatchIn(t)) return true
         if (Regex("^\\s*\\d+\\s*[.)]\\s+\\S").containsMatchIn(t)) return true
-        if (Regex("(?i)(?:^|\\s)(?:правда|неправда|true|false)\\s*$").containsMatchIn(t)) return true
+        if (Regex("(?iu)(?:^|\\s)(?:правда|неправда|true|false)\\s*$").containsMatchIn(t)) return true
         return false
+    }
+
+    /** Returns "Правда"/"Неправда" when [text] is a true/false answer row, else "". */
+    fun tfAnswerWord(text: String): String {
+        val t = text.trim()
+        if (t.isEmpty()) return ""
+        fun norm(w: String): String = when (w.lowercase()) {
+            "правда", "true" -> "Правда"
+            "неправда", "false" -> "Неправда"
+            else -> ""
+        }
+        val lead = Regex("(?iu)^(правда|неправда|true|false)\\s*(?:[—–\\-:.]|$)").find(t)
+        if (lead != null) return norm(lead.groupValues[1])
+        val tail = Regex("(?iu)(?:^|[\\s—–\\-:•])(правда|неправда|true|false)\\s*[.!]?\\s*$").find(t)
+        if (tail != null) return norm(tail.groupValues[1])
+        return ""
+    }
+
+    /** Short true/false row: keeps the leading item number when present ("1. Правда"). */
+    fun shortTfAnswerText(text: String): String {
+        val word = tfAnswerWord(text)
+        if (word.isEmpty()) return text
+        val num = Regex("^\\s*(\\d{1,2})\\s*[.)\\-–—:]\\s*").find(text.trim())?.groupValues?.get(1)
+        return if (num != null) "$num. $word" else word
     }
 
     private fun isExactOptionText(text: String, options: List<String>): Boolean {

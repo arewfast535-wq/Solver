@@ -1110,7 +1110,7 @@ class AssistantService : Service() {
         if (t.isEmpty()) return false
         if (Regex("\\s(?:—|–|→|->)\\s").containsMatchIn(t)) return true
         if (Regex("^\\s*\\d+\\s*[.)]\\s+\\S").containsMatchIn(t)) return true
-        if (Regex("(?i)(?:^|\\s)(?:правда|неправда|true|false)\\s*$").containsMatchIn(t)) return true
+        if (Regex("(?iu)(?:^|\\s)(?:правда|неправда|true|false)\\s*$").containsMatchIn(t)) return true
         return false
     }
 

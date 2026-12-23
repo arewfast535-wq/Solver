@@ -144,7 +144,7 @@ object AiClient {
             append("STEP 3 — Final answer fields. In a multiple-choice test there is always at least one correct option: never return empty answers or \"none of the options is correct\" — choose the best supported option(s) according to the rules. If ONE option is correct: exactly one answers entry. If SEVERAL options are correct (multiple-select / \"кілька правильних відповідей\" / \"оберіть усі\" / plural \"Які з ...\" when several options satisfy it): a separate answers entry for EACH correct option, in option order; never pack several answers into one entry. In a math equation \"усі корені\"/\"all roots\" means solve fully and pick the ONE option that lists all roots (e.g. \"7; −7\"); do NOT return separate options \"7\" and \"−7\" as multi-select. ")
             append("text copies the correct option text EXACTLY as shown, including its visible label if the option shows one (e.g. \"2) 4\" or \"Б. Київ\"; for typed answers — the typed value). letter is the option label EXACTLY as shown: digits if options are numbered (\"1\", \"2\", \"3\"...), Cyrillic А, Б, В, Г, Д for Ukrainian letter labels (third option is \"В\", not Latin \"B\"), Latin A, B, C, D only for Latin labels; if there are no visible labels, use order letters. NEVER put the option value instead of its label in letter (if option \"2) 5\" is correct, letter is \"2\", text is \"2) 5\"; if options are unlabeled numbers \"5\", \"7\", \"9\" and 7 is correct, text is \"7\" and letter is the order letter). For typed answers letter is empty and input=true, with the box around the input field; several blanks = several entries. ")
             append("For matching/connection tasks: if the items have visible labels (left 1, 2, 3... and right А, Б, В... or A, B, C...), return ONE answers entry PER PAIR: text like \"1 — В. Листя\" (left label — right label + right text), letter like \"1-В\", box around the RIGHT-side element of that pair. If the cards have NO visible labels (two columns of plain cards, e.g. \"2x\" and \"x² + C\"), return ONE answers entry PER PAIR in left-column order: text \"<left item text> — <right item text>\" (copy both texts exactly, separated by \" — \"), letter empty, box around the RIGHT-side card of that pair. Never invent letters for unlabeled cards. ")
-            append("For true/false tasks with several statements (Правда/Неправда, Так/Ні, True/False): return ONE answers entry PER STATEMENT in order: text \"1. <short recognizable part of the statement> — Правда\" or \"2. <short recognizable part of the statement> — Неправда\" (use the words Правда/Неправда), letter empty, box around the Правда or Неправда button that must be chosen for that statement. Never return just \"Правда\" or \"Неправда\" without the statement text. ")
+            append("For true/false tasks with several statements (Правда/Неправда, Так/Ні, True/False): return ONE answers entry PER STATEMENT in order: text \"1. Правда\" or \"2. Неправда\" (ONLY the statement number and the word Правда/Неправда — do NOT repeat the statement text), letter empty, box around the Правда or Неправда button that must be chosen for that statement. ")
             append("For ordering tasks: return ONE answers entry PER POSITION in the correct order: text \"1. <item text>\", \"2. <item text>\"... letter empty. For fill-the-blanks tasks: return ONE answers entry PER BLANK in order: text \"1. <value>\", \"2. <value>\"... letter empty, box around that blank. For categorize/classify tasks: return ONE answers entry PER ITEM: text \"<item text> — <category>\" (exact visible texts), letter empty, box around the item. ")
             append("Coordinates x,y,w,h (both question_box and answers) are normalized 0..1000 relative to the WHOLE screenshot including status/browser bars; x,y is the top-left corner. Make each box hug its element tightly: include the radio circle/checkbox and the full text; for option cards enclose the whole card, for plain text lines only that line. Boxes must not overlap neighbouring options. question_box tightly around the question text/prompt only (not the options); omit it or use zeros if no visible question. Verify every box against the image position before answering. ")
             append("explanation: at most 25 words, in $langName, simple and clear; state only facts you are sure about and never invent details. confidence: honest 0..1 after verification. ")
@@ -1260,8 +1260,14 @@ object AiClient {
         )
 
         fun rawAnswerFromObject(item: JSONObject): RawAnswer? {
-            val text = textOfItem(item)
-            val letter = lettersOf(item)
+            var text = textOfItem(item)
+            var letter = lettersOf(item)
+            val tfWord = OptionResolver.tfAnswerWord(letter)
+            if (tfWord.isNotEmpty() && OptionResolver.tfAnswerWord(text).isEmpty()) {
+                val num = Regex("^\\s*(\\d{1,2})\\s*[.)\\-–—:]\\s*").find(text.trim())?.groupValues?.get(1)
+                text = if (num != null) "$num. $tfWord" else tfWord
+                letter = ""
+            }
             val indexes = indexesOf(item)
             val isInput = item.optBoolean("input", false) || item.optBoolean("is_input", false)
             if (text.isBlank() && letter.isBlank() && indexes.isEmpty()) return null
@@ -1330,7 +1336,9 @@ object AiClient {
                     minArea > 0 && inter.toFloat() / minArea.toFloat() > 0.7f
                 }
             }
-            val exactDuplicate = a.box == null && dedupedRaw.any { existing ->
+            val isTfAnswer = OptionResolver.tfAnswerWord(a.text).isNotEmpty() ||
+                OptionResolver.tfAnswerWord(a.letter).isNotEmpty()
+            val exactDuplicate = !isTfAnswer && a.box == null && dedupedRaw.any { existing ->
                 existing.box == null && existing.text == a.text &&
                     existing.letter == a.letter && existing.indexes == a.indexes &&
                     existing.isInput == a.isInput
@@ -1559,8 +1567,23 @@ object AiClient {
             }
         }
 
-        val dedupedAnswers = adjustedAnswers.distinctBy {
-            listOf(it.text, it.letter, it.isInput.toString())
+        val tfList = adjustedAnswers.size >= 2 && adjustedAnswers.all {
+            OptionResolver.tfAnswerWord(it.text).isNotEmpty()
+        }
+        val normalizedAnswers = if (tfList) {
+            adjustedAnswers.mapIndexed { i, a ->
+                val word = OptionResolver.tfAnswerWord(a.text)
+                val short = OptionResolver.shortTfAnswerText(a.text)
+                val numbered = if (Regex("^\\s*\\d{1,2}\\s*[.)\\-–—:]").containsMatchIn(short)) short else "${i + 1}. $word"
+                a.copy(text = numbered, letter = "")
+            }
+        } else adjustedAnswers
+        val dedupedAnswers = if (tfList) {
+            normalizedAnswers
+        } else {
+            normalizedAnswers.distinctBy {
+                listOf(it.text, it.letter, it.isInput.toString())
+            }
         }
 
         val questionBox = parseBoxValue(obj.opt("question_box"))

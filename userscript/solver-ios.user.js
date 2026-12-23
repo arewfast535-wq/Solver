@@ -3819,7 +3819,7 @@
       out.tf = tStates.map(function (x) { return x === true; });
       out.rows = tStates.map(function (x, i) {
         var word = x === true ? 'Правда' : (x === false ? 'Неправда' : '—');
-        return { label: String(i + 1) + '.', text: word + ' — ' + (tStmts[i] || '') };
+        return { label: String(i + 1) + '.', text: word };
       });
       out.text = out.rows.map(function (r) { return r.label + ' ' + r.text; }).join('\n');
       out.issue = issues.join(',');
