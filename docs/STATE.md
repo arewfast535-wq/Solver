@@ -1,3 +1,13 @@
+## 2026-12-23 — Повний реліз 2.2.1 (16) + iOS 0.12.1: воркери, `/admin`, GitHub
+
+- **Що (за командою власника «Деплой теперь»):**
+  - **Воркери:** задеплоєно `solver-stats` (`1f67818d-3e90-44c8-ab22-957cfec618d2`) і `solver-ios` (`a781c19d-1f8f-45f9-9453-88b0e4c06999`) через wrangler OAuth; код не змінювався з попереднього деплою.
+  - **iOS:** `main` запушено (`b4d57a0..a0ef604`), `raw.githubusercontent.com/.../solver-ios.user.js` віддає **0.12.1** (`@version` = `SCRIPT_VERSION`).
+  - **Android `/admin`:** реліз id 2, **2.2.1 (16)**, title «Solver 2.2.1 — точніші відповіді», notes — погоджений текст (час показу, точність, пари/правда-неправда, Exa, iOS-дизайн), `apkName=Solver.apk`, 2 380 459 байт, SHA-256 `8ae78fbb3d4988ecbcff13a0df5f66c2ee939b9d3152fdee1f0bb398f6654e57`, active, `showLater/showTelegram/telegramUrl/showBanner`, `presetName=Що нового`. Перший upload через `curl.exe -F` спотворив кирилицю в title/presetName (ANSI аргументи Windows) — виправлено через `/api/admin/release/update` з UTF-8 JSON-тілом; notes з файлу збереглися коректно.
+  - **GitHub:** release `v2.2.1` (id 494504868) з тим самим title/notes і ассетом `Solver.apk` (2 380 459 байт).
+- **Перевірено (живі ендпоїнти):** `/api/update?platform=android&vc=15&vn=2.2.0` → `hasUpdate:true`, `latestVersion:2.2.1`, `versionCode:16`, title коректний, `apkUrl` `/api/update/apk/2` віддає APK з SHA-256, що збігається з `dist/Solver.apk`; `vc=16&vn=2.2.1` → `hasUpdate:false`; `/api/config` android (16/2.2.1) та ios (0.12.1) → `blocked:false`; GitHub release `v2.2.1` має `Solver.apk` 2 380 459 байт і коректний UTF-8 body.
+- **Не робилось:** Telegram-пост (бот не має доступу до каналу; окремої команди не було).
+
 ## 2026-12-23 — Час показу відповіді (5/10/15/назавжди) і виправлення пар/правда-неправда на Naurok
 
 - **Що:**
