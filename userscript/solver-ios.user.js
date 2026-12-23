@@ -673,12 +673,11 @@
     for (var i = 0; i < nodes.length; i++) {
       var el = nodes[i];
       if (insideSolverUi(el) || !isVisible(el)) continue;
-      // Checkbox options are role="listitem" rows with jsaction inside the
-      // question card; only top-level cards are questions.
-      if (el.hasAttribute('jsaction')) continue;
+      // Checkbox options are nested role="listitem" rows inside the question
+      // card; only top-level cards are questions.
       if (el.parentElement && el.parentElement.closest('[role="listitem"]')) continue;
       // Section headers and image/video blocks have a heading but no control.
-      if (!el.querySelector('input:not([type="hidden"]), textarea, [role="radiogroup"], [role="checkbox"], [role="listbox"], table')) continue;
+      if (!el.querySelector('input:not([type="hidden"]), textarea, select, [role="radiogroup"], [role="checkbox"], [role="listbox"], table')) continue;
       out.push(el);
     }
     return out;
@@ -716,7 +715,10 @@
     var imgs = root.querySelectorAll('img');
     for (var i = 0; i < imgs.length; i++) {
       if (insideSolverUi(imgs[i]) || imgs[i].closest('label')) continue;
-      if (isVisible(imgs[i])) { parts.push('[зображення]'); break; }
+      if (isVisible(imgs[i])) {
+        if (parts.join(' ').indexOf('[зображення]') < 0) parts.push('[зображення]');
+        break;
+      }
     }
     return normalize(parts.join(' '));
   }
@@ -731,6 +733,8 @@
   function googleFormsGridTask(root, question) {
     var rows = [];
     var columns = [];
+    var qHeading = root.querySelector('[role="heading"]');
+    var qHeadingText = qHeading ? renderedTextFromClone(qHeading, { exclude: '.vnumgf' }) : '';
     var table = root.querySelector('table');
     if (table) {
       Array.prototype.forEach.call(table.querySelectorAll('thead th, [role="columnheader"]'), function (th) {
@@ -754,7 +758,7 @@
           if (!ctrl) continue;
           var label = ctrl.closest('label') || ctrl;
           if (insideSolverUi(label) || !isVisible(label)) continue;
-          var colText = columns[opts.length] ? columns[opts.length].text : '';
+          var colText = columns[ci - 1] ? columns[ci - 1].text : '';
           if (!colText) colText = normalize(ctrl.getAttribute('data-value') || '');
           if (!colText) colText = googleFormsOptionText(label, '');
           opts.push({ el: label, text: colText });
@@ -799,13 +803,14 @@
             labelled.split(/\s+/).forEach(function (id) {
               if (rowText) return;
               var ref = document.getElementById(id);
-              if (ref && !g.contains(ref)) {
+              if (ref && !g.contains(ref) && ref !== qHeading && !(ref.closest && ref.closest('.M4DNQ'))) {
                 var rt = renderedTextFromClone(ref, {});
-                if (rt) rowText = rt;
+                if (rt && rt !== qHeadingText) rowText = rt;
               }
             });
           }
           if (!rowText) rowText = normalize(g.getAttribute('aria-label') || '');
+          if (rowText && qHeadingText && rowText === qHeadingText) rowText = '';
           if (!rowText) {
             var firstAria = normalize(ctrls[0].getAttribute('aria-label') || '');
             if (firstAria && opts[0].text && firstAria.indexOf(opts[0].text) >= 0) {
@@ -835,14 +840,16 @@
     }
     var timeWrap = root.querySelector('.PfQ8Lb');
     var timeInput = root.querySelector('input[type="time"]');
-    if ((timeWrap && timeWrap.querySelector('input')) || timeInput) {
-      var qTime = question + '\n(Формат відповіді: час у форматі ГГ:ХХ, 24-годинний, наприклад 14:30)';
-      return { kind: 'input', question: qTime, options: [], noLetter: true, task: { kind: 'input', question: qTime, inputMode: 'numeric', placeholder: '', numeric: false } };
-    }
+    var hasTime = !!((timeWrap && timeWrap.querySelector('input')) || timeInput);
     var dateInput = root.querySelector('input[type="date"]');
     if (dateInput) {
-      var qDate = question + '\n(Формат відповіді: дата у форматі РРРР-ММ-ДД, наприклад 2026-05-17)';
+      var qDate = question + '\n(Формат відповіді: дата у форматі РРРР-ММ-ДД, наприклад 2026-05-17' +
+        (hasTime ? ', і час у форматі ГГ:ХХ, наприклад 2026-05-17 14:30' : '') + ')';
       return { kind: 'input', question: qDate, options: [], noLetter: true, task: { kind: 'input', question: qDate, inputMode: '', placeholder: '', numeric: false } };
+    }
+    if (hasTime) {
+      var qTime = question + '\n(Формат відповіді: час у форматі ГГ:ХХ, 24-годинний, наприклад 14:30)';
+      return { kind: 'input', question: qTime, options: [], noLetter: true, task: { kind: 'input', question: qTime, inputMode: 'numeric', placeholder: '', numeric: false } };
     }
     var grid = googleFormsGridTask(root, question);
     if (grid) return grid;
@@ -864,6 +871,23 @@
         };
       }
     }
+    var nativeSelect = root.querySelector('select');
+    if (nativeSelect) {
+      var sOpts = [];
+      Array.prototype.forEach.call(nativeSelect.querySelectorAll('option'), function (o) {
+        var val = o.getAttribute('value');
+        var t = normalize(o.textContent || '');
+        if (val === '' || !t) return;
+        if (sOpts.indexOf(t) < 0) sOpts.push(t);
+      });
+      if (sOpts.length) {
+        return {
+          kind: 'dropdown', question: question, options: [], noLetter: true, task: {
+            kind: 'dropdown', question: question, blankCount: 1, choices: [sOpts]
+          }
+        };
+      }
+    }
     var rg = root.querySelector('[role="radiogroup"]');
     if (rg) {
       var radios = rg.querySelectorAll('[role="radio"]');
@@ -878,13 +902,20 @@
         if (opts.length >= 2) {
           var qChoice = question;
           if (isScale) {
-            var caps = [];
+            var firstScaleLabel = rg.querySelector('label.T5pZmf') || opts[0].el;
+            var lowCap = '', highCap = '';
             Array.prototype.forEach.call(rg.querySelectorAll('.g4s2gf'), function (c) {
               var ct = renderedTextFromClone(c, {});
-              if (ct && caps.indexOf(ct) < 0) caps.push(ct);
+              if (!ct) return;
+              var before = firstScaleLabel && (c.compareDocumentPosition(firstScaleLabel) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+              if (before) { if (!lowCap) lowCap = ct; }
+              else if (!highCap) highCap = ct;
             });
-            if (caps.length) {
-              qChoice += '\n(Шкала: 1 — ' + caps[0] + (caps.length > 1 ? '; ' + opts.length + ' — ' + caps[caps.length - 1] : '') + ')';
+            if (lowCap || highCap) {
+              var scaleParts = [];
+              if (lowCap) scaleParts.push('1 — ' + lowCap);
+              if (highCap) scaleParts.push(opts.length + ' — ' + highCap);
+              qChoice += '\n(Шкала: ' + scaleParts.join('; ') + ')';
             }
           }
           return { kind: 'choice', question: qChoice, options: opts, task: null, noLetter: true };
@@ -3824,7 +3855,7 @@
         var gByRow = [];
         gArr.forEach(function (x, i) {
           var rIdx = x.row !== undefined ? parseInt(x.row, 10) : (x.r !== undefined ? parseInt(x.r, 10) : i);
-          var cVal = x.column !== undefined ? x.column : (x.col !== undefined ? x.col : (x.pick !== undefined ? x.pick : (x.value !== undefined ? x.value : x.answer)));
+          var cVal = x.column !== undefined ? x.column : (x.col !== undefined ? x.col : (x.pick !== undefined ? x.pick : (x.value !== undefined ? x.value : (x.answer !== undefined ? x.answer : x.index))));
           if (!isNaN(rIdx)) gByRow[rIdx] = cVal;
         });
         gArr = gByRow;

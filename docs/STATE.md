@@ -1,3 +1,19 @@
+## 2026-12-23 — Перевірка проєкту після Google Forms: виправлення iOS-скрипта, тести Android/воркерів
+
+- **Що перевірено:** iOS-скрипт (Google Forms + регресія Naurok + консистентність відповідей), Android (юніт-тести debug/public і свіжі коміти точності `e13e742`/`dd21992`), воркери (`worker/worker.js`, `stats-worker/worker.js` — in-memory smoke без D1 і мережі), документація.
+- **Виправлення в `userscript/solver-ios.user.js` (Google Forms):**
+  - `googleFormsQuestionRoots()`: прибрано фільтр `jsaction` (картка питання з `jsaction` більше не пропускається; вкладені рядки-опції чекбоксів і так відсікаються перевіркою вкладеності `parentElement.closest('[role="listitem"]')`); додано `select` у селектор контролів, щоб нативний `<select>`-dropdown розпізнавався як картка питання.
+  - `googleFormsQuestionText()`: `[зображення]` не дублюється, якщо заголовок/опис уже містить маркер (напр. `img` у заголовку).
+  - `googleFormsGridTask()` (table): колонка береться за індексом клітинки (`columns[ci - 1]`), а не за `opts.length` — правильний текст колонки, навіть якщо в рядку є клітинка без контрола.
+  - `googleFormsGridTask()` (group): підпис рядка з `aria-labelledby`/`aria-label` ігнорує посилання на заголовок питання/`.M4DNQ` і текст, що дорівнює заголовку.
+  - Додано підтримку нативного `<select>` (опції з `<option>`, порожній `value` пропускається) як dropdown-завдання.
+  - Лінійна шкала: підписи країв визначаються за порядком у документі відносно першого `label.T5pZmf`; коректно працюють шкали лише з нижнім (`Шкала: 1 — …`) або лише з верхнім (`Шкала: N — …`) підписом.
+  - Grid-відповіді-об'єкти: додано fallback `x.index` для значення колонки.
+  - Дата+час: гілка дати перевіряється першою й додає обидві підказки формату (`РРРР-ММ-ДД` і `ГГ:ХХ`), раніше така пара отримувала лише підказку часу й втрачала дату.
+- **Перевірено:** `node --check` усіх JS — OK; headless Chrome CDP: новий edge-набір (`edge.html`/`run-edge.mjs`, 24 перевірки: шкали low-only/high-only, native select, таблична сітка з пропущеною клітинкою, group-сітка із заголовком у `aria-labelledby`, `img` у заголовку, картка з `jsaction`, дата+час, grid-об'єкти з `index`) — **24/24**, мок — **84/84**, реальна фікстура — **20/20**, реальна форма — **37/37**, Naurok — **9/9**, iOS consistency harness — **ALL PASS**; Android: `.\gradlew.bat test` (debug+public, 93 тести в кожному варіанті, 0 failures) і `testDebugUnitTest --rerun` — BUILD SUCCESSFUL; воркери: in-memory smoke (`worker-smoke.mjs`, 21 перевірка: закриті `/api/llm`/`/api/search`/`/api/gateway/*` → 410, `/api/config` android/ios, `/api/update`, `/api/premium/solve` без доступу → 403 `premium_required`, `/api/promo/redeem` невідомий/невалідний код, `/api/admin/promos` з `ADMIN_TOKEN`, iOS `/solve` → 410, `/event`, `/config` fail-open, `/premium/solve`/`/promo/redeem` без шлюзу → 502) — **21/21**; `git diff --check` — чисто.
+- **Не робилось:** push у `main`, деплой воркерів/сайту, публікація APK/релізів/оновлень, Telegram-пост, зміни Android-коду/воркерів/схеми D1. Живий Google Forms у Safari на iPhone не тестувався (лише headless Chrome на мок/реальній розмітці). Android-код у цій сесії не змінювався; опублікований APK 2.2.0 не містить комітів точності від 22.12 (вони локальні, не публікувались).
+- **Наступні кроки:** власник переглядає diff; публікація — лише за окремою явною командою повного релізу.
+
 ## 2026-12-23 — iOS-скрипт 0.12.0: підтримка Google Forms (`userscript/solver-ios.user.js`)
 
 - **Що:**
