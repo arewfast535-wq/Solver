@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Solver — помічник для тестів (iOS Safari)
 // @namespace    https://github.com/arewfast535-wq/Solver
-// @version      0.11.0
+// @version      0.12.0
 // @description  Плаваюча кнопка та картка відповіді на сторінці тесту: читає питання і варіанти зі сторінки та показує правильну відповідь. Працює на вашому API-ключі.
 // @match        https://naurok.com.ua/*
 // @match        https://*.naurok.com.ua/*
@@ -9,6 +9,7 @@
 // @match        https://*.naurok.ua/*
 // @match        https://vseosvita.ua/*
 // @match        https://*.vseosvita.ua/*
+// @match        https://docs.google.com/forms/*
 // @run-at       document-idle
 // @grant        none
 // @updateURL    https://raw.githubusercontent.com/arewfast535-wq/Solver/main/userscript/solver-ios.user.js
@@ -26,7 +27,7 @@
   var SOLVER_TOKEN = '';
   // Має збігатися з @version у шапці: сервер показує цю версію в адмінці й
   // може заблокувати старі скрипти, вимагаючи перевстановити актуальний.
-  var SCRIPT_VERSION = '0.11.0';
+  var SCRIPT_VERSION = '0.12.0';
 
   // Anonymous usage statistics (same dashboard as Android): a random install
   // id kept in localStorage, install/daily-open pings. No question contents
@@ -356,7 +357,7 @@
   function taskIsStructuredTask(taskOrKind) {
     var kind = typeof taskOrKind === 'string' ? taskOrKind : (taskOrKind && taskOrKind.kind);
     return kind === 'input' || kind === 'fill' || kind === 'dropdown' || kind === 'order' ||
-      kind === 'match' || kind === 'categorize' || kind === 'tfgrid';
+      kind === 'match' || kind === 'categorize' || kind === 'tfgrid' || kind === 'grid';
   }
   function visibleBetaStage() {
     var stages = document.querySelectorAll('.tb-stagebox');
@@ -649,7 +650,275 @@
       options: [], task: null, reason: loading ? 'loading' : 'unsupported'
     };
   }
+  // ---- Google Forms (docs.google.com/forms/.../viewform) ----
+  // A form page shows many questions at once, so the button solves the
+  // question nearest to the middle of the screen. Supported: multiple choice,
+  // checkboxes, short answer / paragraph, dropdown, linear scale, grids,
+  // date and time. File upload and unknown widgets are reported as unsupported.
+  function isGoogleFormsPage() {
+    try {
+      if (location.hostname !== 'docs.google.com') return false;
+      return /^\/forms\/(?:u\/\d+\/)?d\/(?:e\/)?[^/]+\/viewform\/?$/.test(location.pathname);
+    } catch (e) { return false; }
+  }
+  function isSupportedPage() {
+    try {
+      if (location.hostname === 'docs.google.com') return isGoogleFormsPage();
+      return true;
+    } catch (e) { return true; }
+  }
+  function googleFormsQuestionRoots() {
+    var nodes = document.querySelectorAll('div[role="listitem"]');
+    var out = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (insideSolverUi(el) || !isVisible(el)) continue;
+      // Checkbox options are role="listitem" rows with jsaction inside the
+      // question card; only top-level cards are questions.
+      if (el.hasAttribute('jsaction')) continue;
+      if (el.parentElement && el.parentElement.closest('[role="listitem"]')) continue;
+      // Section headers and image/video blocks have a heading but no control.
+      if (!el.querySelector('input:not([type="hidden"]), textarea, [role="radiogroup"], [role="checkbox"], [role="listbox"], table')) continue;
+      out.push(el);
+    }
+    return out;
+  }
+  function googleFormsActiveQuestion() {
+    var roots = googleFormsQuestionRoots();
+    if (!roots.length) return null;
+    var vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    var center = vh / 2;
+    var best = null, bestScore = Infinity;
+    for (var i = 0; i < roots.length; i++) {
+      var r = roots[i].getBoundingClientRect();
+      if (!r.height && !r.width) continue;
+      var d = 0;
+      if (r.bottom < center) d = center - r.bottom;
+      else if (r.top > center) d = r.top - center;
+      var visible = r.bottom > 0 && r.top < vh;
+      var score = d + (visible ? 0 : 1000000);
+      if (score < bestScore) { bestScore = score; best = roots[i]; }
+    }
+    return best || roots[0];
+  }
+  function googleFormsQuestionText(root) {
+    var parts = [];
+    var heading = root.querySelector('[role="heading"]');
+    if (heading) {
+      var ht = renderedTextFromClone(heading, { exclude: '.vnumgf' });
+      if (ht) parts.push(ht);
+    }
+    var desc = root.querySelector('.M4DNQ .gubaDc, .M4DNQ .OIC90c');
+    if (desc) {
+      var dt = renderedTextFromClone(desc, {});
+      if (dt && parts.indexOf(dt) < 0) parts.push(dt);
+    }
+    var imgs = root.querySelectorAll('img');
+    for (var i = 0; i < imgs.length; i++) {
+      if (insideSolverUi(imgs[i]) || imgs[i].closest('label')) continue;
+      if (isVisible(imgs[i])) { parts.push('[зображення]'); break; }
+    }
+    return normalize(parts.join(' '));
+  }
+  function googleFormsOptionText(el, fallback) {
+    var txt = renderedTextFromClone(el, {});
+    if (!txt && el && el.getAttribute) {
+      txt = normalize(el.getAttribute('aria-label') || el.getAttribute('data-value') || '');
+    }
+    if (!txt) txt = normalize(fallback || '');
+    return txt || '[зображення]';
+  }
+  function googleFormsGridTask(root, question) {
+    var rows = [];
+    var columns = [];
+    var table = root.querySelector('table');
+    if (table) {
+      Array.prototype.forEach.call(table.querySelectorAll('thead th, [role="columnheader"]'), function (th) {
+        var t = renderedTextFromClone(th, {});
+        if (t) columns.push({ text: t });
+      });
+      var trs = table.querySelectorAll('tbody tr');
+      if (!trs.length) trs = table.querySelectorAll('tr');
+      Array.prototype.forEach.call(trs, function (tr) {
+        if (tr.closest('thead')) return;
+        var cells = tr.querySelectorAll('td, th');
+        if (cells.length < 2) return;
+        var rowText = '';
+        var first = cells[0];
+        if (!first.querySelector('[role="radio"], [role="checkbox"]')) {
+          rowText = renderedTextFromClone(first, {});
+        }
+        var opts = [];
+        for (var ci = 1; ci < cells.length; ci++) {
+          var ctrl = cells[ci].querySelector('[role="radio"], [role="checkbox"]');
+          if (!ctrl) continue;
+          var label = ctrl.closest('label') || ctrl;
+          if (insideSolverUi(label) || !isVisible(label)) continue;
+          var colText = columns[opts.length] ? columns[opts.length].text : '';
+          if (!colText) colText = normalize(ctrl.getAttribute('data-value') || '');
+          if (!colText) colText = googleFormsOptionText(label, '');
+          opts.push({ el: label, text: colText });
+        }
+        if (opts.length < 2) return;
+        if (!rowText) {
+          var anyCtrl = tr.querySelector('[role="radio"], [role="checkbox"]');
+          var aria = anyCtrl ? normalize(anyCtrl.getAttribute('aria-label') || '') : '';
+          if (aria && opts[0].text && aria.indexOf(opts[0].text) >= 0) {
+            rowText = normalize(aria.replace(opts[0].text, '').replace(/^[\s,;:–—-]+|[\s,;:–—-]+$/g, ''));
+          }
+          if (!rowText) rowText = 'Рядок ' + (rows.length + 1);
+        }
+        rows.push({ text: rowText, options: opts });
+        if (!columns.length) opts.forEach(function (o, i) { columns[i] = { text: o.text }; });
+      });
+    }
+    if (!table && rows.length < 2) {
+      var groups = Array.prototype.slice.call(root.querySelectorAll('[role="radiogroup"], [role="group"]'));
+      groups = groups.filter(function (g) {
+        if (insideSolverUi(g) || !isVisible(g)) return false;
+        if (g.parentElement && g.parentElement.closest('[role="radiogroup"], [role="group"]')) return false;
+        return g.querySelectorAll('[role="radio"], [role="checkbox"]').length >= 2;
+      });
+      if (groups.length >= 2) {
+        rows = [];
+        columns = [];
+        groups.forEach(function (g, gi) {
+          var ctrls = g.querySelectorAll('[role="radio"], [role="checkbox"]');
+          var opts = [];
+          Array.prototype.forEach.call(ctrls, function (c) {
+            var label = c.closest('label') || c;
+            if (insideSolverUi(label) || !isVisible(label)) return;
+            var colText = normalize(c.getAttribute('data-value') || '');
+            var t = googleFormsOptionText(label, colText);
+            opts.push({ el: label, text: colText || t });
+          });
+          if (opts.length < 2) return;
+          var rowText = '';
+          var labelled = g.getAttribute('aria-labelledby');
+          if (labelled) {
+            labelled.split(/\s+/).forEach(function (id) {
+              if (rowText) return;
+              var ref = document.getElementById(id);
+              if (ref && !g.contains(ref)) {
+                var rt = renderedTextFromClone(ref, {});
+                if (rt) rowText = rt;
+              }
+            });
+          }
+          if (!rowText) rowText = normalize(g.getAttribute('aria-label') || '');
+          if (!rowText) {
+            var firstAria = normalize(ctrls[0].getAttribute('aria-label') || '');
+            if (firstAria && opts[0].text && firstAria.indexOf(opts[0].text) >= 0) {
+              rowText = normalize(firstAria.replace(opts[0].text, '').replace(/^[\s,;:–—-]+|[\s,;:–—-]+$/g, ''));
+            }
+          }
+          if (!rowText) rowText = 'Рядок ' + (gi + 1);
+          rows.push({ text: rowText, options: opts });
+          if (!columns.length) opts.forEach(function (o, i) { columns[i] = { text: o.text }; });
+        });
+      }
+    }
+    if (rows.length < 2 || !columns.length) return null;
+    return {
+      kind: 'grid', question: question, options: [], noLetter: true, task: {
+        kind: 'grid', question: question, columns: columns, rows: rows
+      }
+    };
+  }
+  function extractGoogleFormsTask() {
+    if (!isGoogleFormsPage()) return null;
+    var root = googleFormsActiveQuestion();
+    if (!root) return { kind: 'generic', question: '', options: [], task: null };
+    var question = googleFormsQuestionText(root);
+    if (root.querySelector('input[type="file"]')) {
+      return { kind: 'unsupported', question: question, options: [], task: null, reason: 'unsupported' };
+    }
+    var timeWrap = root.querySelector('.PfQ8Lb');
+    var timeInput = root.querySelector('input[type="time"]');
+    if ((timeWrap && timeWrap.querySelector('input')) || timeInput) {
+      var qTime = question + '\n(Формат відповіді: час у форматі ГГ:ХХ, 24-годинний, наприклад 14:30)';
+      return { kind: 'input', question: qTime, options: [], noLetter: true, task: { kind: 'input', question: qTime, inputMode: 'numeric', placeholder: '', numeric: false } };
+    }
+    var dateInput = root.querySelector('input[type="date"]');
+    if (dateInput) {
+      var qDate = question + '\n(Формат відповіді: дата у форматі РРРР-ММ-ДД, наприклад 2026-05-17)';
+      return { kind: 'input', question: qDate, options: [], noLetter: true, task: { kind: 'input', question: qDate, inputMode: '', placeholder: '', numeric: false } };
+    }
+    var grid = googleFormsGridTask(root, question);
+    if (grid) return grid;
+    var listbox = root.querySelector('[role="listbox"]');
+    if (listbox) {
+      var dOpts = [];
+      Array.prototype.forEach.call(listbox.querySelectorAll('[role="option"]'), function (o) {
+        var val = o.getAttribute('data-value');
+        if (val === '' || val == null) return;
+        var t = renderedTextFromClone(o, {});
+        if (!t) t = normalize(val);
+        if (t && dOpts.indexOf(t) < 0) dOpts.push(t);
+      });
+      if (dOpts.length) {
+        return {
+          kind: 'dropdown', question: question, options: [], noLetter: true, task: {
+            kind: 'dropdown', question: question, blankCount: 1, choices: [dOpts]
+          }
+        };
+      }
+    }
+    var rg = root.querySelector('[role="radiogroup"]');
+    if (rg) {
+      var radios = rg.querySelectorAll('[role="radio"]');
+      if (radios.length >= 2) {
+        var isScale = !!rg.querySelector('label.T5pZmf, .N9Qcwe, .g4s2gf');
+        var opts = [];
+        Array.prototype.forEach.call(radios, function (r) {
+          var label = r.closest('label') || r;
+          if (insideSolverUi(label) || !isVisible(label)) return;
+          opts.push({ el: label, text: googleFormsOptionText(label, r.getAttribute('data-value') || r.getAttribute('aria-label')) });
+        });
+        if (opts.length >= 2) {
+          var qChoice = question;
+          if (isScale) {
+            var caps = [];
+            Array.prototype.forEach.call(rg.querySelectorAll('.g4s2gf'), function (c) {
+              var ct = renderedTextFromClone(c, {});
+              if (ct && caps.indexOf(ct) < 0) caps.push(ct);
+            });
+            if (caps.length) {
+              qChoice += '\n(Шкала: 1 — ' + caps[0] + (caps.length > 1 ? '; ' + opts.length + ' — ' + caps[caps.length - 1] : '') + ')';
+            }
+          }
+          return { kind: 'choice', question: qChoice, options: opts, task: null, noLetter: true };
+        }
+      }
+    }
+    var cbs = root.querySelectorAll('[role="checkbox"]');
+    if (cbs.length >= 2) {
+      var cbOpts = [];
+      Array.prototype.forEach.call(cbs, function (c) {
+        var label = c.closest('label') || c;
+        if (insideSolverUi(label) || !isVisible(label)) return;
+        cbOpts.push({ el: label, text: googleFormsOptionText(label, c.getAttribute('data-answer-value') || c.getAttribute('aria-label')) });
+      });
+      if (cbOpts.length >= 2) {
+        var qCb = question + '\n(Тип питання: чекбокси — можна позначити кілька варіантів.)';
+        return { kind: 'choice', question: qCb, options: cbOpts, task: null, noLetter: true };
+      }
+    }
+    var textInput = root.querySelector('input[type="text"], input[type="email"], input[type="url"], input[type="number"], input[type="tel"], textarea');
+    if (textInput) {
+      var inputMode = String(textInput.getAttribute('inputmode') || '');
+      var placeholder = String(textInput.getAttribute('placeholder') || '');
+      var typeAttr = String(textInput.getAttribute('type') || '').toLowerCase();
+      var numeric = typeAttr === 'number' || /decimal|numeric/i.test(inputMode) || /число|number|цифр/i.test(placeholder);
+      return { kind: 'input', question: question, options: [], noLetter: true, task: { kind: 'input', question: question, inputMode: inputMode, placeholder: placeholder, numeric: numeric } };
+    }
+    return { kind: 'unsupported', question: question, options: [], task: null, reason: 'unsupported' };
+  }
   function extractTask() {
+    if (isGoogleFormsPage()) {
+      var gf = extractGoogleFormsTask();
+      if (gf) return gf;
+    }
     var beta = extractBetaTask();
     if (beta) return beta;
     var options = extractOptions();
@@ -682,10 +951,25 @@
       return 'categorize|' + join(task.categories, 'text') + '||' + join(task.items, 'text') + '|' + q;
     }
     if (task.kind === 'tfgrid') return 'tfgrid|' + join(task.statements, 'text') + '|' + q;
+    if (task.kind === 'grid') return 'grid|' + join(task.rows, 'text') + '||' + join(task.columns, 'text') + '|' + q;
     return '';
   }
 
   function pageText() {
+    if (isGoogleFormsPage()) {
+      var gfParts = [];
+      var gfTitle = document.querySelector('div[role="heading"][aria-level="1"], .F9yp7e[role="heading"]');
+      if (gfTitle) {
+        var gft = renderedTextFromClone(gfTitle, {});
+        if (gft) gfParts.push(gft);
+      }
+      var gfDesc = document.querySelector('.N0gd6 .cBGGJ, .N0gd6 .OIC90c');
+      if (gfDesc) {
+        var gfd = renderedTextFromClone(gfDesc, {});
+        if (gfd && gfParts.indexOf(gfd) < 0) gfParts.push(gfd);
+      }
+      return normalize(gfParts.join(' ')).slice(0, 1000);
+    }
     var main = document.querySelector('main') || document.body;
     if (!main) return '';
     try {
@@ -1167,10 +1451,23 @@
     markedEls = [];
   }
 
+  function markElements(targets) {
+    if (ghostOn() && ghostFlag('solver_ghost_highlight', true)) return;
+    clearMarked();
+    targets.forEach(function (target, i) {
+      if (!target) return;
+      target.style.outline = '2.5px solid #4BD3A2';
+      target.style.outlineOffset = '2px';
+      target.style.background = 'rgba(75,211,162,.14)';
+      target.style.boxShadow = '0 0 0 6px rgba(75,211,162,.10)';
+      if (i === 0 && target.scrollIntoView) target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      markedEls.push(target);
+    });
+  }
+
   function markOption(options, answer) {
     if (!answer) return;
     if (ghostOn() && ghostFlag('solver_ghost_highlight', true)) return;
-    clearMarked();
     var targets = [];
     if (Array.isArray(answer.indexes) && answer.indexes.length) {
       answer.indexes.forEach(function (i) {
@@ -1186,14 +1483,19 @@
         if (parts.indexOf(t) >= 0) targets.push(o.el);
       });
     }
-    targets.forEach(function (target, i) {
-      target.style.outline = '2.5px solid #4BD3A2';
-      target.style.outlineOffset = '2px';
-      target.style.background = 'rgba(75,211,162,.14)';
-      target.style.boxShadow = '0 0 0 6px rgba(75,211,162,.10)';
-      if (i === 0 && target.scrollIntoView) target.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      markedEls.push(target);
+    markElements(targets);
+  }
+
+  function markGridAnswer(task, answer) {
+    if (!task || task.kind !== 'grid' || !answer || !Array.isArray(answer.pickIndexes)) return;
+    if (ghostOn() && ghostFlag('solver_ghost_highlight', true)) return;
+    var targets = [];
+    answer.pickIndexes.forEach(function (colIdx, rowIdx) {
+      var row = (task.rows || [])[rowIdx];
+      if (!row || !row.options || colIdx < 0) return;
+      if (row.options[colIdx] && row.options[colIdx].el) targets.push(row.options[colIdx].el);
     });
+    markElements(targets);
   }
 
   // ---- Own API key (BYOK): answers normally use the user's provider ----
@@ -1583,6 +1885,9 @@
           (list || []).forEach(function (c) { if (c && flat.indexOf(c) < 0) flat.push(c); });
         });
         addPart('Варіанти:', flat);
+      } else if (task.kind === 'grid') {
+        addPart('Колонки:', task.columns);
+        addPart('Рядки:', task.rows);
       }
     }
     return sb.slice(0, 900);
@@ -1669,6 +1974,8 @@
         out += ' Keep the JSON field "assignments": every item assigned to exactly one listed category index.';
       } else if (task.kind === 'tfgrid') {
         out += ' Keep the JSON field "tf": one boolean per statement in order (true = Правда, false = Неправда).';
+      } else if (task.kind === 'grid') {
+        out += ' Keep the JSON field "picks": one 0-based column index per row in row order.';
       }
     }
     return out;
@@ -1948,6 +2255,9 @@
     } else if (kind === 'tfgrid') {
       schema = '{"solution":"step-by-step solution","tf":[true,false],"confidence":0.9,"explanation":"one short sentence","needs_search":false,"search_query":""}';
       rule = 'Return "tf": an array with one boolean per statement in order (true = Правда/True, false = Неправда/False). The array length MUST equal the number of statements.';
+    } else if (kind === 'grid') {
+      schema = '{"solution":"step-by-step solution","picks":[1,0,2],"confidence":0.9,"explanation":"one short sentence","needs_search":false,"search_query":""}';
+      rule = 'Return "picks": an array with ONE 0-based column index per row in row order (length = number of rows). Every pick must be a valid index from the Columns list; choose the best column for every row.';
     }
     return 'You are an expert Ukrainian school tutor and a precise quiz solver. The user sends one structured test task extracted from a web page as text only ([зображення] marks a picture in the page). ' +
       'Reply with ONE valid JSON object only, no markdown, no text outside JSON. Your entire reply MUST start with { and end with }; never write analysis before or after the JSON — put the short solution inside the "solution" field. Put "solution" FIRST, then the answer field(s): ' +
@@ -2041,6 +2351,15 @@
       } else if (kind === 'tfgrid') {
         userLines.push('Statements in order (return true for Правда / false for Неправда):');
         (task.statements || []).forEach(function (it, i) {
+          userLines.push('  ' + i + ') ' + (it && it.text != null ? it.text : ''));
+        });
+      } else if (kind === 'grid') {
+        userLines.push('Columns (0-based indexes):');
+        (task.columns || []).forEach(function (it, i) {
+          userLines.push('  ' + i + ') ' + (it && it.text != null ? it.text : ''));
+        });
+        userLines.push('Rows (return one 0-based column index per row, in this order):');
+        (task.rows || []).forEach(function (it, i) {
           userLines.push('  ' + i + ') ' + (it && it.text != null ? it.text : ''));
         });
       }
@@ -2922,7 +3241,7 @@
       } else {
         var wrap = {};
         var arrField = kind === 'order' ? 'order' : kind === 'tfgrid' ? 'tf' : kind === 'fill' ? 'blanks' :
-          kind === 'dropdown' ? 'picks' : kind === 'categorize' ? 'assignments' : kind === 'match' ? 'pairs' : '';
+          kind === 'dropdown' ? 'picks' : kind === 'grid' ? 'picks' : kind === 'categorize' ? 'assignments' : kind === 'match' ? 'pairs' : '';
         if (!arrField) return null;
         wrap[arrField] = answer;
         answer = wrap;
@@ -2936,7 +3255,7 @@
       answer = merged;
     } else if (Array.isArray(answer.answer)) {
       var af = kind === 'order' ? 'order' : kind === 'tfgrid' ? 'tf' : kind === 'fill' ? 'blanks' :
-        kind === 'dropdown' ? 'picks' : kind === 'categorize' ? 'assignments' : kind === 'match' ? 'pairs' : '';
+        kind === 'dropdown' ? 'picks' : kind === 'grid' ? 'picks' : kind === 'categorize' ? 'assignments' : kind === 'match' ? 'pairs' : '';
       if (af && answer[af] === undefined) {
         var copy = {};
         Object.keys(answer).forEach(function (k) { if (k !== 'answer') copy[k] = answer[k]; });
@@ -3470,6 +3789,86 @@
       out.rows = tStates.map(function (x, i) {
         var word = x === true ? 'Правда' : (x === false ? 'Неправда' : '—');
         return { label: String(i + 1) + '.', text: word + ' — ' + (tStmts[i] || '') };
+      });
+      out.text = out.rows.map(function (r) { return r.label + ' ' + r.text; }).join('\n');
+      out.issue = issues.join(',');
+      return out;
+    }
+
+    if (kind === 'grid') {
+      var gRows = task.rows || [];
+      var gCols = task.columns || [];
+      var gExpected = gRows.length;
+      if (!gExpected || !gCols.length) return null;
+      var gRaw = answer.picks !== undefined ? answer.picks
+        : (answer.columns !== undefined ? answer.columns
+          : (answer.answers !== undefined ? answer.answers
+            : (answer.indexes !== undefined ? answer.indexes
+              : (answer.index !== undefined ? answer.index
+                : (answer.choices !== undefined ? answer.choices : null)))));
+      if (gRaw == null) return null;
+      var gArr = [];
+      if (Array.isArray(gRaw)) gArr = gRaw.slice();
+      else if (typeof gRaw === 'string') gArr = gRaw.split(/\s*[,;]\s*/);
+      else if (typeof gRaw === 'object') {
+        var gKeys = Object.keys(gRaw).sort(function (a, b) {
+          var na = parseInt(a, 10), nb = parseInt(b, 10);
+          if (!isNaN(na) && !isNaN(nb)) return na - nb;
+          return a.localeCompare(b);
+        });
+        gArr = gKeys.map(function (k) { return gRaw[k]; });
+      } else {
+        gArr = [gRaw];
+      }
+      if (gArr.length && gArr.every(function (x) { return x && typeof x === 'object' && !Array.isArray(x); })) {
+        var gByRow = [];
+        gArr.forEach(function (x, i) {
+          var rIdx = x.row !== undefined ? parseInt(x.row, 10) : (x.r !== undefined ? parseInt(x.r, 10) : i);
+          var cVal = x.column !== undefined ? x.column : (x.col !== undefined ? x.col : (x.pick !== undefined ? x.pick : (x.value !== undefined ? x.value : x.answer)));
+          if (!isNaN(rIdx)) gByRow[rIdx] = cVal;
+        });
+        gArr = gByRow;
+      }
+      if (gArr.length < gExpected) {
+        addIssue('grid_incomplete');
+        while (gArr.length < gExpected) gArr.push('');
+      } else if (gArr.length > gExpected) {
+        addIssue('grid_extra');
+        gArr = gArr.slice(0, gExpected);
+      }
+      var gBase0 = { picks: [], indexes: [], valid: 0, missing: 0, invalid: 0 };
+      var gBase1 = { picks: [], indexes: [], valid: 0, missing: 0, invalid: 0 };
+      function resolveGridPicks(oneBased, acc) {
+        for (var gi = 0; gi < gExpected; gi++) {
+          var rawPick = gArr[gi];
+          var rowCols = (gRows[gi] && gRows[gi].options && gRows[gi].options.length)
+            ? gRows[gi].options.map(function (o) { return o.text; })
+            : gCols.map(function (c) { return c.text; });
+          if (rawPick == null || (typeof rawPick === 'string' && !rawPick.trim())) {
+            acc.missing++;
+            acc.picks.push('—');
+            acc.indexes.push(-1);
+            continue;
+          }
+          var pIdx = taskResolveIndex(rawPick, rowCols, oneBased);
+          var pText = pIdx >= 0 ? rowCols[pIdx] : normalize(taskRefText(rawPick));
+          if (pIdx >= 0) acc.valid++;
+          else acc.invalid++;
+          acc.picks.push(pText || '—');
+          acc.indexes.push(pIdx);
+        }
+      }
+      resolveGridPicks(false, gBase0);
+      resolveGridPicks(true, gBase1);
+      var gRes = gBase1.valid > gBase0.valid ? gBase1 : gBase0;
+      if (gRes.missing) addIssue('grid_incomplete');
+      if (gRes.invalid) addIssue('grid_invalid');
+      if (!gRes.picks.some(function (x) { return x && x !== '—'; })) return null;
+      out.picks = gRes.picks;
+      out.pickIndexes = gRes.indexes;
+      out.rows = gRes.picks.map(function (v, i) {
+        var rowText = gRows[i] && gRows[i].text ? gRows[i].text : ('Рядок ' + (i + 1));
+        return { label: String(i + 1) + '.', text: rowText + ' — ' + v };
       });
       out.text = out.rows.map(function (r) { return r.label + ' ' + r.text; }).join('\n');
       out.issue = issues.join(',');
@@ -4212,7 +4611,8 @@
           : kind === 'order' ? (task.items || []).length
             : kind === 'match' ? (task.left || []).length
               : kind === 'categorize' ? (task.items || []).length
-                : kind === 'tfgrid' ? (task.statements || []).length : 0;
+                : kind === 'tfgrid' ? (task.statements || []).length
+                  : kind === 'grid' ? (task.rows || []).length : 0;
       if (kind === 'input') {
         parts.push('This is a typed-answer task: return the final exact answer in the JSON field "text" only (no option index/letter fields).' + (task.numeric ? ' It is numeric: return one number in the expected format.' : ''));
       } else if (kind === 'fill') {
@@ -4227,6 +4627,8 @@
         parts.push('This is a categorize task: return JSON "assignments" — an array of {"item":I,"category":C} with 0-based indexes assigning EVERY one of the ' + expected + ' items to exactly one listed category; never skip an item or invent a category.');
       } else if (kind === 'tfgrid') {
         parts.push('This is a true/false grid: return JSON "tf" — an array of exactly ' + expected + ' booleans in statement order (true = Правда, false = Неправда).');
+      } else if (kind === 'grid') {
+        parts.push('This is a grid task: return JSON "picks" — an array with exactly ' + expected + ' 0-based column indexes, one per row in row order; every index must be a valid column index.');
       }
     }
     if (has('input_invalid')) parts.push('The typed answer in "text" was not a valid number for a numeric task: compute it carefully and return one numeric value.');
@@ -4240,6 +4642,7 @@
     if (has('match_incomplete') || has('match_extra')) parts.push('The matching "pairs" did not pair every left item exactly once (right extras must not be paired as extra pairs): return exactly one pair per left item.');
     if (has('categorize_invalid_item') || has('categorize_invalid_category') || has('categorize_duplicate_item') || has('categorize_incomplete') || has('categorize_extra')) parts.push('The "assignments" did not cover every item exactly once with valid listed categories: assign each item to one category.');
     if (has('tf_invalid') || has('tf_incomplete') || has('tf_extra')) parts.push('The "tf" array had missing, invalid or extra entries: return exactly one boolean per statement in order.');
+    if (has('grid_incomplete') || has('grid_invalid') || has('grid_extra')) parts.push('The grid "picks" array had missing, invalid or extra entries: return exactly one valid 0-based column index per row in row order.');
     if (!codes.length) parts.push('If two options look plausible, re-check the exact wording (NOT/EXCEPT/only/at least) and every calculation step.');
     return parts.join(' ');
   }
@@ -4280,6 +4683,7 @@
     var options = extracted && extracted.options ? extracted.options : [];
     var question = extracted && extracted.question ? extracted.question : '';
     var task = extracted && extracted.task ? extracted.task : null;
+    var noLetter = !!(extracted && extracted.noLetter);
     var selectedText = getSelectedText();
     if (selectedText) {
       question = selectedText;
@@ -4306,7 +4710,7 @@
         setBusy(false);
         rememberAnswerText(cached, cachedLetter);
         showAnswerCard({
-          letter: cachedLetter,
+          letter: noLetter ? '' : cachedLetter,
           text: cached.text || '',
           rows: cachedRows,
           explanation: cached.explanation || '',
@@ -4314,6 +4718,7 @@
           copyText: lastAnswerText
         });
         if (!task && options.length) markOption(options, cached);
+        else if (task && task.kind === 'grid') markGridAnswer(task, cached);
         return;
       }
     }
@@ -4367,7 +4772,7 @@
           var ansConf = typeof ans.confidence === 'number' ? ans.confidence : 0;
           rememberAnswerText(ans, letter);
           showAnswerCard({
-            letter: letter,
+            letter: noLetter ? '' : letter,
             text: text,
             rows: rows,
             explanation: ans && ans.explanation ? ans.explanation : '',
@@ -4376,6 +4781,7 @@
           });
           if (!ans.issue && ansConf >= 0.7) setCachedAnswer(sig, ans);
           if (!task && options.length) markOption(options, ans);
+          else if (task && task.kind === 'grid') markGridAnswer(task, ans);
           statsAnswer('answer_success', {
             mode: 'IOS',
             durationMs: Date.now() - solveStartedMs,
@@ -5865,10 +6271,12 @@
     applyStarPos();
     document.documentElement.setAttribute('data-solver-panel', '0');
   }
-  statsPing();
-  buildButton();
-  // Деякі тести перебудовують сторінку без перезавантаження — повертаємо кнопку.
-  new MutationObserver(function () {
-    if (!document.getElementById('solver-star-btn')) buildButton();
-  }).observe(document.documentElement, { childList: true, subtree: true });
+  if (isSupportedPage()) {
+    statsPing();
+    buildButton();
+    // Деякі тести перебудовують сторінку без перезавантаження — повертаємо кнопку.
+    new MutationObserver(function () {
+      if (!document.getElementById('solver-star-btn')) buildButton();
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  }
 })();

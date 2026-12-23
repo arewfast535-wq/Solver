@@ -12,6 +12,12 @@
 - **Де:** `шлях/до/файлу` (коміт, якщо відомий)
 ```
 
+### 2026-12-23 — Google Forms в iOS-скрипті (v0.12.0)
+
+- **Що:** `@match https://docs.google.com/forms/*` + `isGoogleFormsPage()` (лише `viewform`); `extractGoogleFormsTask()` обирає найближчу до центру екрана картку питання й мапить radio/checkbox/scale → `choice` (`noLetter`), short/paragraph/date/time → `input`, dropdown → `dropdown`, grid → новий структурований `grid`; `markGridAnswer` підсвічує обрані клітинки; `pageText()` для Google Forms віддає лише шапку форми.
+- **Чому:** Google Forms показує всі питання на одній сторінці, тому «активне питання» = найближче до центру вьюпорта; у Google Forms немає видимих літер A/B/C, тому картка показує текст варіанта (`noLetter`), а не вигадану літеру; чекбокси не форсують multi-перевірку, щоб питання з однією правильною відповіддю не отримувало штучний другий варіант; grid винесено в окремий structured-kind за зразком `dropdown`/`tfgrid`, щоб використати наявні self-check, другий прохід, кеш і Exa-підказки.
+- **Де:** `userscript/solver-ios.user.js` (0.12.0), `userscript/README.md`, `userscript/IOS-INSTRUCTION.md`, `AGENTS.md`, `docs/STATE.md`. **Перевірено:** headless Chrome CDP — 84/84 мок, 20/20 реальна фікстура, 37/37 реальна форма, 9/9 регресія Naurok. **Не робилось:** деплой, push, релізи, Android/воркери/D1.
+
 ### 2026-12-22 — Підтримка 10 типів завдань нового рушія Naurok в iOS-скрипті (v0.11.0)
 
 - **Що:** `extractTask()` → `extractBetaTask()` читає `tb-stagebox`-DOM для `quiz`/`multiquiz` (`choice`), `short`/`numeric` (`input`), `fill`, `dropdown` (варіанти кожного пропуску), `order`, `match`, `categorize`, `tfgrid`; повертає `unsupported` для ігор, live-дошки й завантаження без виклику моделі. `buildMessages`/`structuredSystemPrompt` задають JSON-схеми (`blanks`, `picks`, `order`, `pairs`, `assignments`, `tf`, `text`), `normalizeTaskAnswer` валідує повноту/дублі/межі, виводить `rows` для картки й коди `issue` для другого проходу; кеш лише чистих відповідей `confidence >= 0.7` і з підписом `taskSignatureText`. Exa отримує структурований вміст/схему; телеметрія для structured має порожній `answerLetter` і не містить сирого тексту. Легасі-екстрактор для «Всеосвіти»/старої розмітки збережено; `selectedText` перекриває завдання. Версія `0.11.0`.
